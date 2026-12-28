@@ -28,8 +28,8 @@ import {
   updateThread,
   upsertMessage,
   listAttachmentsForThread,
-  getAttachment,
   updateAttachmentDescription,
+  type DbAttachment,
   incrementSkillUsage,
   getMessagesForThread,
 } from "@/lib/db";
@@ -42,7 +42,7 @@ import { setInboxMark } from "@/lib/inbox";
 import { openSteerChannel, closeSteerChannel, drainSteer } from "@/lib/chat-steer";
 import { startTurn, runTurn, subscribeTurn } from "@/lib/chat-turns";
 import { profileRequiresAdmin } from "@/lib/admin";
-import { readFile } from "fs/promises";
+import { attachmentRefIds, newThreadAttachments, preloadThreadImages, threadAttachment } from "@/lib/chat-attachments";
 import "@/lib/plugins/registry";
 import { applyFilters } from "@/lib/plugins/hooks";
 import { hideUnconfiguredTools } from "@/lib/tools/requirements";
@@ -143,17 +143,6 @@ function shouldSendTemperature(modelId: string, provider: string): boolean {
   return !id.includes("kimi-k2.7-code") && !/kimi-k3(?!\d)/.test(id);
 }
 
-// Read an image thumbnail as a Uint8Array for vision (AI SDK requires buffer, not data: URLs)
-async function getImageBuffer(att: { thumbnail_path: string | null; storage_path: string }): Promise<Uint8Array | null> {
-  const filePath = att.thumbnail_path || att.storage_path;
-  try {
-    const buffer = await readFile(filePath);
-    return new Uint8Array(buffer);
-  } catch {
-    return null;
-  }
-}
-
 export async function POST(request: Request) {
   try {
     type ChatRequestBody = {
@@ -248,6 +237,9 @@ export async function POST(request: Request) {
       const access = await requireThreadAccess(threadId, true, request);
       if (!access.ok) return access.response;
     }
+    // This turn's attachments, checked against this chat once: an id from
+    // another chat is dropped as if it didn't exist (no bytes, no name, no write-back).
+    const newAttachments = newThreadAttachments(threadId, body.attachmentIds);
 
     // Effective skill = body override (this turn) → persisted thread skill (subsequent turns)
     const effectiveSkillId = body.skillId ?? existingThread?.skill_id ?? null;
@@ -394,7 +386,7 @@ export async function POST(request: Request) {
         (m) => m.role === "assistant" && getMessageText(m).includes("tool-invocation")
       );
       // Detect image attachments — newly attached or existing in thread
-      const hasNewImages = (body.attachmentIds || []).length > 0;
+      const hasNewImages = newAttachments.length > 0;
       const hasExistingImages = threadId
         ? listAttachmentsForThread(threadId).some((a) => a.mime_type.startsWith("image/"))
         : false;
@@ -820,31 +812,13 @@ export async function POST(request: Request) {
     }
 
     // Build messages with multimodal content (images as vision parts)
-    const attachmentImageCache = new Map<string, Uint8Array>(); // id -> image buffer
-    const newAttachmentIds = new Set(body.attachmentIds || []);
-
-    // Pre-load thumbnails for newly attached images
-    for (const attId of newAttachmentIds) {
-      const att = getAttachment(attId);
-      if (att && att.mime_type.startsWith("image/")) {
-        const buf = await getImageBuffer(att);
-        if (buf) attachmentImageCache.set(attId, buf);
-      }
-    }
-
-    // Also load images referenced in older messages via [attachment:xxx]
-    for (const m of messages) {
-      const text = getMessageText(m);
-      for (const ref of text.matchAll(/\[attachment:(\w+)\]/g)) {
-        const attId = ref[1];
-        if (attachmentImageCache.has(attId)) continue;
-        const att = getAttachment(attId);
-        if (att && att.mime_type.startsWith("image/")) {
-          const buf = await getImageBuffer(att);
-          if (buf) attachmentImageCache.set(attId, buf);
-        }
-      }
-    }
+    // New images plus [attachment:xxx] images in older messages; this chat's only.
+    const newAttachmentIds = new Set(newAttachments.map((a) => a.id));
+    const attachmentImageCache = await preloadThreadImages({
+      threadId,
+      newAttachments,
+      texts: messages.map((m) => getMessageText(m)),
+    });
 
     // Video attachments ride along as their transcript plus how to see them.
     // Only this chat's videos; just-attached ones get a short shared wait for their transcript.
@@ -852,12 +826,12 @@ export async function POST(request: Request) {
     if (screenRecordOn && threadId) {
       const videoTools = !!modelDef.supportsTools;
       const how = { watch: videoTools && videoWatchAvailable(), stills: videoTools && imageToolResults };
-      const videos = new Map<string, NonNullable<ReturnType<typeof getAttachment>>>();
+      const videos = new Map<string, DbAttachment>();
       for (const m of messages) {
         if (m.role !== "user") continue;
-        for (const ref of getMessageText(m).matchAll(/\[attachment:(\w+)\]/g)) {
-          const att = videos.has(ref[1]) ? null : getAttachment(ref[1]);
-          if (att && att.thread_id === threadId && isVideoAttachment(att)) videos.set(att.id, att);
+        for (const id of attachmentRefIds(getMessageText(m))) {
+          const att = videos.has(id) ? null : threadAttachment(threadId, id);
+          if (att && isVideoAttachment(att)) videos.set(att.id, att);
         }
       }
       const deadline = Date.now() + VIDEO_TRANSCRIPT_WAIT_MS;
@@ -1143,7 +1117,7 @@ export async function POST(request: Request) {
           // Auto-describe images that were just attached (extract description from response)
           // If assistant mentions the image, use a brief excerpt as the description
           for (const attId of newAttachmentIds) {
-            const att = getAttachment(attId);
+            const att = threadAttachment(threadId, attId);
             if (att && att.mime_type.startsWith("image/") && !att.description && text.length > 10) {
               // Take first 300 chars of the response as a rough description
               const desc = text.slice(0, 300).replace(/\n+/g, " ").trim();
