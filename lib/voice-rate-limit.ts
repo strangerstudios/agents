@@ -78,8 +78,8 @@ export type VoiceLiveMinutesOptions = {
 };
 
 export type VoiceLiveMinutesResult =
-  | { allowed: true; usedMs: number; limitMs: number }
-  | { allowed: false; retryAfterSec: number; usedMs: number; limitMs: number };
+  | { allowed: true }
+  | { allowed: false; retryAfterSec: number };
 
 type DurationEntry = {
   endedAt: number;
@@ -123,7 +123,7 @@ export class VoiceLiveMinutesLimiter {
     const recordedMs = pruned.reduce((sum, e) => sum + e.durationMs, 0);
     const usedMs = recordedMs + Math.max(0, Math.floor(activeElapsedMs));
     if (usedMs < this.dailyLimitMs) {
-      return { allowed: true, usedMs, limitMs: this.dailyLimitMs };
+      return { allowed: true };
     }
 
     // Compute how long until enough oldest entries expire out of the rolling 24h window.
@@ -138,8 +138,6 @@ export class VoiceLiveMinutesLimiter {
     return {
       allowed: false,
       retryAfterSec: Math.max(1, Math.ceil(waitMs / 1000)),
-      usedMs,
-      limitMs: this.dailyLimitMs,
     };
   }
 

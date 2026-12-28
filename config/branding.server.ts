@@ -10,10 +10,6 @@ import {
 
 let cachedBranding: Branding | null = null;
 
-export function resetBrandingCache(): void {
-  cachedBranding = null;
-}
-
 export function getBranding(): Branding {
   if (cachedBranding) return cachedBranding;
 

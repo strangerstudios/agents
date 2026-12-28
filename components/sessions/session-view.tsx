@@ -1133,7 +1133,7 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
       closed,
       pending: voicePending,
       working: status === "working",
-      blocked: dialogUp ? { dialogUp: true, route, question: voiceBlockedQuestion, kind: voiceBlockedKind } : null,
+      blocked: dialogUp ? { dialogUp: true, question: voiceBlockedQuestion, kind: voiceBlockedKind } : null,
     }, threadId);
   }, [
     voiceActive,
@@ -1146,7 +1146,6 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
     voicePending,
     status,
     dialogUp,
-    route,
     voiceBlockedQuestion,
     voiceBlockedKind,
   ]);

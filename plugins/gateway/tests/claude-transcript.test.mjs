@@ -11,7 +11,7 @@ import { ClaudeTranscriptReader } from "../src/session-bridge/transcripts/claude
 
 const execFileAsync = promisify(execFile);
 
-async function fixture(t, options = {}) {
+async function fixture(options = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "claude-transcript-test-"));
   const sessionId = options.sessionId ?? "synthetic-session";
   const transcriptPath = path.join(dir, `${sessionId}.jsonl`);
@@ -68,19 +68,19 @@ function stopSummary(sessionId, parentUuid, extra = {}) {
   };
 }
 
-test("rejects symlinks, directories, and FIFOs as transcript paths", async (t) => {
-  const symlinkFixture = await fixture(t);
+test("rejects symlinks, directories, and FIFOs as transcript paths", async () => {
+  const symlinkFixture = await fixture();
   const target = `${symlinkFixture.transcriptPath}.target`;
   await rename(symlinkFixture.transcriptPath, target);
   await symlink(target, symlinkFixture.transcriptPath);
   await assert.rejects(() => symlinkFixture.reader.poll(), { code: "INVALID_TRANSCRIPT_FILE" });
 
-  const directoryFixture = await fixture(t, { sessionId: "directory-session" });
+  const directoryFixture = await fixture({ sessionId: "directory-session" });
   await unlink(directoryFixture.transcriptPath);
   await mkdir(directoryFixture.transcriptPath);
   await assert.rejects(() => directoryFixture.reader.poll(), { code: "INVALID_TRANSCRIPT_FILE" });
 
-  const fifoFixture = await fixture(t, { sessionId: "fifo-session" });
+  const fifoFixture = await fixture({ sessionId: "fifo-session" });
   await unlink(fifoFixture.transcriptPath);
   await execFileAsync("mkfifo", [fifoFixture.transcriptPath]);
   await assert.rejects(() => fifoFixture.reader.poll(), { code: "INVALID_TRANSCRIPT_FILE" });
@@ -129,8 +129,8 @@ test("rejects a non-regular file substituted at open time", async () => {
   assert.equal(closed, true);
 });
 
-test("projects only main-chain human prompts and assistant public text", async (t) => {
-  const f = await fixture(t);
+test("projects only main-chain human prompts and assistant public text", async () => {
+  const f = await fixture();
   await appendFile(f.transcriptPath, [
     line(user(f.sessionId, "Human prompt", { uuid: "human" })),
     line(user(f.sessionId, "tool output", {
@@ -164,8 +164,8 @@ test("projects only main-chain human prompts and assistant public text", async (
   assert.ok(result.events.every((event) => !JSON.stringify(event).includes("subagent output")));
 });
 
-test("holds partial lines and fragmented UTF-8 until a newline completes the record", async (t) => {
-  const f = await fixture(t);
+test("holds partial lines and fragmented UTF-8 until a newline completes the record", async () => {
+  const f = await fixture();
   const encoded = Buffer.from(line(user(f.sessionId, "café", { uuid: "utf8" })), "utf8");
   const splitAt = encoded.indexOf(Buffer.from("é")) + 1;
   await writeFile(f.transcriptPath, encoded.subarray(0, splitAt));
@@ -180,16 +180,16 @@ test("holds partial lines and fragmented UTF-8 until a newline completes the rec
   assert.equal(complete.cursor.offset, encoded.length);
 });
 
-test("malformed rows yield metadata-only diagnostics with no raw text leakage", async (t) => {
-  const f = await fixture(t, { content: "{private malformed material}\n" });
+test("malformed rows yield metadata-only diagnostics with no raw text leakage", async () => {
+  const f = await fixture({ content: "{private malformed material}\n" });
   const result = await f.reader.poll();
   assert.deepEqual(result.events, []);
   assert.deepEqual(result.diagnostics, [{ code: "MALFORMED_ROW", offset: 0 }]);
   assert.doesNotMatch(JSON.stringify(result), /private malformed material/);
 });
 
-test("updates the cursor anchor while skipping a multi-chunk oversized row", async (t) => {
-  const f = await fixture(t, { reader: { maxReadBytes: 512, maxLineBytes: 256 } });
+test("updates the cursor anchor while skipping a multi-chunk oversized row", async () => {
+  const f = await fixture({ reader: { maxReadBytes: 512, maxLineBytes: 256 } });
   await writeFile(f.transcriptPath, "x".repeat(1200));
   const first = await f.reader.poll();
   assert.equal(first.cursor.offset, 512);
@@ -204,8 +204,8 @@ test("updates the cursor anchor while skipping a multi-chunk oversized row", asy
   assert.equal(third.events[0].messageId, "after-chunks");
 });
 
-test("makes progress when maxReadBytes equals maxLineBytes and no newline is visible", async (t) => {
-  const f = await fixture(t, { reader: { maxReadBytes: 64, maxLineBytes: 64 } });
+test("makes progress when maxReadBytes equals maxLineBytes and no newline is visible", async () => {
+  const f = await fixture({ reader: { maxReadBytes: 64, maxLineBytes: 64 } });
   await writeFile(f.transcriptPath, "x".repeat(64));
   const result = await f.reader.poll();
   assert.equal(result.cursor.offset, 64);
@@ -213,8 +213,8 @@ test("makes progress when maxReadBytes equals maxLineBytes and no newline is vis
   assert.deepEqual(result.diagnostics, [{ code: "LINE_TOO_LARGE", offset: 0 }]);
 });
 
-test("signals truncation and rotation without replaying replacement contents", async (t) => {
-  const f = await fixture(t, { content: line(user("synthetic-session", "first", { uuid: "first" })) });
+test("signals truncation and rotation without replaying replacement contents", async () => {
+  const f = await fixture({ content: line(user("synthetic-session", "first", { uuid: "first" })) });
   const first = await f.reader.poll();
   await truncate(f.transcriptPath, 0);
   const truncated = await f.reader.poll(first.cursor);
@@ -241,8 +241,8 @@ test("signals truncation and rotation without replaying replacement contents", a
   assert.deepEqual(afterRotation.events.map((event) => event.messageId), ["after-rotation"]);
 });
 
-test("rejects transcript, cursor, row, and Stop-boundary session mismatches", async (t) => {
-  const f = await fixture(t);
+test("rejects transcript, cursor, row, and Stop-boundary session mismatches", async () => {
+  const f = await fixture();
   assert.throws(
     () => new ClaudeTranscriptReader({ sessionId: "other", transcriptPath: f.transcriptPath }),
     { code: "TRANSCRIPT_MISMATCH" },
@@ -264,8 +264,8 @@ test("rejects transcript, cursor, row, and Stop-boundary session mismatches", as
   }), { code: "INVALID_BOUNDARY" });
 });
 
-test("finalizes only the latest assistant after the latest human prompt", async (t) => {
-  const f = await fixture(t);
+test("finalizes only the latest assistant after the latest human prompt", async () => {
+  const f = await fixture();
   await appendFile(f.transcriptPath, [
     line(user(f.sessionId, "old prompt", { uuid: "old-user" })),
     line(assistant(f.sessionId, [{ type: "text", text: "old answer" }], { uuid: "old-answer" })),
@@ -287,8 +287,8 @@ test("finalizes only the latest assistant after the latest human prompt", async 
   assert.deepEqual(duplicate.events, []);
 });
 
-test("a Stop boundary cannot consume or finalize a later turn already present on disk", async (t) => {
-  const f = await fixture(t);
+test("a Stop boundary cannot consume or finalize a later turn already present on disk", async () => {
+  const f = await fixture();
   const firstTurn = [
     line(user(f.sessionId, "first prompt", { uuid: "first-user" })),
     line(assistant(f.sessionId, [{ type: "text", text: "first answer" }], { uuid: "first-answer" })),
@@ -308,8 +308,8 @@ test("a Stop boundary cannot consume or finalize a later turn already present on
   assert.deepEqual(second.events.map((event) => event.messageId), ["second-user", "second-answer"]);
 });
 
-test("defers a valid Stop boundary until pagination consumes through it", async (t) => {
-  const f = await fixture(t, { reader: { maxReadBytes: 256, maxLineBytes: 256 } });
+test("defers a valid Stop boundary until pagination consumes through it", async () => {
+  const f = await fixture({ reader: { maxReadBytes: 256, maxLineBytes: 256 } });
   const transcript = [
     line(user(f.sessionId, "p".repeat(80), { uuid: "paged-user" })),
     line(assistant(f.sessionId, [{ type: "text", text: "a".repeat(80) }], { uuid: "paged-answer" })),
@@ -325,8 +325,8 @@ test("defers a valid Stop boundary until pagination consumes through it", async 
   assert.equal(second.events.at(-1).messageId, "paged-answer");
 });
 
-test("finalizes from a successful main stop summary appended after the assistant", async (t) => {
-  const f = await fixture(t);
+test("finalizes from a successful main stop summary appended after the assistant", async () => {
+  const f = await fixture();
   await appendFile(f.transcriptPath, line(user(f.sessionId, "prompt", { uuid: "summary-user" })));
 
   // The Stop hook snapshot can arrive before Claude flushes either the assistant
@@ -354,8 +354,8 @@ test("finalizes from a successful main stop summary appended after the assistant
   assert.deepEqual(duplicate.events, []);
 });
 
-test("does not finalize PreToolUse, non-terminal, tool-use, prevented, sidechain, or mis-parented summaries", async (t) => {
-  const f = await fixture(t);
+test("does not finalize PreToolUse, non-terminal, tool-use, prevented, sidechain, or mis-parented summaries", async () => {
+  const f = await fixture();
   await appendFile(f.transcriptPath, [
     line(user(f.sessionId, "prompt", { uuid: "guard-user" })),
     line(assistant(f.sessionId, [

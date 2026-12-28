@@ -106,7 +106,6 @@ async function postTokenForm({ apiBase, clientId, clientSecret = null, params, f
     refreshToken: parsed?.refresh_token ? String(parsed.refresh_token) : null,
     expiresAtMs: Number.isFinite(expiresInSec) && expiresInSec > 0 ? now() + expiresInSec * 1000 : null,
     scope: parsed?.scope ? String(parsed.scope) : null,
-    tokenType: parsed?.token_type ? String(parsed.token_type) : "bearer",
   };
 }
 

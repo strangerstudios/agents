@@ -152,7 +152,6 @@ export function DecisionsPanel({
   onOpenThread,
   onDiscussDecision,
   onSendChatMessage,
-  onPendingCountChange,
   onCardAction,
   agentNoun = "the orchestrator",
   withWorkers = true,
@@ -167,7 +166,6 @@ export function DecisionsPanel({
   onDiscussDecision?: (prefill: string) => void;
   /** Plain Chat delivery callback (when thread has no live harness session). */
   onSendChatMessage?: (text: string) => void | Promise<void>;
-  onPendingCountChange?: (count: number) => void;
   /** The user acted on a card here (answered, handed off, snoozed): keep this view open to show the result. */
   onCardAction?: () => void;
   /** Who reads the answers: "the orchestrator" (default) or, in a plain session chat, "the agent". */
@@ -263,8 +261,7 @@ export function DecisionsPanel({
     setWorkers([]);
     setLoading(false);
     setResolvedLoading(false);
-    onPendingCountChange?.(0);
-  }, [onPendingCountChange]);
+  }, []);
 
   const loadResolved = useCallback(async () => {
     const reqThread = threadId;
@@ -310,7 +307,6 @@ export function DecisionsPanel({
       setResolvedCount(0);
       setWorkers([]);
       setLoading(false);
-      onPendingCountChange?.(0);
       return;
     }
     const gen = getDecisionsCacheGeneration();
@@ -355,7 +351,6 @@ export function DecisionsPanel({
       if (nextOpenItems !== undefined) {
         setOpenDecisions(entry.openItems);
         const isOpen = (d: OrchestratorDecision) => (d.status === "pending" || d.status === "resolving") && !d.awaitingOrchestrator && !d.snoozed;
-        onPendingCountChange?.(entry.openItems.filter(isOpen).length);
         setExpandedId((prev) => (prev && entry.openItems.some((d) => d.id === prev && isOpen(d)) ? prev : (entry.openItems.find(isOpen)?.id ?? null)));
       }
       if (nextResolvedCount !== undefined) {
@@ -374,7 +369,7 @@ export function DecisionsPanel({
     } finally {
       if (mountedRef.current && seq === loadSeqRef.current) setLoading(false);
     }
-  }, [threadId, onPendingCountChange, withWorkers, loadResolved, handleDenied]);
+  }, [threadId, withWorkers, loadResolved, handleDenied]);
 
   // Scope/user change while mounted: clear displayed private state immediately and reload under the new scope.
   const prevScopeRef = useRef<string | null | undefined>(cacheScopeKey);
@@ -393,14 +388,13 @@ export function DecisionsPanel({
     setResolvedCount(0);
     setWorkers([]);
     setResolvedLoading(false);
-    onPendingCountChange?.(0);
     if (cacheScopeKey !== null && threadId) {
       setLoading(true);
       void load();
     } else {
       setLoading(false);
     }
-  }, [cacheScopeKey, threadId, load, onPendingCountChange]);
+  }, [cacheScopeKey, threadId, load]);
 
   useEffect(() => {
     if (prevThreadIdRef.current !== threadId) {

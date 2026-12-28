@@ -11,7 +11,7 @@ const EMPTY: PublishedLink[] = [];
  * bundle updated from anywhere (agent tool, CLI in a session, another tab)
  * reloads in the Artifacts view.
  */
-export function usePublishedLinks(threadId: string | null, enabled: boolean, refreshNonce = 0) {
+export function usePublishedLinks(threadId: string | null, enabled: boolean) {
   // Keyed by thread, so a switch never shows the previous chat's links.
   const [state, setState] = useState<{ threadId: string | null; links: PublishedLink[] }>({ threadId: null, links: [] });
   const [tick, setTick] = useState(0);
@@ -40,7 +40,7 @@ export function usePublishedLinks(threadId: string | null, enabled: boolean, ref
       clearInterval(timer);
       document.removeEventListener("visibilitychange", load);
     };
-  }, [threadId, enabled, refreshNonce, tick]);
+  }, [threadId, enabled, tick]);
 
   const links = enabled && threadId && state.threadId === threadId ? state.links : EMPTY;
   return { links, refresh };

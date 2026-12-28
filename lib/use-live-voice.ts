@@ -56,7 +56,6 @@ import {
 
 export const LIVE_GATED_HANGUP_MS = 60_000;
 export const LIVE_IDLE_HANGUP_MS = 5 * 60_000;
-export { LIVE_BARGE_CONFIRM_MS };
 export const LIVE_PROGRESS_FIRST_MS = 10_000;
 export const LIVE_PROGRESS_EVERY_MS = 15_000;
 const LIVE_RMS_HISTORY_MS = 4_000;

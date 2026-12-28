@@ -11,7 +11,7 @@ export function registerSchedulerHooks() {
 
   addFilter(
     "sidebar:menuItems",
-    (items: (PluginMenuItem & { adminOnly?: boolean; adminModeOnly?: boolean })[]) => [
+    (items: (PluginMenuItem & { adminOnly?: boolean })[]) => [
       ...items,
       {
         id: "scheduler",

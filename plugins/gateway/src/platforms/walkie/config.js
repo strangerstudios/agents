@@ -36,7 +36,6 @@ export function normalizeWalkieConfig(walkieConfig, logger = console) {
     channels.push({
       id: entry.id,
       secret,
-      secretEnv: entry.secret_env,
       kind: entry.kind || "peer",
       peer: entry.peer || null,
       // Tier is bound to the channel (the secret is the credential), not to the

@@ -787,7 +787,7 @@ export class SlackWorkspaceClient {
       && await this.isPassingStaffMention({ client, event, user, resolution, assistantName, selfUserId })) {
       return;
     }
-    const profile = getProfileDefinition(this.deployment, resolution.profileName, resolution.permissionLevel);
+    const profile = getProfileDefinition(this.deployment, resolution.profileName);
     const channelName = await resolveSlackChannelName(client, event.channel, { isDM });
 
     const normalizedText = await normalizeSlackTextWithLookups(client, eventText, { botUserId: selfUserId, botName: assistantName });

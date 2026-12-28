@@ -1205,11 +1205,6 @@ export function workerOrchestratorState(userId: number, ids?: string[]): { open:
   return { open, cutoffs };
 }
 
-/** Worker threads linked to an unarchived orchestrator whose session is open. */
-export function workersWithOpenOrchestrator(userId: number, ids?: string[]): Set<string> {
-  return workerOrchestratorState(userId, ids).open;
-}
-
 /** How long a blocked worker stays out of Blocked after its orchestrator was told about it. */
 export const BLOCKED_HANDOFF_MS = 10 * 60_000;
 

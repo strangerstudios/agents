@@ -110,9 +110,9 @@ export function isCacheProbablyWarm(
 export function selectConversationWindow<T extends ContextMessage>(
   messages: T[],
   keepRecentTokens = DEFAULT_KEEP_RECENT_TOKENS,
-): { kept: T[]; compacted: T[]; keptTokens: number; compactedTokens: number } {
+): { kept: T[]; compacted: T[] } {
   if (messages.length <= 2) {
-    return { kept: [...messages], compacted: [], keptTokens: estimateTokens(messages), compactedTokens: 0 };
+    return { kept: [...messages], compacted: [] };
   }
 
   const firstUserIndex = messages.findIndex((message) => message.role === "user");
@@ -138,12 +138,7 @@ export function selectConversationWindow<T extends ContextMessage>(
   for (let index = 0; index < messages.length; index += 1) {
     (keptIndexes.has(index) ? kept : compacted).push(messages[index]);
   }
-  return {
-    kept,
-    compacted,
-    keptTokens,
-    compactedTokens: estimateTokens(compacted),
-  };
+  return { kept, compacted };
 }
 
 export function renderCheckpointTranscript(messages: ContextMessage[], maxChars = 120_000): string {

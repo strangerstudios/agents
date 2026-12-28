@@ -71,7 +71,7 @@ export class WalkieChannelClient {
     // not the sender's self-declared handle. Validate the configured tier
     // resolves to a profile; fall back to chat (fail-safe, never fail-open).
     this.permissionLevel = channel.permissionLevel || "chat";
-    if (!getProfileDefinition(this.deployment, this.permissionLevel, this.permissionLevel)) {
+    if (!getProfileDefinition(this.deployment, this.permissionLevel)) {
       this.logger.warn?.(`[agents-gateway][walkie][${channel.id}] unknown permission_level "${this.permissionLevel}" — falling back to chat`);
       this.permissionLevel = "chat";
     }
@@ -225,7 +225,7 @@ export class WalkieChannelClient {
   async processSelfEcho(msg) {
     const rawText = msg.text || "";
     if (/\[walkie-selftest\]/i.test(rawText)) return;
-    const text = normalizeWalkieText(rawText, { selfId: this.walkieId, fromId: msg.from });
+    const text = normalizeWalkieText(rawText, { selfId: this.walkieId });
     if (!text) return;
     if (this.consumeSelfSendEcho(text)) return;
 
@@ -347,15 +347,11 @@ export class WalkieChannelClient {
       return;
     }
 
-    const text = normalizeWalkieText(rawText, { selfId: this.walkieId, fromId });
+    const text = normalizeWalkieText(rawText, { selfId: this.walkieId });
     if (!text) return;
 
     const guardState = this.getGuardState(threadId);
-    const decision = decideResponse(guardState, {
-      incomingText: text,
-      fromId,
-      botUserId: this.walkieId,
-    });
+    const decision = decideResponse(guardState, { incomingText: text });
 
     // Tier is bound to the channel, not the sender. The handle (fromId) is a
     // label only — used for the relay line, history, and loop-guard, never for
@@ -365,7 +361,7 @@ export class WalkieChannelClient {
     const permissionLevel = this.permissionLevel;
     const profileName = permissionLevel;
     const personId = this.channel.peer || msg.declaredSender || this.knownAgents[fromId] || fromId;
-    const profile = getProfileDefinition(this.deployment, profileName, permissionLevel);
+    const profile = getProfileDefinition(this.deployment, profileName);
 
     // Always store the inbound regardless of decision so history reflects
     // what actually arrived. Loop-guard state mirrors it.

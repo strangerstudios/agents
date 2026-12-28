@@ -494,7 +494,6 @@ function formatTweetBlock(tweet: Record<string, unknown>, label?: string): strin
 }
 
 async function readX(
-  url: string,
   parsed: URL,
   ctx: { config: TregConfig; fetchImpl: TregFetchLike; signal?: AbortSignal },
 ): Promise<TregReadResult | null> {
@@ -681,7 +680,7 @@ export async function readViaTreg(
     } else if (matchesHost(h, "instagram.com")) {
       result = await readInstagram(url, parsed, ctx);
     } else if (matchesHost(h, "twitter.com") || matchesHost(h, "x.com")) {
-      result = await readX(url, parsed, ctx);
+      result = await readX(parsed, ctx);
     } else if (matchesHost(h, "tiktok.com")) {
       result = await readTikTok(url, parsed, ctx);
     }

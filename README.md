@@ -69,9 +69,7 @@ Then customize the app name, assistant identity, and UI copy:
   "appName": "Atlas",
   "assistantName": "Atlas",
   "assistantLabel": "ATLAS",
-  "inputPlaceholder": "Ask Atlas something. Enter sends, Shift+Enter for new line.",
-  "welcomeHeading": "Ready to chat.",
-  "welcomeSubheading": "Pick a model and start a conversation."
+  "inputPlaceholder": "Ask Atlas something. Enter sends, Shift+Enter for new line."
 }
 ```
 

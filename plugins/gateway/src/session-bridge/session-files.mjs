@@ -193,7 +193,7 @@ export class SessionFileStore {
       generation = (await readFileNoSymlink(currentPath, 256)).toString("utf8").trim();
     } catch (error) {
       if (error?.code === "ENOENT") {
-        return { sessionDir, generationDir: null, manifest: emptyManifest(identity) };
+        return { sessionDir, manifest: emptyManifest(identity) };
       }
       throw error;
     }
@@ -212,7 +212,7 @@ export class SessionFileStore {
       throw new SessionFileError("CORRUPT_MANIFEST", "session file manifest is invalid", { cause: error });
     }
     validateStoredManifest(manifest, identity);
-    return { sessionDir, generationDir, manifest };
+    return { sessionDir, manifest };
   }
 
   async #ensureSessionDirectory(identity) {

@@ -35,7 +35,6 @@ export type SmartTreeNode = {
   status?: SmartFileStatus;
   at: number;
   hasEdit: boolean;
-  hasRead: boolean;
   children: SmartTreeNode[];
 };
 
@@ -54,7 +53,6 @@ export function buildSmartTree(
     type: "directory",
     at: 0,
     hasEdit: false,
-    hasRead: false,
     children: [],
   };
 
@@ -72,9 +70,7 @@ export function buildSmartTree(
     const parts = item.path.split("/").filter(Boolean);
     if (!parts.length) continue;
     const isEdit = item.status !== "read";
-    const isRead = item.status === "read";
     if (isEdit) root.hasEdit = true;
-    if (isRead) root.hasRead = true;
     root.at = Math.max(root.at, item.at);
 
     let cur = root;
@@ -91,14 +87,12 @@ export function buildSmartTree(
           status: isFile ? item.status : undefined,
           at: item.at,
           hasEdit: isEdit,
-          hasRead: isRead,
           children: [],
         };
         cur.children.push(existing);
       } else {
         existing.at = Math.max(existing.at, item.at);
         if (isEdit) existing.hasEdit = true;
-        if (isRead) existing.hasRead = true;
         if (isFile) existing.status = item.status;
       }
       cur = existing;

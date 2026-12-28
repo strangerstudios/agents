@@ -445,14 +445,12 @@ export async function POST(request: Request) {
               email: session.email,
               name: session.name,
               role: session.role,
-              toolProfile: session.toolProfile,
             },
             {
               skillId: effectiveSkillId,
               threadId,
               agentSlug: activeAgentSlug,
               workspace: sessionWorkspace,
-              workspacePolicy,
             },
           ),
     ]);

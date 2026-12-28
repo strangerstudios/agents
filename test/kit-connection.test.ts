@@ -32,10 +32,9 @@ process.chdir(tmp);
 
 const kit = await import("../plugins/kit/index" + ".ts");
 const conn = await import("../lib/sessions/connection-proxy" + ".ts");
-const { addFilter, applyFilters } = await import("../lib/plugins/hooks" + ".ts");
+const { addFilter } = await import("../lib/plugins/hooks" + ".ts");
 const { getDb, insertApiKey } = await import("../lib/db" + ".ts");
 const { hashApiKey } = await import("../lib/api-auth" + ".ts");
-const { createSessionToken } = await import("../lib/auth" + ".ts");
 const { getSharedPluginSecret } = await import("../lib/secrets" + ".ts");
 const saveRoute = await import("../app/api/manage/shared-secrets/[plugin]/route" + ".ts");
 const testRoute = await import("../app/api/manage/shared-secrets/[plugin]/test/route" + ".ts");
@@ -55,11 +54,6 @@ db.prepare("INSERT INTO users (id, email, name, role) VALUES (?, ?, ?, 'member')
 for (const uid of [1, 2] as const) {
   insertApiKey({ id: `k${uid}`, userId: uid, name: "t", keyHash: hashApiKey(`fg_key${uid}`), keyPrefix: "fg_key" });
 }
-const jwt = {
-  1: await createSessionToken(1, "admin@acme.test", "admin", "admin", []),
-  2: await createSessionToken(2, "sam@acme.test", "member", "member", []),
-};
-
 function seedWorkspace(id: string, name: string, proxies: string[]) {
   const meta = JSON.stringify({
     sessions: {

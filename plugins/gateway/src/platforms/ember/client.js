@@ -735,7 +735,7 @@ export class EmberClient {
 
     const profile = delivery.peerTrigger
       ? this.deployment.profiles?.named?.[resolution.profileName] || null
-      : getProfileDefinition(this.deployment, resolution.profileName, resolution.permissionLevel);
+      : getProfileDefinition(this.deployment, resolution.profileName);
     const channelId = delivery.roomId;
     // Top-level room/DM messages share the room's timeline; a thread is keyed by room + parent.
     const threadId = delivery.threadParentId ? `${delivery.roomId}:${delivery.threadParentId}` : delivery.roomId;

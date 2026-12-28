@@ -72,7 +72,7 @@ export function resolveSlackUserProfile(config, userInfo, { workspace } = {}) {
   return { permissionLevel: "chat", profileName: "chat", reason: "default", personId: null };
 }
 
-export function getProfileDefinition(config, profileName, permissionLevel) {
+export function getProfileDefinition(config, profileName) {
   if (profileName === "admin") {
     return config.profiles?.defaults?.admin || null;
   }

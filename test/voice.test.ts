@@ -1240,14 +1240,13 @@ test("pre-session -> live session handoff stays eligible and waits for post-work
 test("blocked dialogs pause turn completion, format concise captions, and resume tracking or listening cleanly", () => {
   assert.equal(voice.formatBlockedCaption(null), "Waiting for your choice above…");
   assert.equal(
-    voice.formatBlockedCaption({ dialogUp: true, route: "refuse", question: "Allow **Bash** `rm -rf dist`?" }),
+    voice.formatBlockedCaption({ dialogUp: true, question: "Allow **Bash** `rm -rf dist`?" }),
     "Waiting for your choice above: Allow Bash rm -rf dist?",
   );
 
   // Long question truncates cleanly.
   const longCaption = voice.formatBlockedCaption({
     dialogUp: true,
-    route: "answer",
     question: "A".repeat(180),
   });
   assert.ok(longCaption.endsWith("…"));

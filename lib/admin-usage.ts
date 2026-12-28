@@ -855,7 +855,6 @@ async function collectClaudeTokenQuota(
 /** Parses Anthropic's /api/oauth/usage payload into normalized quota meters. */
 export function parseAnthropicOAuthUsageResponse(
   body: Record<string, unknown>,
-  planLabel: string | null = null,
 ): Omit<ClaudeSubQuota, "stale" | "error"> {
   const limits = Array.isArray(body.limits) ? (body.limits as Array<Record<string, unknown>>) : [];
   const weeklyLimits = limits.filter((l) => l.group === "weekly");
@@ -880,7 +879,7 @@ export function parseAnthropicOAuthUsageResponse(
     five_hour_pct: numberOrNull(fiveHour.utilization),
     five_hour_resets_at: typeof fiveHour.resets_at === "string" ? fiveHour.resets_at : null,
     scoped,
-    plan: planLabel,
+    plan: null,
     overage: {
       enabled: Boolean(extra.is_enabled),
       used_usd: usedCredits === null ? null : roundMoney(usedCredits / div),

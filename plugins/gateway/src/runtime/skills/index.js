@@ -322,7 +322,7 @@ export async function detectAndRoute({ deployment, context, acl, text, history, 
       channelId, threadTs, client,
       frontmatter: skill.frontmatter, body: skill.body, skillFile: skill.filename,
       threadContext: history,
-      ackTs, platform: context.platform,
+      platform: context.platform,
     });
     if (ackTs && handle?.id) {
       getUndoWindow().set(ackTs, {

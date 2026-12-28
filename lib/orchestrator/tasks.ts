@@ -433,11 +433,11 @@ export function listTaskTree(orchestratorThreadId: string, opts: { status?: "ope
 }
 
 /** Cancel a wrapped-up worker's open tasks (all but WRAP_UP_KEEPS). Returns the ids cancelled. */
-export function cancelOpenTasksForWorker(workerThreadId: string, note = "worker wrapped up"): string[] {
+export function cancelOpenTasksForWorker(workerThreadId: string): string[] {
   const ids = (getDb().prepare(
     `SELECT id FROM orchestrator_tasks WHERE worker_thread_id = ? AND status NOT IN (${WRAP_UP_KEEPS.map(() => "?").join(", ")})`,
   ).all(workerThreadId, ...WRAP_UP_KEEPS) as Array<{ id: string }>).map((r) => r.id);
-  for (const id of ids) applyTaskChange(id, { status: "cancelled", note });
+  for (const id of ids) applyTaskChange(id, { status: "cancelled", note: "worker wrapped up" });
   return ids;
 }
 

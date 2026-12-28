@@ -618,8 +618,8 @@ export async function resolveSlackMentions(client, texts, { botUserId = "", user
 }
 
 // normalizeSlackText with mention names resolved through `client`.
-export async function normalizeSlackTextWithLookups(client, text = "", { botUserId = "", botName = "", users } = {}) {
-  const lookups = await resolveSlackMentions(client, text, { botUserId, users });
+export async function normalizeSlackTextWithLookups(client, text = "", { botUserId = "", botName = "" } = {}) {
+  const lookups = await resolveSlackMentions(client, text, { botUserId });
   return normalizeSlackText(text, { botUserId, botName, ...lookups });
 }
 

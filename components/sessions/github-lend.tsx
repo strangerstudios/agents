@@ -9,7 +9,7 @@ type State = { available: boolean; lent: boolean; expiresAt: string | null; acco
 
 const minutesLeft = (expiresAt: string) => Math.max(0, Math.ceil((Date.parse(expiresAt.replace(" ", "T") + "Z") - Date.now()) / 60_000));
 
-export function GitHubLend({ threadId, onOpenSettings }: { threadId: string; onOpenSettings?: () => void }) {
+export function GitHubLend({ threadId }: { threadId: string }) {
   const { isEnabled } = useFeatures();
   const on = isEnabled("sessions.github_grants");
   const [state, setState] = useState<State | null>(null);
@@ -46,9 +46,7 @@ export function GitHubLend({ threadId, onOpenSettings }: { threadId: string; onO
       {!state.account.connected ? (
         <>
           <span>GitHub: no token saved.</span>
-          {onOpenSettings
-            ? <button className={link} onClick={onOpenSettings} style={{ color: "var(--fg-accent)" }} type="button">Add one in Settings</button>
-            : <span>Add one in Settings → General.</span>}
+          <span>Add one in Settings → General.</span>
         </>
       ) : state.lent && state.expiresAt ? (
         <>

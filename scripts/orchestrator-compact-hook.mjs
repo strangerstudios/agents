@@ -66,9 +66,9 @@ export function orchestratorThread(env = process.env) {
 
 /**
  * Claim the hand-back for the compaction that just happened; the text to inject, or null.
- * @param {{ env?: Record<string, string | undefined>, fetchImpl?: (url: string, init: RequestInit) => Promise<Response>, trigger?: string | null, harness?: string | null }} [opts]
+ * @param {{ env?: Record<string, string | undefined>, fetchImpl?: (url: string, init: RequestInit) => Promise<Response>, harness?: string | null }} [opts]
  */
-export async function claimHandback({ env = process.env, fetchImpl = fetch, trigger = null, harness = null } = {}) {
+export async function claimHandback({ env = process.env, fetchImpl = fetch, harness = null } = {}) {
   const threadId = orchestratorThread(env);
   const base = env.STRANGER_AGENTS_API_BASE?.trim().replace(/\/+$/, "");
   const key = env.STRANGER_AGENTS_API_KEY?.trim();
@@ -76,7 +76,7 @@ export async function claimHandback({ env = process.env, fetchImpl = fetch, trig
   const res = await fetchImpl(`${base}/api/orchestrator/compactions`, {
     method: "POST",
     headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
-    body: JSON.stringify({ threadId, ...(trigger ? { trigger } : {}), ...(harness ? { harness } : {}) }),
+    body: JSON.stringify({ threadId, ...(harness ? { harness } : {}) }),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!res.ok) return null;

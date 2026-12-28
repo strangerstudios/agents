@@ -9,7 +9,6 @@ audio/<name>.mp3, trimmed from the start point and faded at the end only.
 from __future__ import annotations
 
 import json
-import shutil
 import sys
 import tempfile
 from pathlib import Path

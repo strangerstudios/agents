@@ -22,7 +22,7 @@ import {
   useState,
   type CSSProperties,
 } from "react";
-import { registerComponent, type DashboardWidget } from "@/lib/plugins/types";
+import { registerComponent } from "@/lib/plugins/types";
 import { userGet, userSet } from "@/lib/user-storage";
 import { useFeatures } from "@/lib/features-client";
 
@@ -2629,11 +2629,6 @@ function DepthButton({
 
 // ─── Dashboard widget preview card ───
 
-type DashCardProps = {
-  widget: DashboardWidget;
-  selected?: boolean;
-};
-
 // Stats shape mirrors lib/feeds.ts FeedsStats. Duplicated here as a type-only
 // contract so the widget renders cleanly without importing server-only modules.
 type DashPeriod = { added: number; consumed: number; skim: number; read: number; deep: number };
@@ -2786,7 +2781,7 @@ function StatTable({
   );
 }
 
-function FeedsDashCard(_props: DashCardProps) {
+function FeedsDashCard() {
   const [stats, setStats] = useState<DashStats | null>(null);
   const [loaded, setLoaded] = useState(false);
 

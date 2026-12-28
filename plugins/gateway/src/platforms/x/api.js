@@ -330,7 +330,6 @@ export class XApiClient {
     });
     return {
       following: Boolean(res?.data?.following),
-      pendingFollow: Boolean(res?.data?.pending_follow),
     };
   }
 

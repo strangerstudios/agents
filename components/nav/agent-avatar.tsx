@@ -18,8 +18,6 @@ const FALLBACK_COLORS = ["#d97706", "#059669", "#4f46e5", "#be185d", "#0e7490"];
 
 export const HARNESS_NAMES: Record<string, string> = { claude: "Claude Code", codex: "Codex", pi: "pi", agy: "Antigravity", shell: "Shell" };
 
-export type { AvatarState };
-
 const STATE_LABEL: Record<NonNullable<AvatarState>, string> = { working: "working", needs: "reply waiting", blocked: "blocked, needs you" };
 
 /** Outline per state: color token, weight, line style. */

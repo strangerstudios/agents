@@ -284,10 +284,6 @@ export class VoicePcmCapture {
     return this.capturing;
   }
 
-  get isPaused(): boolean {
-    return this.paused;
-  }
-
   get bufferedSamples(): number {
     return this.activeSamples;
   }
@@ -524,11 +520,11 @@ export async function attachWorkletCapture(opts: {
       }
     };
 
-    const resolveAllPendingDrains = (cancelled: boolean) => {
+    const cancelAllPendingDrains = () => {
       for (const [id, entry] of pendingDrains.entries()) {
         clearTimeout(entry.timer);
         pendingDrains.delete(id);
-        entry.resolve({ samplesEmitted: 0, durationMs: 0, cancelled });
+        entry.resolve({ samplesEmitted: 0, durationMs: 0, cancelled: true });
       }
     };
 
@@ -623,7 +619,7 @@ export async function attachWorkletCapture(opts: {
       },
       dispose: () => {
         disposed = true;
-        resolveAllPendingDrains(true);
+        cancelAllPendingDrains();
         workletNode.port.onmessage = null;
         try { sourceNode.disconnect(workletNode); } catch { /* noop */ }
         try { workletNode.disconnect(); } catch { /* noop */ }

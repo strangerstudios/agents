@@ -154,11 +154,6 @@ function isUserId(v: unknown): v is number {
   return typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 }
 
-/** Non-admin user ids listed on the workspace (empty when it runs no harness). */
-export function workspaceSessionUsers(ws: WorkspaceLike): number[] {
-  return readSessionsConfig(ws).users ?? [];
-}
-
 /**
  * Whether a caller may run sessions, and use Files and Terminal, in a workspace:
  * admins anywhere; others only where `sessions.users` lists them AND the workspace's

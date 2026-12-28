@@ -39,14 +39,13 @@ export function useElapsed(startedAt: number | null, active: boolean): number {
   return startedAt == null ? 0 : Math.max(0, now - startedAt);
 }
 
-/** Current time, ticking every `ms` while active (one interval per caller). */
-export function useNow(active: boolean, ms = 500): number {
+/** Current time, ticking every `ms` (one interval per caller). */
+export function useNow(ms = 500): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!active) return;
     const id = setInterval(() => setNow(Date.now()), ms);
     return () => clearInterval(id);
-  }, [active, ms]);
+  }, [ms]);
   return now;
 }
 

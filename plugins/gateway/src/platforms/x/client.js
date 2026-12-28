@@ -1002,7 +1002,7 @@ export class XClient {
     const cleanedText = stripLeadingMentions(rawText, this.botUsername);
     if (!cleanedText) return;
 
-    const profile = getProfileDefinition(this.deployment, resolution.profileName, resolution.permissionLevel);
+    const profile = getProfileDefinition(this.deployment, resolution.profileName);
     const authorDisplay = authorUsername
       ? (authorName && authorName !== authorUsername ? `${authorName} (@${authorUsername})` : `@${authorUsername}`)
       : authorId;
@@ -1276,7 +1276,7 @@ export class XClient {
     const rawText = String(event?.text || "").trim();
     if (!rawText) return;
 
-    const profile = getProfileDefinition(this.deployment, resolution.profileName, resolution.permissionLevel);
+    const profile = getProfileDefinition(this.deployment, resolution.profileName);
     const authorDisplay = authorUsername
       ? (authorName && authorName !== authorUsername ? `${authorName} (@${authorUsername})` : `@${authorUsername}`)
       : authorId;

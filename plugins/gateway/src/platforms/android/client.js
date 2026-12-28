@@ -767,7 +767,7 @@ export class AndroidChannelClient {
   // Tool categories and skills granted to the app's owner, so the voice relay's prompt matches this deployment.
   async describeCapabilities() {
     const resolution = this.resolveProfile();
-    const profile = getProfileDefinition(this.deployment, resolution.profileName, resolution.permissionLevel);
+    const profile = getProfileDefinition(this.deployment, resolution.profileName);
     const context = { platform: "android", workspace: this.settings.workspaceId, permissionLevel: resolution.permissionLevel, isDM: true };
     const acl = resolveAcl({ deployment: this.deployment, context, profileName: resolution.profileName, profile });
     let skills = [];
@@ -901,7 +901,7 @@ export class AndroidChannelClient {
     this.emitThread(threadId);
 
     const resolution = this.resolveProfile();
-    const profile = getProfileDefinition(this.deployment, resolution.profileName, resolution.permissionLevel);
+    const profile = getProfileDefinition(this.deployment, resolution.profileName);
     const session = this.sessionFor(threadId);
     const thread = this.store.getThread(threadId);
     const context = {

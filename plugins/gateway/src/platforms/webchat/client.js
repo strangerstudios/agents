@@ -1109,7 +1109,7 @@ export class WebchatClient {
   staffResolution() {
     const name = this.settings.staffProfile;
     if (name && name !== "admin") {
-      return { permissionLevel: name, profileName: name, profile: getProfileDefinition(this.deployment, name, name), allowlist: null };
+      return { permissionLevel: name, profileName: name, profile: getProfileDefinition(this.deployment, name), allowlist: null };
     }
     return {
       permissionLevel: "webchat-staff",

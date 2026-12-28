@@ -222,7 +222,7 @@ export function matchByName(portfolios, name) {
   return { match: null, candidates: partial.length ? partial : portfolios };
 }
 
-export function createPortfolio(db, viewer, { name, kind, visibility = "private", startingCash = null, notes = null, accountType = null, makeDefault }) {
+export function createPortfolio(db, viewer, { name, kind, visibility = "private", startingCash = null, notes = null, accountType = null }) {
   const cleanName = String(name || "").trim();
   if (!cleanName || cleanName.length > 60) throw new Error("Portfolio name must be 1-60 characters.");
   if (!["paper", "real"].includes(kind)) throw new Error('kind must be "paper" or "real".');
@@ -231,7 +231,7 @@ export function createPortfolio(db, viewer, { name, kind, visibility = "private"
   if (existing.some((p) => p.name.toLowerCase() === cleanName.toLowerCase())) {
     throw new Error(`You already have a portfolio named "${cleanName}".`);
   }
-  const isDefault = makeDefault ?? !existing.some((p) => p.is_default && !p.archived_at);
+  const isDefault = !existing.some((p) => p.is_default && !p.archived_at);
   const create = db.transaction(() => {
     if (isDefault) db.prepare("UPDATE portfolios SET is_default = 0 WHERE owner_key = ?").run(viewer.key);
     const info = db.prepare(
@@ -439,7 +439,7 @@ export function daysUntil(expiry, now = new Date()) {
 // Load existing holdings as opening trades. mode: "new" (portfolio must be
 // empty), "add", or "replace" (voids every active trade first). Rows without
 // avg_cost must carry a snapshot price and are flagged basis-unknown.
-export function importPositions(db, portfolio, rows, { asOf, mode = "new", note, rawText, loggedBy, channelId } = {}) {
+export function importPositions(db, portfolio, rows, { asOf, mode = "new", note, loggedBy, channelId } = {}) {
   const active = listTrades(db, [portfolio.id]);
   if (mode === "new" && active.length) {
     throw new Error(`"${portfolio.name}" already has ${active.length} trades. Use mode "add" to append or "replace" to start it over from these holdings.`);
@@ -470,7 +470,7 @@ export function importPositions(db, portfolio, rows, { asOf, mode = "new", note,
     }
     const ids = legs.map((leg) => insertTrades(db, portfolio, [leg], {
       strategyLabel: "opening position", executedAt: asOf, note: [note, leg.note].filter(Boolean).join(" — ") || null,
-      rawText, loggedBy, channelId,
+      loggedBy, channelId,
     })[0]);
     return { ids, legs, voided };
   })();

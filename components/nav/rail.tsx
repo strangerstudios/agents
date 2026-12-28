@@ -163,7 +163,7 @@ function AccountButton({ email, labels, children }: { email: string | null; labe
 }
 
 /** A row inside the account menu. Add data-close-menu to close the menu on click. */
-export function AccountMenuItem({ icon, label, onClick, href, hint }: { icon: ReactNode; label: string; onClick?: () => void; href?: string; hint?: string }) {
+export function AccountMenuItem({ icon, label, onClick, hint }: { icon: ReactNode; label: string; onClick?: () => void; hint?: string }) {
   const cls = "flex min-h-11 w-full items-center gap-3 px-4 py-2.5 text-left text-sm transition hover:bg-[var(--fg-accent-subtle-bg)] md:min-h-0 md:gap-2.5 md:px-3 md:py-2 md:text-xs";
   const body = (
     <>
@@ -172,6 +172,5 @@ export function AccountMenuItem({ icon, label, onClick, href, hint }: { icon: Re
       {hint && <span className="text-[11px]" style={{ color: "var(--fg-text-dim)" }}>{hint}</span>}
     </>
   );
-  if (href) return <a className={cls} data-close-menu href={href} role="menuitem" style={{ color: "var(--fg-text)" }}>{body}</a>;
   return <button className={cls} data-close-menu onClick={onClick} role="menuitem" style={{ color: "var(--fg-text)" }} type="button">{body}</button>;
 }

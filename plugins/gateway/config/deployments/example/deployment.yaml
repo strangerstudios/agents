@@ -12,7 +12,6 @@
 deployment:
   id: example
   name: Stranger Agents Gateway
-  default_platform: slack
 
 # Used when the platform does not expose a valid requester timezone.
 time:

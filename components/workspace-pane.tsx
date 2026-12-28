@@ -44,7 +44,6 @@ type Workspace = {
   /** Why the folder can't be used from this machine (remote or unconfigured herdr server); no Files view. */
   files_blocked?: string | null;
   manifest?: TemplateInfo | null;
-  policy?: PolicySummary;
   activeThreadCount?: number;
   /** Project roots the Files view follows (lib/project-folders). */
   projectFolders?: string[];
@@ -115,20 +114,11 @@ function WritableBadge({ writable }: { writable: boolean | null | undefined }) {
 }
 
 type ManifestSource = { type: "data" | "plugin"; path: string; plugin?: string };
-type AllowDenySummary = { allow?: string[]; deny?: string[] };
-type PolicySummary = {
-  plugins: string[];
-  disabledPlugins: string[];
-  tools: AllowDenySummary;
-  skills: AllowDenySummary;
-  context: AllowDenySummary;
-};
 type TemplateInfo = {
   slug: string;
   name: string;
   description: string;
   source?: ManifestSource;
-  policy?: PolicySummary;
 };
 type WorkspaceSource = {
   id: string;
@@ -140,7 +130,6 @@ type WorkspaceSource = {
   root_path: string | null;
   status?: "building" | "ready" | "error" | "archived";
   source?: ManifestSource;
-  policy?: PolicySummary;
   activeInstanceCount: number;
   activeThreadCount: number;
 };
@@ -299,42 +288,6 @@ function SourceBadge({ source }: { source?: ManifestSource | null }) {
     <WorkspaceBadge title={source.path}>
       {label}
     </WorkspaceBadge>
-  );
-}
-
-function joinCompact(items: string[] | undefined, empty = "none") {
-  if (!items?.length) return empty;
-  if (items.length <= 5) return items.join(", ");
-  return `${items.slice(0, 5).join(", ")} +${items.length - 5}`;
-}
-
-function CapabilitySummary({ policy, compact = false }: { policy?: PolicySummary | null; compact?: boolean }) {
-  if (!policy) return null;
-  const rows = [
-    ["Plugins", joinCompact(policy.plugins, "default")],
-    ["Tools", joinCompact(policy.tools?.allow, "default")],
-    ["Skills", joinCompact(policy.skills?.allow, "default")],
-    ["Context", joinCompact(policy.context?.allow, "default")],
-  ] as const;
-  return (
-    <div
-      className={`space-y-1 ${compact ? "py-1" : "py-2"}`}
-    >
-      {rows.map(([label, value]) => (
-        <div key={label} className="flex gap-2 text-[10px]">
-          <span className="w-12 shrink-0 font-medium" style={{ color: "var(--fg-text-muted)" }}>{label}</span>
-          <span className="min-w-0 truncate" style={{ color: "var(--fg-text-dim)" }} title={value}>{value}</span>
-        </div>
-      ))}
-      {!!policy.disabledPlugins.length && (
-        <div className="flex gap-2 text-[10px]">
-          <span className="w-12 shrink-0 font-medium" style={{ color: "var(--fg-text-muted)" }}>Disabled</span>
-          <span className="min-w-0 truncate" style={{ color: "var(--fg-text-dim)" }} title={policy.disabledPlugins.join(", ")}>
-            {joinCompact(policy.disabledPlugins)}
-          </span>
-        </div>
-      )}
-    </div>
   );
 }
 
@@ -1558,171 +1511,7 @@ function WorkspaceSourceManifestPreview({ source }: { source: WorkspaceSource })
   );
 }
 
-// ─── Picker / create ───
-
-function WorkspacePicker({ onAttach }: { onAttach: (id: string) => void }) {
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
-  const [templates, setTemplates] = useState<TemplateInfo[]>([]);
-  const [creating, setCreating] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [form, setForm] = useState<{ name: string; kind: "linked" | "managed"; rootPath: string; manifestId: string }>({
-    name: "",
-    kind: "linked",
-    rootPath: "",
-    manifestId: "",
-  });
-  const [showCreate, setShowCreate] = useState(false);
-
-  const refresh = useCallback(async () => {
-    try {
-      const res = await fetch("/api/workspaces?probe=1");
-      if (!res.ok) return;
-      const data = await res.json();
-      setWorkspaces(data.workspaces || []);
-      setTemplates(data.templates || []);
-    } catch { /* network error — leave list as-is */ }
-  }, []);
-  useEffect(() => { refresh(); }, [refresh]);
-
-  async function handleCreate() {
-    setCreating(true);
-    setError(null);
-    try {
-      const res = await fetch("/api/workspaces", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: form.name,
-          kind: form.kind,
-          rootPath: form.kind === "linked" ? form.rootPath : undefined,
-          manifestId: form.kind === "managed" ? form.manifestId : undefined,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Create failed");
-      if (data.status === "error") throw new Error(`Build failed: ${JSON.parse(data.meta || "{}").error || "unknown"}`);
-      onAttach(data.id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Create failed");
-    } finally {
-      setCreating(false);
-    }
-  }
-
-  const ready = workspaces.filter((w) => w.status === "ready");
-  const selectedTemplate = templates.find((t) => t.slug === form.manifestId) || null;
-
-  return (
-    <div className="flex-1 overflow-y-auto p-3">
-      <div className="mb-2 text-xs font-medium" style={{ color: "var(--fg-text)" }}>Attach a workspace</div>
-      <div className="mb-4 text-[11px]" style={{ color: "var(--fg-text-dim)" }}>
-        This chat becomes a session inside the workspace: the agent&apos;s file and shell tools re-root to it, and you get a file browser + terminal here.
-      </div>
-
-      {ready.length > 0 && (
-        <div className="mb-4 space-y-1">
-          {ready.map((w) => (
-            <button
-              key={w.id}
-              className="flex w-full flex-col rounded-lg border px-3 py-2 text-left transition hover:opacity-80"
-              onClick={() => onAttach(w.id)}
-              style={{ borderColor: "var(--fg-elevated-border)" }}
-              type="button"
-            >
-              <span className="flex items-center gap-2 text-xs font-medium" style={{ color: "var(--fg-text)" }}>
-                <span className="min-w-0 truncate">{w.name}</span>
-                <WritableBadge writable={w.writable} />
-                <SourceBadge source={w.manifest?.source} />
-              </span>
-              <span className="text-[10px]" style={{ color: "var(--fg-text-dim)" }}>{w.kind} · {w.root_path}</span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {!showCreate ? (
-        <button className="rounded-lg border px-3 py-1.5 text-xs transition hover:opacity-80" onClick={() => setShowCreate(true)} style={btnStyle} type="button">
-          + New workspace
-        </button>
-      ) : (
-        <div className="space-y-2 rounded-lg border p-3" style={{ borderColor: "var(--fg-elevated-border)" }}>
-          <input
-            className="w-full rounded border px-2 py-1.5 text-xs outline-none"
-            onChange={(e) => setForm({ ...form, name: e.target.value })}
-            placeholder="Workspace name"
-            style={{ ...btnStyle, background: "var(--fg-page-bg)", color: "var(--fg-text)" }}
-            value={form.name}
-          />
-          <div className="flex gap-2 text-[11px]">
-            {(["linked", "managed"] as const).map((k) => (
-              <button
-                key={k}
-                className="rounded border px-2 py-1 transition"
-                onClick={() => setForm({ ...form, kind: k })}
-                style={form.kind === k ? accentBtnStyle : btnStyle}
-                type="button"
-              >
-                {k === "linked" ? "Link a directory" : "Build from manifest"}
-              </button>
-            ))}
-          </div>
-          {form.kind === "linked" ? (
-            <input
-              className="w-full rounded border px-2 py-1.5 text-xs outline-none"
-              onChange={(e) => setForm({ ...form, rootPath: e.target.value })}
-              placeholder="/absolute/path/on/the/box"
-              style={{ ...btnStyle, background: "var(--fg-page-bg)", color: "var(--fg-text)", fontFamily: "monospace" }}
-              value={form.rootPath}
-            />
-          ) : templates.length > 0 ? (
-            <select
-              className="w-full rounded border px-2 py-1.5 text-xs outline-none"
-              onChange={(e) => setForm({ ...form, manifestId: e.target.value })}
-              style={{ ...btnStyle, background: "var(--fg-page-bg)", color: "var(--fg-text)" }}
-              value={form.manifestId}
-            >
-              <option value="">Pick a manifest…</option>
-              {templates.map((t) => (
-                <option key={t.slug} value={t.slug}>
-                  {t.source?.type === "plugin" ? `[${t.source.plugin || "plugin"}] ` : "[local] "}
-                  {t.name} — {t.description}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <div className="text-[11px]" style={{ color: "var(--fg-text-dim)" }}>
-              No manifests yet. Add one at DATA_DIR/workspaces/templates/&lt;slug&gt;.md
-            </div>
-          )}
-          {form.kind === "managed" && selectedTemplate && (
-            <div className="space-y-2">
-              <div className="flex items-center gap-2 text-[11px]" style={{ color: "var(--fg-text-muted)" }}>
-                <span className="min-w-0 truncate">{selectedTemplate.name}</span>
-                <SourceBadge source={selectedTemplate.source} />
-              </div>
-              <CapabilitySummary policy={selectedTemplate.policy} compact />
-            </div>
-          )}
-          {error && <div className="text-[11px]" style={{ color: "rgb(248, 113, 113)" }}>{error}</div>}
-          <div className="flex gap-2">
-            <button
-              className="rounded px-3 py-1.5 text-xs font-medium transition hover:opacity-90 disabled:opacity-40"
-              disabled={creating || !form.name.trim() || (form.kind === "linked" ? !form.rootPath.trim() : !form.manifestId)}
-              onClick={handleCreate}
-              style={accentBtnStyle}
-              type="button"
-            >
-              {creating ? "Creating…" : "Create & attach"}
-            </button>
-            <button className="rounded border px-3 py-1.5 text-xs transition hover:opacity-80" onClick={() => setShowCreate(false)} style={btnStyle} type="button">
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
+// ─── Create ───
 
 function WorkspaceCreateForm({
   templates,
@@ -1918,7 +1707,6 @@ function WorkspaceAdminInspector({
           isAdmin
           workspaceId={workspace.id}
           onWorkspaceChange={onWorkspaceChange}
-          readOnly
         />
       )}
     </div>
@@ -2236,7 +2024,6 @@ export function WorkspacePane({
   onWorkspaceChange,
   onBreadcrumb,
   showTreeNonce = 0,
-  readOnly = false,
   refreshNonce = 0,
   openPath = null,
   focusDirs,
@@ -2255,7 +2042,6 @@ export function WorkspacePane({
   onBreadcrumb?: (dirPath: string) => boolean;
   /** Bump to close the open file and show the tree. */
   showTreeNonce?: number;
-  readOnly?: boolean;
   /** Open this file in the Files view (bump `nonce` to reopen). */
   openPath?: { path: string; nonce: number } | null;
   /** Bump when the host detects file mutations (agent tool writes) to revalidate the tree. */
@@ -2292,10 +2078,7 @@ export function WorkspacePane({
   }, [workspaceId]);
 
   if (!workspaceId) {
-    if (readOnly) {
-      return <div className="p-4 text-xs" style={{ color: "var(--fg-text-dim)" }}>No workspace attached.</div>;
-    }
-    return <WorkspacePicker onAttach={onWorkspaceChange} />;
+    return <div className="p-4 text-xs" style={{ color: "var(--fg-text-dim)" }}>No workspace attached.</div>;
   }
 
   if (loadError) {

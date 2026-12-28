@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { appConfig } from "@/config/app";
 import { assembleContext, isInvitedUser } from "@/lib/context";
 import { shouldAutoRecall } from "@/lib/access-policy";
-import { buildWorkspacePromptBlock, type DbWorkspace, type WorkspacePolicy } from "@/lib/workspaces";
+import { buildWorkspacePromptBlock, type DbWorkspace } from "@/lib/workspaces";
 import { isFeatureEnabled } from "@/lib/features";
 import { findRosterPerson, loadTeamRoster, teamRosterBlock } from "@/lib/team-roster";
 import { buildActiveUserBlock } from "@/lib/active-user";
@@ -51,7 +51,6 @@ type AppUser = {
   email: string;
   name?: string;
   role: string;
-  toolProfile: string;
 };
 
 // ─── File caches (loaded once, reused across requests) ───
@@ -177,7 +176,6 @@ export async function buildSystemPrompt(
     threadId?: string;
     agentSlug?: string | null;
     workspace?: DbWorkspace | null;
-    workspacePolicy?: WorkspacePolicy | null;
   },
 ): Promise<SystemSection[]> {
   const appName = appConfig.name;

@@ -2,7 +2,6 @@ import { loadDeploymentConfig } from "../config/load-config.js";
 import { registerConfigModels } from "../providers/catalog.js";
 import { loadToolPlugins, registerPluginMessengers } from "../runtime/tool-plugins.js";
 import { loadReviewPassPlugins } from "../runtime/review-passes.js";
-import { checkPdftotext } from "../runtime/document-extract.js";
 import { warnOnTurnBudgets } from "../runtime/turn-budget.js";
 import { loadSlackObserverPlugins } from "../platforms/slack/observer-plugins.js";
 import { SlackGatewayAdapter } from "../platforms/slack/adapter.js";

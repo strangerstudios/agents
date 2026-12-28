@@ -5029,7 +5029,7 @@ export function BrewChatWorkspace() {
   });
 
   const voiceBlocked: VoiceBlockedState | null = activeSessionHarness
-    ? (activeSessionVoice?.blocked ?? (activeSessionStatus === "blocked" ? { dialogUp: true, route: "refuse" } : null))
+    ? (activeSessionVoice?.blocked ?? (activeSessionStatus === "blocked" ? { dialogUp: true } : null))
     : null;
   const voiceIsTurnPending = activeSessionHarness
     ? isWorkspaceVoicePending({
@@ -5260,7 +5260,6 @@ export function BrewChatWorkspace() {
           onShowAllFiles={projectFocus.showAll}
           onWorkspaceChange={handleSetWorkspace}
           openPath={wsOpenPath}
-          readOnly
           refreshNonce={workspaceFilesNonce}
           showTreeNonce={wsShowTree}
           threadId={activeThreadId}

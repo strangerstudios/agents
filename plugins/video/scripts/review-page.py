@@ -52,7 +52,6 @@ EPILOG = """examples:
   python review-page.py review.json --out artifacts/review/index.html
 """
 
-VIDEO_EXT = {".mp4", ".webm", ".mov", ".m4v"}
 
 CSS = """
 :root { --bg:#f4f6f8; --panel:#ffffff; --ink:#14212b; --muted:#5b6b77; --line:#dde4ea; --accent:#0a5c8a;

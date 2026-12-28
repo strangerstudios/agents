@@ -94,10 +94,8 @@ export const appConfig = {
   },
 
   paths: {
-    // Root data directory: DB, uploads, context cache
+    // Root data directory: DB, uploads
     dataDir: process.env.DATA_DIR || ".data",
-    // Optional: local source repos accessible via file tools
-    reposDir: process.env.REPOS_DIR || "",
     // Optional: file the addIdea tool appends to. Empty = <dataDir>/IDEAS.md.
     ideasPath: process.env.STRANGER_AGENTS_IDEAS_PATH || "",
     // Optional: crier/notification service directory
@@ -127,8 +125,6 @@ export const appConfig = {
     // Files sorted alphabetically (use 01-, 02- prefixes to control order).
     // Empty = generic assistant.
     dir: process.env.PERSONALITY_DIR || "",
-    // Optional context cache (JSON with { formatted: string }) — injected as baseline context
-    contextCachePath: process.env.CONTEXT_CACHE_PATH || "",
     // Optional team roster JSON (lib/team-roster.ts) listed in the chat prompt so
     // the agent knows who's who. Empty = no roster.
     teamRosterPath: process.env.TEAM_ROSTER_PATH || "",

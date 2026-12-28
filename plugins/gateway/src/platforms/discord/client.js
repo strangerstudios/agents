@@ -383,7 +383,7 @@ export class DiscordClient {
     const workspaceLabel = isDM ? "Direct Message" : (message.guild?.name || message.guildId);
     const userInfo = { id: message.author.id, name: message.member?.displayName || message.author.username, email: null };
     const resolution = resolveDiscordUserProfile(this.deployment, userInfo, { workspace, adminId: this.adminId });
-    const profile = getProfileDefinition(this.deployment, resolution.profileName, resolution.permissionLevel);
+    const profile = getProfileDefinition(this.deployment, resolution.profileName);
 
     // Heads-up DM to the admin when a non-admin DMs the bot (public-server
     // awareness). Cooldown-gated per user; fire-and-forget.

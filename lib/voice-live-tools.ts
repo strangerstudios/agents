@@ -34,7 +34,6 @@ export type PendingVoiceDecision = {
   title: string;
   chosenIndex: number;
   optionLabel: string;
-  proposedAt: number;
   /** Timestamp when fixed proposal read-back finished playing (null until playback ends). */
   proposalReadyAt: number | null;
   expiresAt: number;
@@ -440,7 +439,6 @@ export class LiveToolDispatcher {
           title: decision.title,
           chosenIndex,
           optionLabel,
-          proposedAt: nowMs,
           proposalReadyAt: null,
           expiresAt: nowMs + LIVE_DECISION_CONFIRM_TTL_MS + LIVE_DECISION_READBACK_GRACE_MS,
         };

@@ -124,7 +124,7 @@ async function postTextSection({ client, channelId, threadTs, text, formatter })
 }
 
 /**
- * Post a complete skill result. Returns { sectionsPosted, filesUploaded }.
+ * Post a complete skill result.
  *
  * @param {object} args
  * @param {object} args.client - Slack WebClient
@@ -152,21 +152,16 @@ export async function postSkillOutput({ client, channelId, threadTs, rawOutput, 
       paths: [tmpPath, ...uploadPaths],
       initialComment: frontmatter.snippet_comment || `\`${skillName}\` finished.`,
     });
-    return { sectionsPosted: 0, filesUploaded: 1 + uploadPaths.length };
+    return;
   }
 
-  let sectionsPosted = 0;
-  let filesUploaded = 0;
   for (const section of sections) {
     const { cleanOutput, uploadPaths } = extractUploadMarkers(section);
     if (cleanOutput) {
       await postTextSection({ client, channelId, threadTs, text: cleanOutput, formatter });
-      sectionsPosted += 1;
     }
     if (uploadPaths.length > 0) {
       await uploadFiles({ client, channelId, threadTs, paths: uploadPaths, platform, allowedRoots });
-      filesUploaded += uploadPaths.length;
     }
   }
-  return { sectionsPosted, filesUploaded };
 }

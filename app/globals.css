@@ -861,28 +861,6 @@ textarea::placeholder {
   outline: none;
 }
 
-/* Workspace terminal (xterm) — visible scrollbar on the scrollback viewport.
-   xterm's viewport scrolls natively but the default scrollbar is invisible
-   against the dark terminal background. */
-.fg-terminal .xterm-viewport {
-  scrollbar-width: thin;
-  scrollbar-color: #4a5264 #0b0e14;
-}
-.fg-terminal .xterm-viewport::-webkit-scrollbar {
-  width: 10px;
-}
-.fg-terminal .xterm-viewport::-webkit-scrollbar-track {
-  background: #0b0e14;
-}
-.fg-terminal .xterm-viewport::-webkit-scrollbar-thumb {
-  background: #4a5264;
-  border-radius: 5px;
-  border: 2px solid #0b0e14;
-}
-.fg-terminal .xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: #5d6678;
-}
-
 /* Inbox avatar: one soft pulse of the state outline (played from JS, skipped under reduced motion). */
 .agent-avatar-pulse {
   position: absolute;

@@ -8,7 +8,6 @@ export type WebPushState = {
   /** This browser has a push subscription the server knows about. */
   subscribed: boolean;
   /** The browser can do Web Push (service worker + PushManager). */
-  supported: boolean;
 };
 
 function pushSupported(): boolean {
@@ -74,14 +73,14 @@ async function saveSubscription(sub: PushSubscription): Promise<boolean> {
  */
 export function useWebPush(opts: { featureOn: boolean; notificationsOn: boolean | null; signedIn: boolean }) {
   const { featureOn, notificationsOn, signedIn } = opts;
-  const [state, setState] = useState<WebPushState>({ configured: null, subscribed: false, supported: false });
+  const [state, setState] = useState<WebPushState>({ configured: null, subscribed: false });
 
   const enabling = useRef<Promise<boolean> | null>(null);
 
   const subscribe = useCallback(async (): Promise<boolean> => {
     try {
       const status = await fetch("/api/push").then((r) => (r.ok ? r.json() : null)) as { configured: boolean; publicKey: string | null } | null;
-      setState((s) => ({ ...s, configured: !!status?.configured, supported: true }));
+      setState((s) => ({ ...s, configured: !!status?.configured }));
       if (!status?.configured || !status.publicKey) return false;
       const reg = await navigator.serviceWorker.ready;
       const key = urlBase64ToBytes(status.publicKey);
@@ -120,7 +119,7 @@ export function useWebPush(opts: { featureOn: boolean; notificationsOn: boolean 
       const supported = pushSupported();
       const status = await fetch("/api/push").then((r) => (r.ok ? r.json() : null)).catch(() => null) as { configured: boolean } | null;
       if (cancelled) return;
-      setState((s) => ({ ...s, configured: !!status?.configured, supported }));
+      setState((s) => ({ ...s, configured: !!status?.configured }));
       if (!supported || !status?.configured) return;
       const granted = typeof Notification !== "undefined" && Notification.permission === "granted";
       if (notificationsOn && granted) await enable();

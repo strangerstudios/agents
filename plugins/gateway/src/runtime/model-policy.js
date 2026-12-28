@@ -372,7 +372,6 @@ export async function resolveModelPolicy({ policy, text, conversation, hasImages
     reasoningEffort: normalizedTierConfig.reasoning_effort,
     tier,
     proposedTier: tierDecision.tier,
-    stickyTier,
     reason,
     method: tierDecision.method,
     verify: tierDecision.verify ?? verifyHintByRegex(String(text || "").toLowerCase(), tier),

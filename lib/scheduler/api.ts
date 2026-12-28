@@ -42,15 +42,15 @@ export function serializeJobType(id: string) {
   };
 }
 
-export function errorResponse(error: unknown, status = 400) {
+export function errorResponse(error: unknown) {
   if (error instanceof z.ZodError) {
     return Response.json(
       { error: "validation failed", issues: error.issues },
-      { status },
+      { status: 400 },
     );
   }
   return Response.json(
     { error: error instanceof Error ? error.message : String(error) },
-    { status },
+    { status: 400 },
   );
 }

@@ -561,7 +561,6 @@ export function createArtifactTools(ctx: ArtifactToolContext = {}) {
             skillId: existing.skill_id || undefined,
           });
           artifactId = updated.id;
-          versions = nextVersions;
         }
 
         return {

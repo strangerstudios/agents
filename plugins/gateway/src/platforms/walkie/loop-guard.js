@@ -124,7 +124,7 @@ function phaseFromDepth(depth) {
  *       biases toward brevity. If `closeAfter` is true (short-message
  *       spiral case), append 🫡 to the reply and close the thread.
  */
-export function decideResponse(state, { incomingText, fromId, botUserId }) {
+export function decideResponse(state, { incomingText }) {
   if (state.closed) {
     return { action: "ignore", reason: "thread_already_closed" };
   }

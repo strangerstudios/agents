@@ -8,13 +8,13 @@ const MIN_BYTES = 8 * 1024;
  * Next only compresses pages and static files, so route handlers behind the
  * custom server (and a tunnel) otherwise go out raw.
  */
-export function compressedJson(request: Request, data: unknown, init?: ResponseInit): Response {
+export function compressedJson(request: Request, data: unknown): Response {
   const body = JSON.stringify(data);
-  const headers = new Headers(init?.headers);
+  const headers = new Headers();
   headers.set("Content-Type", "application/json");
   headers.append("Vary", "Accept-Encoding");
   const accepts = request.headers.get("accept-encoding") ?? "";
-  if (body.length < MIN_BYTES || !/\bgzip\b/.test(accepts)) return new Response(body, { ...init, headers });
+  if (body.length < MIN_BYTES || !/\bgzip\b/.test(accepts)) return new Response(body, { headers });
   headers.set("Content-Encoding", "gzip");
-  return new Response(new Uint8Array(gzipSync(body, { level: 6 })), { ...init, headers });
+  return new Response(new Uint8Array(gzipSync(body, { level: 6 })), { headers });
 }

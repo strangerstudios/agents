@@ -62,5 +62,5 @@ export function createWalkieFlagWatcher({ onDesiredChange, logger = console } = 
     debounceTimer = null;
   }
 
-  return { start, stop, flagPath };
+  return { start, stop };
 }

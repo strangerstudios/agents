@@ -7,7 +7,6 @@
 const jobs = new Map();           // jobId → JobState
 const pending = new Map();        // ackTs → PendingSuggestion
 const undoWindow = new Map();     // ackTs → AutoRunUndo
-const outcomes = new Map();       // ackTs → outcome (telemetry)
 const watchdogAsks = new Map();   // ask message ts → watchdog controller (see watchdog.js)
 
 let sweepStarted = false;
@@ -44,10 +43,6 @@ export function countTotalActiveJobs() {
   return n;
 }
 
-export function recordOutcome(ackTs, outcome) {
-  outcomes.set(ackTs, { outcome, at: Date.now() });
-}
-
 export function startSweep({ intervalMs = 5 * 60 * 1000 } = {}) {
   if (sweepStarted) return;
   sweepStarted = true;
@@ -57,7 +52,6 @@ export function startSweep({ intervalMs = 5 * 60 * 1000 } = {}) {
     for (const [ts, sugg] of pending) {
       if (now > sugg.expiresAt) {
         pending.delete(ts);
-        recordOutcome(ts, "expired");
         droppedPending += 1;
       }
     }

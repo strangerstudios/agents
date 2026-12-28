@@ -66,14 +66,12 @@ export async function GET(request: Request) {
       email: session.email,
       name: session.name,
       role: session.role,
-      toolProfile: session.toolProfile,
     },
     {
       skillId,
       threadId: threadId !== "debug" ? threadId : undefined,
       agentSlug,
       workspace,
-      workspacePolicy,
     },
   );
   const pluginSections = filterPromptSectionsForWorkspacePolicy(

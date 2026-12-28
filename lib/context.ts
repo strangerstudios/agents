@@ -695,7 +695,7 @@ export function assembleContext(
 
   for (const section of sections) {
     if (section.id !== "agents") continue;
-    if (section.structure === "folders" && section.id === "agents") {
+    if (section.structure === "folders") {
       // Agents section: load all files from the resolved folder.
       // Per-thread agentSlug wins over the user's global selection so a chat
       // started for a specific agent loads that agent's identity/soul.

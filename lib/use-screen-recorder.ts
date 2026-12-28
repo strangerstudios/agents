@@ -11,7 +11,6 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { maxRecordingBytes, type RecordingQuality } from "@/lib/attachment-rules";
 
 export type RecorderState = "idle" | "starting" | "recording";
-export type { RecordingQuality };
 
 const MIME_TYPES = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm", "video/mp4;codecs=avc1,mp4a", "video/mp4"];
 

@@ -296,7 +296,7 @@ export class DiscordThreadWatcher {
       const userText = cleanText;
       const userInfo = { id: latestMsg.author.id, name: latestMsg.member?.displayName || latestMsg.author.username, email: null };
       const resolution = resolveDiscordUserProfile(this.deployment, userInfo, { workspace: thread.workspace, adminId: this.deployment.platforms?.discord?.admin_id || process.env.DISCORD_ADMIN_ID });
-      const profile = getProfileDefinition(this.deployment, resolution.profileName, resolution.permissionLevel);
+      const profile = getProfileDefinition(this.deployment, resolution.profileName);
       let images = [];
       if ((latestMsg.attachments?.size || 0) > 0) {
         try {

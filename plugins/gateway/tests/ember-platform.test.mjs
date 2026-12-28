@@ -444,7 +444,6 @@ test("ember_users.by_id maps an Ember id to a profile; emails are never used", (
 
 test("room reader stores new room messages and gives the ambient responder Slack-shaped history and replies", async () => {
   const { EmberRooms, nextCursor, emberTs } = await import("../src/platforms/ember/rooms.js");
-  const { getRecentMessagesDb } = await import("../src/history/messages.js").catch(() => ({}));
   assert.deepEqual(nextCursor(`<${ORIGIN}/rooms/r/k/messages?before=m5>; rel="next"`), { before: "m5" });
   assert.equal(emberTs("2026-11-10T12:00:00.500Z"), "1794312000.500000");
   const now = Date.now();

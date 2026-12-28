@@ -1171,7 +1171,7 @@ test("Wake guardrails: plain chats never auto-arm unsolicited wakes, and blocked
       isWorkspaceSession: true,
       isChatActive: false,
       assistantMessages: [{ id: "w1", text: "Need permission.", complete: false }],
-      blocked: { dialogUp: true, route: "refuse", question: "Allow Bash?" },
+      blocked: { dialogUp: true, question: "Allow Bash?" },
     });
     await flushTicks();
     assert.equal(latestVoice.state, "blocked");
@@ -2343,7 +2343,7 @@ test("M1 Hook #6: blocked dialog preserves active speech into paused draft inste
     fakeMicByteValue = 128;
 
     // Permission dialog pops up mid-sentence -> voice enters blocked AND preserves speech into draft!
-    await renderWith({ blocked: { dialogUp: true, route: "refuse", question: "Allow Bash?" } });
+    await renderWith({ blocked: { dialogUp: true, question: "Allow Bash?" } });
     await flushTicks(6);
     assert.equal(latestVoice.state, "blocked");
     assert.equal(latestVoice.draftPaused, true);

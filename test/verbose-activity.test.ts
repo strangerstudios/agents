@@ -19,11 +19,11 @@ test("tool titles read as plain words", () => {
 });
 
 test("key argument prefers url, then query, then path/command/task", () => {
-  assert.equal(toolKeyArg("readUrl", { url: "https://www.example.com/a/b/?x=1", depth: "deep" }), "example.com/a/b");
-  assert.equal(toolKeyArg("searchCode", { query: "is_meta", repo: "acme-core" }), "is_meta · acme-core");
-  assert.equal(toolKeyArg("readFile", { path: "src/app.ts" }), "src/app.ts");
-  assert.equal(toolKeyArg("x", { limit: 3 }), "");
-  assert.ok(toolKeyArg("q", { query: "y".repeat(500) }).length <= 80);
+  assert.equal(toolKeyArg({ url: "https://www.example.com/a/b/?x=1", depth: "deep" }), "example.com/a/b");
+  assert.equal(toolKeyArg({ query: "is_meta", repo: "acme-core" }), "is_meta · acme-core");
+  assert.equal(toolKeyArg({ path: "src/app.ts" }), "src/app.ts");
+  assert.equal(toolKeyArg({ limit: 3 }), "");
+  assert.ok(toolKeyArg({ query: "y".repeat(500) }).length <= 80);
 });
 
 test("result briefs summarize common output shapes", () => {
@@ -195,13 +195,13 @@ test("a tool that returns { error } is marked failed even when tool-end said ok"
 
 test("key arguments and failures mask credentials", () => {
   assert.equal(
-    toolKeyArg("runCommand", { command: 'curl -H "Authorization: Bearer abcdef1234567890" https://api.example.com' }),
+    toolKeyArg({ command: 'curl -H "Authorization: Bearer abcdef1234567890" https://api.example.com' }),
     'curl -H "Authorization: Bearer •••" https://api.example.com',
   );
-  assert.equal(toolKeyArg("runCommand", { command: "deploy --token=s3cr3tvalue --env prod" }), "deploy --token=••• --env prod");
-  assert.equal(toolKeyArg("runCommand", { command: "export KEY=sk-abcdefghijklmnop1234" }), "export KEY=•••");
-  assert.equal(toolKeyArg("runCommand", { command: "git push https://ghp_abcdefghijklmnopqrstuvwxyz0123@example.com" }), "git push https://•••@example.com");
-  assert.equal(toolKeyArg("webSearch", { query: "best keyboard switches" }), "best keyboard switches");
+  assert.equal(toolKeyArg({ command: "deploy --token=s3cr3tvalue --env prod" }), "deploy --token=••• --env prod");
+  assert.equal(toolKeyArg({ command: "export KEY=sk-abcdefghijklmnop1234" }), "export KEY=•••");
+  assert.equal(toolKeyArg({ command: "git push https://ghp_abcdefghijklmnopqrstuvwxyz0123@example.com" }), "git push https://•••@example.com");
+  assert.equal(toolKeyArg({ query: "best keyboard switches" }), "best keyboard switches");
   assert.equal(toolResultBrief("x", { error: "denied for password=hunter22" }), "Failed: denied for password=•••");
 });
 
@@ -224,13 +224,13 @@ test("live fold keeps running rows even when they are older than the window", ()
 test("masking runs before clipping, so a token straddling the cut never leaks", () => {
   const token = `ghp_${"A".repeat(40)}`;
   const command = `${"x".repeat(60)} git push https://${token}@example.com/repo.git`;
-  const arg = toolKeyArg("runCommand", { command });
+  const arg = toolKeyArg({ command });
   assert.ok(!arg.includes("ghp_"), arg);
   assert.ok(!arg.includes("AAAA"), arg);
   const err = toolResultBrief("x", { error: `${"y".repeat(70)} Bearer ${"b".repeat(30)}` });
   assert.ok(!err.includes("bbbb"), err);
-  assert.equal(toolKeyArg("x", { command: "curl -H 'Authorization: abcdef0123456789'" }), "curl -H 'Authorization: •••'");
-  assert.equal(toolKeyArg("x", { command: "stripe listen --secret whsec_abcdef123456 --key rk_live_abcdefgh1234" }), "stripe listen --secret ••• --key •••");
+  assert.equal(toolKeyArg({ command: "curl -H 'Authorization: abcdef0123456789'" }), "curl -H 'Authorization: •••'");
+  assert.equal(toolKeyArg({ command: "stripe listen --secret whsec_abcdef123456 --key rk_live_abcdefgh1234" }), "stripe listen --secret ••• --key •••");
 });
 
 test("closed instrumentation ignores stragglers and counts past the cap", async () => {

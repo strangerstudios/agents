@@ -67,11 +67,9 @@ export const fileTreeIcons = icons;
  */
 export function FilePathBreadcrumbs({
   path,
-  rootLabel = "Files",
   onNavigate,
 }: {
   path: string;
-  rootLabel?: string;
   /** dirPath === "" means the root. Host should close its viewer and show the tree. */
   onNavigate: (dirPath: string) => void;
 }) {
@@ -79,7 +77,7 @@ export function FilePathBreadcrumbs({
   return (
     <nav aria-label="File path" className="flex min-w-0 items-center gap-1 text-xs" style={{ color: "var(--fg-text-muted)" }}>
       <button className="shrink-0 hover:underline" onClick={() => onNavigate("")} style={{ color: "var(--fg-text-muted)" }} type="button">
-        {rootLabel}
+        Files
       </button>
       {parts.map((part, i) => (
         <span key={i} className="flex min-w-0 items-center gap-1">
@@ -104,11 +102,9 @@ type LoadState = FileTreeEntry[] | "loading" | "error";
 export function FileTree({
   loadChildren,
   onOpenFile,
-  selectedPath = null,
   refreshNonce = 0,
   reveal = null,
   rootExtras,
-  emptyLabel = "(empty)",
   onRefreshingChange,
   fileActions,
   focus = null,
@@ -117,14 +113,12 @@ export function FileTree({
 }: {
   loadChildren: (path: string) => Promise<FileTreeEntry[]>;
   onOpenFile: (path: string) => void;
-  selectedPath?: string | null;
   /** Bump to trigger a non-destructive revalidation of all loaded folders. */
   refreshNonce?: number;
   /** Directory to expand/scroll into view (breadcrumb navigation). Re-triggers on nonce change. */
   reveal?: { path: string; nonce: number } | null;
   /** Rendered above the root level — pinned sections. */
   rootExtras?: React.ReactNode;
-  emptyLabel?: string;
   /** Mirrors the internal refreshing state so hosts can spin their header button. */
   onRefreshingChange?: (refreshing: boolean) => void;
   /** Optional hover actions rendered at the end of file rows (e.g. delete). */
@@ -333,7 +327,7 @@ export function FileTree({
     if (entries.length === 0) {
       return (
         <div className="px-2 py-1.5 text-xs" style={{ paddingLeft: `${depth * 16 + 8}px`, color: "var(--fg-text-dim)" }}>
-          {emptyLabel}
+          (empty)
         </div>
       );
     }
@@ -374,16 +368,14 @@ export function FileTree({
           </div>
         );
       }
-      const isSelected = selectedPath === full;
       const actions = fileActions?.(full);
       return (
         <div
           className="group/ftfile flex items-center rounded-lg transition"
           key={full}
-          style={{ background: isSelected ? "var(--fg-elevated)" : "transparent" }}
         >
           <button
-            aria-selected={isSelected}
+            aria-selected={false}
             className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition hover:opacity-80"
             data-ft-path={full}
             data-ft-row
@@ -453,36 +445,6 @@ export function FileTree({
       )}
       <style>{`.ft-spin { animation: ft-rotate 0.8s linear infinite; } @keyframes ft-rotate { to { transform: rotate(360deg); } }`}</style>
     </div>
-  );
-}
-
-/**
- * Header refresh affordance for hosts: a small refresh icon button plus a
- * clickable label. Hosts render this next to their pane title so "Files" is
- * always clickable and always shows when a refresh is in flight.
- */
-export function FileTreeRefreshButton({
-  onRefresh,
-  refreshing,
-  label,
-}: {
-  onRefresh: () => void;
-  refreshing: boolean;
-  label?: string;
-}) {
-  return (
-    <button
-      className="flex items-center gap-1.5 rounded px-1.5 py-0.5 text-xs font-medium transition hover:opacity-80"
-      onClick={onRefresh}
-      style={{ color: "var(--fg-text-muted)" }}
-      title="Refresh file list"
-      type="button"
-    >
-      {label && <span>{label}</span>}
-      <span className={refreshing ? "ft-spin inline-flex" : "inline-flex"} style={{ color: "var(--fg-text-dim)" }}>
-        {icons.refresh}
-      </span>
-    </button>
   );
 }
 

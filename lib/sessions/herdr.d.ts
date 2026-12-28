@@ -80,7 +80,6 @@ export function sendKeys(paneId: string, keys: string[], server?: ServerKey): Pr
 export type InputItem = string | { text: string };
 export type DialogInputStep = InputItem | { pauseMs: number };
 export function sendInput(paneId: string, items: InputItem[], server?: ServerKey): Promise<unknown>;
-export function sendInputToDialog(paneId: string, dialogText: string | null, items: DialogInputStep[], server?: ServerKey): Promise<boolean>;
 export function actOnDialog<M = unknown>(
   paneId: string,
   plan: (screen: Record<string, unknown>) => Promise<{ steps: DialogInputStep[]; waitForChange?: boolean; meta?: M } | null> | { steps: DialogInputStep[]; waitForChange?: boolean; meta?: M } | null,
@@ -88,7 +87,6 @@ export function actOnDialog<M = unknown>(
 ): Promise<{ sent: boolean; screen: Record<string, unknown> | null; meta?: M }>;
 export function planInput(items: InputItem[]): Array<{ kind: "keys"; value: string[] } | { kind: "text"; value: string }>;
 export function closePane(paneId: string, server?: ServerKey): Promise<unknown>;
-export function renamePane(paneId: string, label: string, server?: ServerKey): Promise<unknown>;
 export function paneTranscript(paneId: string, query?: { limit?: number; before?: string; after?: string }, server?: ServerKey): Promise<{ items: unknown[]; [key: string]: unknown }>;
 export function snapshot(server?: ServerKey, opts?: { fresh?: boolean }): Promise<Record<string, unknown>>;
 export function stripAnsi(text?: string): string;
@@ -101,7 +99,7 @@ export type SessionFileSummary = { context_tokens: number | null; context_window
 export function sessionFileSummary(file: { source: string | null; path: string | null }, server?: ServerKey): Promise<SessionFileSummary | null>;
 export function resumeIdFromFile(file: { source: string | null; path: string | null }, server?: ServerKey): string | null;
 export function renameWorkspace(workspaceId: string, label: string, server?: ServerKey): Promise<{ ok: true; workspace_id: string; label: string }>;
-export function moveToWorkspace(paneId: string, workspaceId: string, label?: string | null, server?: ServerKey): Promise<{ ok: true; pane_id: string; tab_id: string | null; workspace_id: string; moved: boolean }>;
+export function moveToWorkspace(paneId: string, workspaceId: string, server?: ServerKey): Promise<{ ok: true; pane_id: string; tab_id: string | null; workspace_id: string; moved: boolean }>;
 export function ensureWorkspace(opts: { label: string | null; preferIds?: string[]; cwd?: string; server?: ServerKey }): Promise<{ workspace_id: string; created: { root_pane?: { pane_id?: string; tab_id?: string; workspace_id?: string }; tab?: { tab_id?: string } } | null }>;
 export function runningSessionIds(server?: ServerKey): Promise<Set<string>>;
 export function argvSessionId(argv?: string[], agent?: string | null, opts?: { cwd?: string | null; server?: ServerKey }): string | null;

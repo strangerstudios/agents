@@ -151,15 +151,15 @@ export async function recallMemories(query, config = {}, context = {}) {
   }
 }
 
-export async function lookupMemories({ query, tags = [], limit = 5, autoDecompose = true, expandEntities = true, workspace, privacy = {}, tagMatch } = {}) {
+export async function lookupMemories({ query, tags = [], limit = 5, workspace, privacy = {}, tagMatch } = {}) {
   query = boundedRecallQuery(query);
   if (!AUTOMEM_API_KEY || !query) return [];
 
   const params = new URLSearchParams({
     query,
     limit: String(limit),
-    auto_decompose: String(Boolean(autoDecompose)),
-    expand_entities: String(Boolean(expandEntities)),
+    auto_decompose: "true",
+    expand_entities: "true",
   });
   for (const tag of tags) {
     params.append("tags", tag);
@@ -169,7 +169,7 @@ export async function lookupMemories({ query, tags = [], limit = 5, autoDecompos
   try {
     const response = await withTimeout(`${AUTOMEM_ENDPOINT}/recall?${params.toString()}`, {
       headers: buildHeaders({ Accept: "application/json" }),
-    }, autoDecompose || expandEntities ? DEEP_RECALL_TIMEOUT_MS : TIMEOUT_MS);
+    }, DEEP_RECALL_TIMEOUT_MS);
     if (!response.ok) {
       console.warn(`[memory] recall failed status=${response.status}`);
       return [];

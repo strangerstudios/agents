@@ -97,7 +97,7 @@ export function redactSecrets(s: string): string {
  * The argument that says what a call is about: query, URL, file, command, task.
  * Credentials are masked before clipping, so a cut can't leave a token fragment.
  */
-export function toolKeyArg(_toolName: string, input: unknown, max = 80): string {
+export function toolKeyArg(input: unknown, max = 80): string {
   const fit = (s: string) => clip(redactSecrets(s), max);
   if (typeof input === "string") return fit(input);
   const r = rec(input);
@@ -285,7 +285,7 @@ export function enrichActivityRows(rows: ActivityRow[], events: ActivityEvent[] 
       next.result = toolResultBrief(name, row.output, { input: row.input, ok: row.ok, errorText: row.errorText }) || undefined;
     }
     if (name !== "delegate") {
-      next.arg = toolKeyArg(name, row.input) || undefined;
+      next.arg = toolKeyArg(row.input) || undefined;
       return next;
     }
     const id = row.toolCallId ?? row.id;
@@ -354,7 +354,7 @@ export function instrumentWorkerTools<T extends Record<string, unknown>>(
         const id = typeof given === "string" && given ? given : `${name}-${seq}`;
         seq++;
         const startedAt = now();
-        const arg = toolKeyArg(name, input) || undefined;
+        const arg = toolKeyArg(input) || undefined;
         emit({ kind: "subtool-start", at: startedAt, parentToolCallId: parent!, toolCallId: id, toolName: name, arg });
         let ok = true;
         let result = "";

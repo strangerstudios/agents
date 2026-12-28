@@ -111,7 +111,7 @@ export function chunkWalkieMessage(text, maxBytes = WALKIE_MAX_MESSAGE_BYTES) {
  * junk so the model isn't reasoning about its own address bar. Leaves the rest
  * of the text alone — peer agents may quote code, paths, etc. literally.
  */
-export function normalizeWalkieText(text, { selfId = null, fromId = null } = {}) {
+export function normalizeWalkieText(text, { selfId = null } = {}) {
   if (!text) return "";
   let normalized = String(text).replace(/​/g, "").trim();
   if (selfId) {
@@ -119,7 +119,7 @@ export function normalizeWalkieText(text, { selfId = null, fromId = null } = {})
     normalized = normalized.replace(pattern, " ").trim();
   }
   // walkie prepends sender metadata like "@<daemonId> @from:<sender> ..." — the
-  // announced sender label can differ from fromId, so strip any @from: marker.
+  // announced sender label can differ from the wire id, so strip any @from: marker.
   normalized = normalized
     .replace(/(?:^|\s)@from:[^\s,:]+[:,]?\s*/gi, " ")
     .trim();

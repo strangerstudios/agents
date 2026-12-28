@@ -1,4 +1,4 @@
-import { getJobs, getPending, getUndoWindow, recordOutcome } from "./registry.js";
+import { getJobs, getPending, getUndoWindow } from "./registry.js";
 import { canRunSkill } from "./acl-skills.js";
 import { resolveAcl } from "../acl.js";
 import { resolveSlackUserProfile, resolveDiscordUserProfile, resolveAndroidProfile, getProfileDefinition } from "../../config/resolve-profile.js";
@@ -34,7 +34,7 @@ async function lookupReactor(client, deployment, userId, workspace, { platform =
     : platform === "android"
       ? resolveAndroidProfile(deployment, { personId: deployment?.platforms?.android?.person || null, workspace })
       : resolveSlackUserProfile(deployment, info, { workspace });
-  const profile = getProfileDefinition(deployment, resolution.profileName, resolution.permissionLevel);
+  const profile = getProfileDefinition(deployment, resolution.profileName);
   const acl = resolveAcl({
     deployment,
     context: { permissionLevel: resolution.permissionLevel },
@@ -93,7 +93,6 @@ export async function handleReaction({ deployment, workspace, client, userId, ac
         : `\`${undoEntry.skillName}\` already finished (${elapsedSec}s) — nothing to kill.`,
     }).catch(() => {});
 
-    recordOutcome(ackTs, "auto-killed");
     console.log(`[reactions] hit type=cancel ackTs=${ackTs} user=${userId} skill=${undoEntry.skillName}`);
     return true;
   }
@@ -104,7 +103,6 @@ export async function handleReaction({ deployment, workspace, client, userId, ac
     const isAdmin = reactor.resolution.permissionLevel === "admin";
     if (!isOwner && !isAdmin) return false;
     getPending().delete(ackTs);
-    recordOutcome(ackTs, "rejected");
     console.log(`[reactions] hit type=cancel ackTs=${ackTs} user=${userId} skill=${pendingEntry.skillName}`);
     return true;
   }
@@ -118,7 +116,6 @@ export async function handleReaction({ deployment, workspace, client, userId, ac
 
   if (Date.now() > pendingEntry.expiresAt) {
     getPending().delete(ackTs);
-    recordOutcome(ackTs, "expired");
     return false;
   }
 
@@ -152,7 +149,6 @@ export async function handleReaction({ deployment, workspace, client, userId, ac
   // One-shot: drop pending BEFORE starting to defend against duplicate
   // reaction_added events that Slack sometimes delivers on connection blips.
   getPending().delete(ackTs);
-  recordOutcome(ackTs, "ran");
 
   await client.reactions.add({ channel: channelId, timestamp: ackTs, name: "gear" }).catch(() => {});
 
@@ -170,7 +166,6 @@ export async function handleReaction({ deployment, workspace, client, userId, ac
     frontmatter: pendingEntry.frontmatter,
     body: pendingEntry.body,
     threadContext: pendingEntry.threadContext,
-    ackTs,
     platform: pendingEntry.platform || platform,
   });
 

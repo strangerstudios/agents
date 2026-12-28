@@ -17,8 +17,6 @@ export type Branding = {
   assistantName: string;
   assistantLabel: string;
   inputPlaceholder: string;
-  welcomeHeading: string;
-  welcomeSubheading: string;
   description?: string;
   /**
    * Favicon. Two value shapes:
@@ -204,8 +202,6 @@ export const defaultBranding: Branding = {
   assistantName: "Stranger Agents",
   assistantLabel: "STRANGER AGENTS",
   inputPlaceholder: "Ask something. Enter sends, Shift+Enter for new line.",
-  welcomeHeading: "Ready to chat.",
-  welcomeSubheading: "Pick a model and start a conversation.",
   description: "Local-first AI chat workspace with collaborative artifacts.",
   favicon: "/favicon.svg",
   iconDir: "/icons",

@@ -302,13 +302,11 @@ export function splitForX(text, { maxChars = 280, maxPosts = 3 } = {}) {
     const remainingLen = xWeightedLength(remaining);
     if (remainingLen <= bodyBudget) {
       chunks.push(remaining);
-      remaining = "";
       break;
     }
     const slotsLeft = cap - chunks.length;
     if (slotsLeft === 1) {
       chunks.push(truncateToWeighted(remaining, bodyBudget));
-      remaining = "";
       break;
     }
 
@@ -331,7 +329,6 @@ export function splitForX(text, { maxChars = 280, maxPosts = 3 } = {}) {
     const tail = remaining.slice(splitAt).trim();
     if (!head) {
       chunks.push(truncateToWeighted(remaining, bodyBudget));
-      remaining = "";
       break;
     }
     chunks.push(head);

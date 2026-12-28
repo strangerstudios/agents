@@ -226,7 +226,7 @@ function ToolLine({ row, now, live, onArtifactClick }: {
 /** Verbose, while the turn runs: the live rows plus a running status line. */
 function VerboseLive(props: ThemeProps) {
   const { rows, events, phase, startedAt } = props;
-  const now = useNow(true);
+  const now = useNow();
   const [showAll, setShowAll] = useState(false);
   const listRows = rows.filter((r) => r.kind === "tool" || r.kind === "notice");
   const { visible, hidden } = showAll ? { visible: listRows, hidden: 0 } : foldLiveRows(listRows, LIVE_ROW_LIMIT);

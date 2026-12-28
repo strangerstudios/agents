@@ -977,7 +977,6 @@ export function useDictation(
     supported,
     state,
     mode,
-    streamingStatus,
     canPause,
     error,
     elapsedMs,

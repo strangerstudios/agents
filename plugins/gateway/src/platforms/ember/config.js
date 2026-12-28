@@ -83,7 +83,6 @@ export function normalizeEmberConfig(emberConfig, { logger = console, deployment
       .map((id) => String(id || "").trim())
       .filter(Boolean),
     profile: String(rawHandoff.profile || "peer-bot").trim() || "peer-bot",
-    maxHops: 1,
     modelTierCap: modelTierCap === "base" ? "base" : "mid",
     maxBotTurnsPerThread: positive(rawHandoff.max_bot_turns_per_thread, DEFAULT_PEER_MAX_BOT_TURNS),
     cooldownMs: positive(rawHandoff.cooldown_ms, DEFAULT_PEER_COOLDOWN_MS),

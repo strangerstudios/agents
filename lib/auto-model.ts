@@ -33,18 +33,7 @@ export type AutoDecision = {
 export function pickAutoModelByRegex(
   userText: string,
   hasToolCalls?: boolean,
-  hasImages?: boolean,
 ): AutoDecision {
-  // Images require vision-capable top-tier model
-  if (hasImages) {
-    return {
-      model: getAutoTierModel("top"),
-      reason: "image-attached",
-      classifier: "regex",
-      method: "regex",
-    };
-  }
-
   const lower = userText.toLowerCase();
 
   // Top tier: strategy, planning, architecture, deep analysis

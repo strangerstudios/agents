@@ -114,7 +114,7 @@ export async function resolveSlackAppHomeAccess({ deployment, client, userId, wo
     const resolution = resolveSlackUserProfile(deployment, info, { workspace });
     const profile = resolution.permissionLevel === "admin"
       ? null
-      : getProfileDefinition(deployment, resolution.profileName, resolution.permissionLevel);
+      : getProfileDefinition(deployment, resolution.profileName);
     const label = resolution.permissionLevel === "admin" ? "admin" : (profile?.label || resolution.profileName);
     const allowlist = new Set(allowedProfiles);
     const allowed = resolution.permissionLevel === "admin"

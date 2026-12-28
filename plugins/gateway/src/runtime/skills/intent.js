@@ -103,19 +103,18 @@ Example non-match (multi-part reply):
  * Detect skill intent via Haiku.
  * Returns { skillName, params } or null. Always silent on failure.
  */
-export async function detectSkillIntent({ text, skills, recentContext, modelId } = {}) {
+export async function detectSkillIntent({ text, skills, recentContext } = {}) {
   if (!text || !skills?.length) return null;
   const classifierText = stripInlinedAttachments(text);
   if (!classifierText || classifierText.trim().length < 5) return null;
 
   const prompt = buildClassifierPrompt(classifierText, skills, recentContext);
-  const id = modelId || DEFAULT_CLASSIFIER_MODEL;
 
   let model;
   try {
-    model = getLanguageModel(id);
+    model = getLanguageModel(DEFAULT_CLASSIFIER_MODEL);
   } catch (err) {
-    console.warn(`[skills] classifier unavailable (${id}): ${err.message}`);
+    console.warn(`[skills] classifier unavailable (${DEFAULT_CLASSIFIER_MODEL}): ${err.message}`);
     return null;
   }
 
@@ -149,7 +148,7 @@ export async function detectSkillIntent({ text, skills, recentContext, modelId }
   } catch {
     // Don't log raw content (may contain user data). Log the shape so we
     // can tell truncation (finish=length) apart from real malformed JSON.
-    console.warn(`[skills] classifier parse failed model=${id} finish=${finishReason} raw_len=${raw.length}`);
+    console.warn(`[skills] classifier parse failed model=${DEFAULT_CLASSIFIER_MODEL} finish=${finishReason} raw_len=${raw.length}`);
     return null;
   }
   if (!parsed || (!parsed.skill && !parsed.workflow)) return null;

@@ -4,7 +4,7 @@ summary: Give your Stranger Agents instance an agent identity via personality fi
 read_when:
   - Setting up a new Stranger Agents instance with a custom agent personality
   - Understanding how the system prompt is assembled
-  - Configuring memory recall or context cache
+  - Configuring memory recall
 ---
 
 # Personality
@@ -30,7 +30,7 @@ The system prompt is built in two sections:
 
 | Section | Contents | Caching |
 |---------|----------|---------|
-| **Stable** | Personality files + user context + context cache + response rules | Cached by Anthropic (cost savings) |
+| **Stable** | Personality files + user context + response rules | Cached by Anthropic (cost savings) |
 | **Volatile** | Memory recalls from AutoMem | Rebuilt every message |
 
 ### Stable Section Assembly
@@ -39,8 +39,7 @@ The system prompt is built in two sections:
 1. Personality files (content/personality/*.md, sorted alphabetically)
    — OR generic fallback if no files exist
 2. Active user block (name, email, tool profile)
-3. Baseline context cache (if CONTEXT_CACHE_PATH set)
-4. Response rules + tool usage rules
+3. Response rules + tool usage rules
 ```
 
 ### Personality Files
@@ -76,28 +75,10 @@ Everything in these files goes directly into the system prompt. Write them as in
 | Variable | Purpose | Default |
 |----------|---------|---------|
 | `PERSONALITY_DIR` | Path to personality `.md` files | `content/personality/` in project root |
-| `CONTEXT_CACHE_PATH` | Path to JSON context cache file | *(none)* |
 | `TEAM_ROSTER_PATH` | JSON team roster listed in the chat prompt as "Team Roster" and used to fill in the active user's name/role by email. Shape: `{ "people": { "<slug>": { "full_name", "aliases", "emails", "role", "pronouns", "status" } } }` or a bare array; `status: "former"` or a `left_date` drops a person. | *(none)* |
 | `AUTOMEM_ENDPOINT` | AutoMem service URL | `http://127.0.0.1:8001` |
 | `AUTOMEM_API_KEY` | AutoMem API key | *(none — disables recall)* |
 | `AUTOMEM_TAGS` | Comma-separated tag filter for memory recall | *(none — no filtering)* |
-
-### Context Cache
-
-Optional JSON file injected as "Baseline Context" in the stable section. Format:
-
-```json
-{
-  "formatted": "## Recent Context\n- Project X shipped yesterday\n- Deploy target is production\n- Current sprint ends Friday"
-}
-```
-
-Set the path:
-```bash
-CONTEXT_CACHE_PATH=/path/to/context-cache.json
-```
-
-Useful for injecting dynamic context that updates outside of conversations (cron jobs, dashboards, etc.).
 
 ### Memory Recall
 
@@ -107,7 +88,7 @@ If `AUTOMEM_API_KEY` is set, Stranger Agents queries AutoMem on every message wi
 
 ## File Caching
 
-Personality files and context cache are loaded once and cached in memory for the lifetime of the process. To pick up changes:
+Personality files are loaded once and cached in memory for the lifetime of the process. To pick up changes:
 
 ```bash
 npm run build && sudo systemctl restart stranger-agents

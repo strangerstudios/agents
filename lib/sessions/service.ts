@@ -678,7 +678,7 @@ async function adoptPaneOnce(opts: Parameters<typeof adoptPane>[0], terminal: st
       const ownSource = target.workspace_id === pane.workspace_id && !known.includes(target.workspace_id) && !placeholder;
       if (!ownSource) {
         // Also gives a pane sharing a tab its own tab when it's already in the right workspace.
-        const moved = await viaHerdr(() => herdr.moveToWorkspace(paneId, target.workspace_id, null, server));
+        const moved = await viaHerdr(() => herdr.moveToWorkspace(paneId, target.workspace_id, server));
         paneId = moved.pane_id;
         tabId = moved.tab_id;
         herdrWs = target.workspace_id;

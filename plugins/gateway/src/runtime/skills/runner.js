@@ -541,14 +541,8 @@ export async function start(args) {
     workerHandle: worker,
     startedAt: Date.now(),
     finishedAt: null,
-    outputBuffer: buffer,
-    cachePath,
-    expectedSections: frontmatter.expected_sections != null ? Number(frontmatter.expected_sections) : null,
-    expectedUploads: frontmatter.expected_uploads != null ? Number(frontmatter.expected_uploads) : null,
     progressTs: null,
-    ackTs: args.ackTs || null,
     client,
-    frontmatter,
     progressTimer: null,
     progressFile,
     progress: createProgressState(progressSettings(deployment)),
@@ -886,13 +880,10 @@ export async function start(args) {
   };
 }
 
-export async function stop({ userId, jobId, all = false } = {}) {
+export async function stop({ userId, all = false } = {}) {
   const jobs = getJobs();
   const targets = [];
-  if (jobId) {
-    const j = jobs.get(jobId);
-    if (j) targets.push(j);
-  } else if (all) {
+  if (all) {
     for (const j of jobs.values()) {
       if (j.status === "running" || j.status === "pending") targets.push(j);
     }

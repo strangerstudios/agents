@@ -29,13 +29,13 @@ function getClient(): OAuth2Client {
 /**
  * Generate the Google OAuth consent URL.
  */
-export function getGoogleAuthUrl(state?: string): string {
+export function getGoogleAuthUrl(): string {
   const client = getClient();
   return client.generateAuthUrl({
     access_type: "online",
     scope: ["openid", "email", "profile"],
     prompt: "select_account",
-    state: state || "",
+    state: "",
   });
 }
 

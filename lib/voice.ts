@@ -1315,7 +1315,6 @@ export function isVoiceModeAllowed(ctx: VoiceModeEligibility): boolean {
 
 export type VoiceBlockedState = {
   dialogUp: boolean;
-  route: "answer" | "refuse" | "prompt";
   question?: string | null;
   kind?: "permission" | "question" | "other";
 };

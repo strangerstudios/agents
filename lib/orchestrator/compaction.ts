@@ -229,15 +229,6 @@ export function threadsWithDueHandbacks(now = Date.now()): string[] {
   `).all(now, HANDBACK_MAX_ATTEMPTS) as Array<{ id: string }>).map((r) => r.id);
 }
 
-/** When the next hand-back for this thread becomes due (ms), or null. */
-export function nextHandbackAt(threadId: string): number | null {
-  const r = getDb().prepare(`
-    SELECT MIN(next_attempt_at) AS at FROM orchestrator_compactions
-     WHERE thread_id = ? AND handback_status IN ('pending', 'retry') AND attempts < ?
-  `).get(threadId, HANDBACK_MAX_ATTEMPTS) as { at: number | null };
-  return r.at ?? null;
-}
-
 /**
  * Claim every due hand-back for a wake: one digest covers them all. Returns the text and the
  * claimed row ids, or null when none is due.

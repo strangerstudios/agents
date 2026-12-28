@@ -168,13 +168,6 @@ test("getDefaultReasoningLevel reads the model's default and is null otherwise",
   assert.equal(models.getDefaultReasoningLevel("not-configured"), null);
 });
 
-test("regex router: images always go to the top tier", () => {
-  setEnv(ALL_DIRECT_KEYS);
-  assert.deepEqual(pickAutoModelByRegex("hi", false, true), {
-    model: "acme-large", reason: "image-attached", classifier: "regex", method: "regex",
-  });
-});
-
 test("regex router: strategy, debugging and analysis go to the top tier, case-insensitively", () => {
   setEnv(ALL_DIRECT_KEYS);
   for (const text of [

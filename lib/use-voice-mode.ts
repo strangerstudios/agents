@@ -171,7 +171,6 @@ type ActiveWorkletListener = {
 type BeginListeningOptions = {
   preRollMs?: number;
   armUtteranceImmediately?: boolean;
-  preserveDraft?: boolean;
   playEarcon?: boolean;
 };
 
@@ -1613,7 +1612,7 @@ export function useVoiceMode({
           committingDraftRef.current = false;
         }
         setError("Part of your message couldn't be transcribed — tap Send to send what was captured, or Cancel.");
-        beginListeningRef.current({ preserveDraft: true });
+        beginListeningRef.current();
         return;
       }
 
@@ -1677,7 +1676,7 @@ export function useVoiceMode({
       if (commitTokenRef.current === commitToken) {
         committingDraftRef.current = false;
       }
-      beginListeningRef.current({ preserveDraft: true });
+      beginListeningRef.current();
     } finally {
       if (commitTokenRef.current === commitToken) {
         committingDraftRef.current = false;
@@ -2176,7 +2175,7 @@ export function useVoiceMode({
         streamDoneRef.current = false;
         if (!ttsPlayingRef.current && !thinkingAckPlayingRef.current && ttsQueueRef.current.length === 0) {
           setCaption("");
-          beginListeningRef.current({ preserveDraft: true });
+          beginListeningRef.current();
         }
         return;
       }
@@ -2236,7 +2235,7 @@ export function useVoiceMode({
           ttsQueueRef.current.length === 0
         ) {
           setCaption("");
-          beginListeningRef.current({ preserveDraft: true });
+          beginListeningRef.current();
         }
         return;
       }
@@ -2549,7 +2548,7 @@ export function useVoiceMode({
     } else if (stateRef.current === "listening" && !pausedAwayRef.current) {
       workletCaptureRef.current?.setPaused(draftPausedRef.current);
       setCaption("");
-      beginListening({ preserveDraft: true, playEarcon: true });
+      beginListening({ playEarcon: true });
     }
   }, [activateLiveOnCurrentSession, beginListening, closeStreamingGate, stopRecorder]);
 
@@ -2604,7 +2603,7 @@ export function useVoiceMode({
     }
     setError(null);
     setCaption("");
-    beginListening({ preserveDraft: true, playEarcon: true });
+    beginListening({ playEarcon: true });
   }, [beginListening]);
 
   const cancelDraft = useCallback(() => {
@@ -2622,7 +2621,7 @@ export function useVoiceMode({
     setError(null);
     setCaption("");
     if ((stateRef.current === "listening" || (wasCommitting && stateRef.current === "thinking")) && !mutedRef.current) {
-      beginListening({ preserveDraft: false });
+      beginListening();
     } else if (wasCommitting && stateRef.current === "thinking" && mutedRef.current) {
       setVoiceState("listening");
       setCaption("Click the mic button to resume");
@@ -2647,7 +2646,7 @@ export function useVoiceMode({
       if (hasDraftOrPending) {
         void commitCurrentTurn(null);
       } else if (!mutedRef.current) {
-        beginListening({ preserveDraft: false });
+        beginListening();
       }
       return;
     }
@@ -2671,7 +2670,7 @@ export function useVoiceMode({
         trimTrailingMs: computeTrimTrailingMs(lastVoicedAtRef.current),
       });
       if (!commitRes.queued && !commitRes.finalClip && !hasDraftOrPending) {
-        beginListening({ preserveDraft: false });
+        beginListening();
         return;
       }
       void commitCurrentTurn(commitRes.finalClip);

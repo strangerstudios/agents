@@ -9,7 +9,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { closeView as closeLayoutView, moveView, openView, readLayout, resizeViews, writeLayout, type WorkspaceLayout } from "@/lib/workspace-layout";
 
-export { closeView, normalizeLayout, openView, type WorkspaceLayout } from "@/lib/workspace-layout";
+export { closeView, normalizeLayout, openView } from "@/lib/workspace-layout";
 
 export type WorkspaceViewSpec = {
   id: string;
