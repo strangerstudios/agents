@@ -953,7 +953,7 @@ export class XClient {
       }
       if (mediaInfo.mediaCategory === "tweet_gif") {
         if (selected.length === 0) {
-          selected.push(filePath);
+          selected.push({ filePath, mediaInfo });
           break;
         }
         this.logger.warn?.(`[agents-gateway][x] cannot mix gif with static images, skipping file=${basename(filePath)}`);
@@ -963,13 +963,15 @@ export class XClient {
         this.logger.warn?.(`[agents-gateway][x] capped at ${MAX_X_MEDIA_PER_POST} images, skipping file=${basename(filePath)}`);
         continue;
       }
-      selected.push(filePath);
+      selected.push({ filePath, mediaInfo });
     }
 
     const mediaIds = [];
-    for (const filePath of selected) {
+    for (const { filePath, mediaInfo } of selected) {
       try {
-        const uploaded = await this.api.uploadMedia({ filePath, data: readVerifiedUpload(filePath) });
+        // Same per-type cap uploadMedia enforces, applied before reading.
+        const data = readVerifiedUpload(filePath, { maxBytes: mediaInfo.maxBytes });
+        const uploaded = await this.api.uploadMedia({ filePath, data });
         if (uploaded?.id) mediaIds.push(uploaded.id);
       } catch (err) {
         this.logger.warn?.(

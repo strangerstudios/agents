@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  copyVerifiedUpload, filterUploadPaths, openUploadStream, openVerifiedUpload, readVerifiedUpload, UploadChangedError,
+  copyVerifiedUpload, filterUploadPaths, openUploadStream, openVerifiedUpload, readVerifiedUpload, UploadChangedError, UploadTooLargeError,
 } from "../src/runtime/upload-paths.js";
 import { uploadFilesToThread } from "../src/platforms/slack/helpers.js";
 import { postSkillOutput } from "../src/runtime/skills/output.js";
@@ -138,4 +139,77 @@ test("Discord: a swap while notices send is caught at open", async (t) => {
   await publishDiscordUploads({ channel, allowedRoots: [fx.root], uploadPaths: ["/etc/hosts", fx.report], logger: { warn() {}, error() {} } });
   assert.equal(sent.filter((payload) => payload.files).length, 0);
   assert.equal(sent[1].content, "_Attachment skipped: `report.md` changed before it could be attached and was not sent._");
+});
+
+test("readVerifiedUpload with maxBytes refuses an oversized file from fstat and keeps files at the cap", (t) => {
+  const { base, root } = fixture(t);
+  const huge = join(root, "huge.png");
+  writeFileSync(huge, "");
+  truncateSync(huge, 64 * 1024 * 1024);
+  assert.throws(() => readVerifiedUpload(huge, { maxBytes: 1024 }), (error) => error instanceof UploadTooLargeError && /huge\.png/.test(error.message));
+  const exact = join(root, "exact.bin");
+  writeFileSync(exact, Buffer.alloc(1024, 1));
+  assert.equal(readVerifiedUpload(exact, { maxBytes: 1024 }).length, 1024);
+  assert.equal(readVerifiedUpload(join(root, "sub", "report.md"), { maxBytes: 1024 }).toString(), "allowed-bytes");
+  assert.ok(base);
+});
+
+// Without procfs: force the fallback by making /proc/self/fd unreadable.
+function withoutProcfs(t) {
+  const original = fs.readlinkSync;
+  t.mock.method(fs, "readlinkSync", (target, ...rest) => {
+    if (String(target).startsWith("/proc/self/fd/")) throw Object.assign(new Error("no procfs"), { code: "ENOENT" });
+    return original.call(fs, target, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+}
+
+// Run hooks around the nth realpathSync call made by openVerifiedUpload:
+// `before(n)` runs before the path is resolved, `after(n)` once it has been.
+function hookRealpath(t, { before = () => {}, after = () => {} }) {
+  const original = fs.realpathSync;
+  let calls = 0;
+  t.mock.method(fs, "realpathSync", (target, ...rest) => {
+    const n = (calls += 1);
+    before(n);
+    const result = original.call(fs, target, ...rest);
+    after(n);
+    return result;
+  });
+  syncBuiltinESMExports();
+}
+
+test("without procfs: an unswapped file passes, file and parent swaps are refused", (t) => {
+  withoutProcfs(t);
+  const fx = fixture(t);
+  assert.equal(readVerifiedUpload(fx.report).toString(), "allowed-bytes");
+  fx.swapParent();
+  assert.throws(() => openVerifiedUpload(fx.report), UploadChangedError);
+  const other = fixture(t);
+  other.swapFile();
+  assert.throws(() => openVerifiedUpload(other.report), UploadChangedError);
+});
+
+test("without procfs: a parent swapped just after the pre-open check is caught after the open", (t) => {
+  withoutProcfs(t);
+  const fx = fixture(t);
+  // Swap right after the pre-open realpath: the open follows the swapped
+  // parent to the outside file, and the post-open realpath catches it.
+  hookRealpath(t, { after: (n) => { if (n === 1) fx.swapParent(); } });
+  assert.throws(() => openVerifiedUpload(fx.report), UploadChangedError);
+});
+
+test("without procfs: swapping back during the post-open realpath is caught by the second lstat", (t) => {
+  withoutProcfs(t);
+  const fx = fixture(t);
+  const restoreParent = () => { rmSync(join(fx.root, "sub")); renameSync(join(fx.base, "old-sub"), join(fx.root, "sub")); };
+  // Pre-open check passes, then the parent is swapped so the open reads the
+  // outside file; during the post-open realpath it is swapped back so the
+  // path looks canonical again. The inode at the path no longer matches.
+  hookRealpath(t, {
+    after: (n) => { if (n === 1) fx.swapParent(); },
+    before: (n) => { if (n === 2) restoreParent(); },
+  });
+  assert.throws(() => openVerifiedUpload(fx.report), UploadChangedError);
 });

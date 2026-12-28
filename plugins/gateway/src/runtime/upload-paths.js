@@ -132,37 +132,65 @@ export class UploadChangedError extends Error {
   }
 }
 
-function fdMatchesPath(fd, canonicalPath, stat) {
-  try {
-    return readlinkSync(`/proc/self/fd/${fd}`) === canonicalPath;
-  } catch {
-    // No procfs: the path must still be canonical and name the opened inode.
-    try {
-      const current = statSync(canonicalPath);
-      return realpathSync(canonicalPath) === canonicalPath && current.dev === stat.dev && current.ino === stat.ino;
-    } catch {
-      return false;
-    }
+export class UploadTooLargeError extends Error {
+  constructor(filePath, maxBytes) {
+    super(`upload exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit: ${path.basename(String(filePath || ""))}`);
+    this.reason = "too large";
   }
 }
 
-/** Open a filterUploadPaths-approved canonical path; returns a verified fd. */
-export function openVerifiedUpload(canonicalPath) {
+const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.size === b.size;
+
+// Non-procfs fallback, best effort (no openat in Node): the path must be
+// canonical both before and after the open, and the inode at that path,
+// looked up without following a final symlink on both sides of the
+// post-open realpath, must be the one that was opened.
+function fdMatchesPathWithoutProcfs(canonicalPath, stat) {
+  try {
+    const before = lstatSync(canonicalPath);
+    const canonical = realpathSync(canonicalPath) === canonicalPath;
+    const after = lstatSync(canonicalPath);
+    return canonical && before.isFile() && sameFile(before, stat) && sameFile(after, stat);
+  } catch {
+    return false;
+  }
+}
+
+function fdMatchesPath(fd, canonicalPath, stat) {
+  let opened;
+  try {
+    opened = readlinkSync(`/proc/self/fd/${fd}`);
+  } catch {
+    return fdMatchesPathWithoutProcfs(canonicalPath, stat);
+  }
+  return opened === canonicalPath;
+}
+
+function openVerified(canonicalPath) {
   let fd;
   try {
+    // Refuse a path that is already non-canonical at open time (the procfs
+    // check would catch it too; the fallback relies on it).
+    if (realpathSync(canonicalPath) !== canonicalPath) throw new UploadChangedError(canonicalPath, "resolves elsewhere");
     fd = openSync(canonicalPath, UPLOAD_OPEN_FLAGS);
   } catch (error) {
+    if (error instanceof UploadChangedError) throw error;
     throw new UploadChangedError(canonicalPath, error.code || error.message);
   }
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new UploadChangedError(canonicalPath, "not a regular file");
     if (!fdMatchesPath(fd, canonicalPath, stat)) throw new UploadChangedError(canonicalPath, "resolves elsewhere");
-    return fd;
+    return { fd, stat };
   } catch (error) {
     closeSync(fd);
     throw error;
   }
+}
+
+/** Open a filterUploadPaths-approved canonical path; returns a verified fd. */
+export function openVerifiedUpload(canonicalPath) {
+  return openVerified(canonicalPath).fd;
 }
 
 /**
@@ -200,11 +228,24 @@ export function closeUploadStreams(opened = []) {
   for (const { stream } of opened) stream.destroy();
 }
 
-/** Whole file from a verified fd. */
-export function readVerifiedUpload(canonicalPath) {
-  const fd = openVerifiedUpload(canonicalPath);
+/**
+ * Whole file from a verified fd. With `maxBytes`, an oversized file is
+ * refused from fstat before any buffer is allocated, and the read stops at
+ * maxBytes + 1 in case the file grows after the check.
+ */
+export function readVerifiedUpload(canonicalPath, { maxBytes } = {}) {
+  const { fd, stat } = openVerified(canonicalPath);
   try {
-    return readFileSync(fd);
+    if (maxBytes === undefined) return readFileSync(fd);
+    if (stat.size > maxBytes) throw new UploadTooLargeError(canonicalPath, maxBytes);
+    const buffer = Buffer.alloc(Math.min(stat.size, maxBytes) + 1);
+    let total = 0;
+    let read;
+    while (total < buffer.length && (read = readSync(fd, buffer, total, buffer.length - total, null)) > 0) total += read;
+    if (total > maxBytes) throw new UploadTooLargeError(canonicalPath, maxBytes);
+    // Grew or shrank mid-read: never hand back a silently truncated file.
+    if (total !== stat.size) throw new UploadChangedError(canonicalPath, "size changed while reading");
+    return buffer.subarray(0, total);
   } finally {
     closeSync(fd);
   }

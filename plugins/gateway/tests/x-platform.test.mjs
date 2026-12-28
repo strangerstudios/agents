@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -1841,4 +1841,44 @@ test("XClient: posts single long reply on X Plus, and falls back to balanced 280
   assert.equal(warnings.length, 0);
 
   await client.stop();
+});
+
+test("XClient: an oversized image is refused from its size before being read into memory", async (t) => {
+  const allowedRoot = join(DIR, "oversized-uploads");
+  mkdirSync(allowedRoot, { recursive: true });
+  const big = join(allowedRoot, "huge.png");
+  writeFileSync(big, "");
+  truncateSync(big, 64 * 1024 * 1024); // sparse: no real disk use
+  const small = join(allowedRoot, "small.png");
+  writeFileSync(small, Buffer.from("png"));
+
+  const uploads = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.pathname === "/2/media/upload/initialize") return jsonResponse({ data: { id: `m_${uploads.push(init.body) }` } });
+    if (/\/append$/.test(u.pathname)) return new Response(null, { status: 204 });
+    if (/\/finalize$/.test(u.pathname)) return jsonResponse({ data: { id: u.pathname.split("/")[4] } });
+    return jsonResponse({}, 404);
+  };
+  const warnings = [];
+  const client = new XClient({
+    deployment: makeDeployment({ uploads: { allowed_roots: [allowedRoot] } }),
+    settings: makeSettings({ workspace: "x-media", user_id: "500", username: "botley" }),
+    fetchImpl,
+    logger: { log: () => {}, warn: (line) => warnings.push(line), error: () => {} },
+    turnHandler: async () => ({ text: "" }),
+  });
+  const allocations = [];
+  for (const method of ["alloc", "allocUnsafe", "allocUnsafeSlow"]) {
+    const original = Buffer[method];
+    t.mock.method(Buffer, method, (size, ...rest) => { allocations.push(size); return original.call(Buffer, size, ...rest); });
+  }
+  const mediaIds = await client.uploadReplyImages({
+    uploadPaths: [big, small], conversationId: "c1", resolution: { permissionLevel: "admin" }, profile: {},
+  });
+  t.mock.restoreAll();
+  assert.deepEqual(mediaIds, ["m_1"]);
+  assert.equal(uploads.length, 1, "only the small image reached the API");
+  assert.ok(warnings.some((line) => /huge\.png.*exceeds 5 MB limit/.test(line)), warnings.join("\n"));
+  assert.ok(allocations.every((size) => size <= 5 * 1024 * 1024 + 1), `largest allocation ${Math.max(...allocations)}`);
 });
