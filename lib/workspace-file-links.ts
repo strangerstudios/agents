@@ -14,7 +14,6 @@ export type ResolvedWorkspaceFileLink = {
   relPath: string;
   filename: string;
   downloadUrl: string;
-  lineSuffix?: string;
 };
 
 export type WorkspaceFileTextSegment =
@@ -29,10 +28,36 @@ const BARE_LINE_SUFFIX_RE = /(?:#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:\d+(?::\d+|-
 const COLON_LINE_SUFFIX_RE = /:\d+(?::\d+|-\d+)?$/;
 const ENCODED_TRAVERSAL_RE = /(?:^|\/)(?:\.|%2e){2}(?:\/|$)/i;
 const ALLOWED_PRECEDING_CHAR_RE = /[\s(\[{"'<>]/;
+const BARE_DOMAIN_HOST_RE = /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/;
 const TRAILING_PUNCT_CHARS = new Set([".", ",", ";", ":", "!", "?", ")", "]", "}", "\"", "'"]);
+const COMMON_DOMAIN_TLDS = new Set([
+  "com", "org", "net", "io", "co", "dev", "app", "ai", "edu", "gov",
+  "uk", "de", "ca", "xyz", "me", "gg", "tv", "info", "biz", "so", "to",
+]);
+
+const ROOT_MATCHER_CACHE_MAX = 32;
+const rootMatcherCache = new Map<string, RegExp>();
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function getRootPathMatcher(root: string): RegExp {
+  let matcher = rootMatcherCache.get(root);
+  if (!matcher) {
+    if (rootMatcherCache.size >= ROOT_MATCHER_CACHE_MAX) {
+      const oldestKey = rootMatcherCache.keys().next().value;
+      if (oldestKey !== undefined) rootMatcherCache.delete(oldestKey);
+    }
+    const prefix = root === "/" ? "/" : `${escapeRegExp(root)}/`;
+    matcher = new RegExp(
+      `(?:[fF][iI][lL][eE]:\\/\\/(?:[lL][oO][cC][aA][lL][hH][oO][sS][tT])?)?${prefix}[^\\s<>"'\`]+`,
+      "g",
+    );
+    rootMatcherCache.set(root, matcher);
+  }
+  matcher.lastIndex = 0;
+  return matcher;
 }
 
 function hasUnsafePathChars(raw: string): boolean {
@@ -41,6 +66,13 @@ function hasUnsafePathChars(raw: string): boolean {
   if (/%00|%5c|%2f|%252e/i.test(raw)) return true;
   if (ENCODED_TRAVERSAL_RE.test(raw)) return true;
   return false;
+}
+
+function looksLikeBareDomainSegment(segment: string): boolean {
+  const dot = segment.lastIndexOf(".");
+  if (dot <= 0 || dot === segment.length - 1) return false;
+  const tld = segment.slice(dot + 1).toLowerCase();
+  return COMMON_DOMAIN_TLDS.has(tld) && BARE_DOMAIN_HOST_RE.test(segment);
 }
 
 /** Normalize a workspace POSIX root path (no trailing slash except `/`). */
@@ -75,32 +107,19 @@ export function isFileSchemeHref(href: string | null | undefined): boolean {
   return typeof href === "string" && FILE_SCHEME_RE.test(href.trim());
 }
 
-function splitBareLineSuffix(value: string): { pathPart: string; lineSuffix: string } {
+function stripBareLineSuffix(value: string): string {
   const match = BARE_LINE_SUFFIX_RE.exec(value);
-  if (!match) return { pathPart: value, lineSuffix: "" };
-  return {
-    pathPart: value.slice(0, match.index),
-    lineSuffix: match[0],
-  };
+  return match ? value.slice(0, match.index) : value;
 }
 
-function splitHrefLineAndFragment(raw: string): { pathPart: string; lineSuffix: string } | null {
+function stripHrefLineAndFragment(raw: string): string | null {
   const hashIdx = raw.indexOf("#");
   const beforeHash = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
-  const fragment = hashIdx >= 0 ? raw.slice(hashIdx) : "";
   if (beforeHash.includes("?")) return null;
+  if (hashIdx >= 0) return beforeHash;
 
-  if (fragment) {
-    return { pathPart: beforeHash, lineSuffix: fragment };
-  }
   const colonMatch = COLON_LINE_SUFFIX_RE.exec(beforeHash);
-  if (colonMatch) {
-    return {
-      pathPart: beforeHash.slice(0, colonMatch.index),
-      lineSuffix: colonMatch[0],
-    };
-  }
-  return { pathPart: beforeHash, lineSuffix: "" };
+  return colonMatch ? beforeHash.slice(0, colonMatch.index) : beforeHash;
 }
 
 function safeDecodeUrlPath(raw: string): string | null {
@@ -118,7 +137,6 @@ function safeDecodeUrlPath(raw: string): string | null {
 function buildResolvedFile(
   workspaceId: string,
   relPath: string,
-  lineSuffix: string,
 ): ResolvedWorkspaceFileLink | null {
   if (!workspaceId || !relPath || relPath.startsWith("/") || relPath.endsWith("/")) return null;
   if (hasUnsafePathChars(relPath)) return null;
@@ -130,14 +148,12 @@ function buildResolvedFile(
     relPath,
     filename,
     downloadUrl: workspaceFileDownloadUrl(workspaceId, relPath),
-    ...(lineSuffix ? { lineSuffix } : {}),
   };
 }
 
 function resolveAbsolutePathInRoot(
   absPath: string,
   ctx: WorkspaceFileLinkContext,
-  lineSuffix: string,
 ): ResolvedWorkspaceFileLink | null {
   const root = normalizeWorkspaceRootPath(ctx.rootPath);
   if (!root || !ctx.workspaceId) return null;
@@ -152,7 +168,7 @@ function resolveAbsolutePathInRoot(
     if (!absPath.startsWith(`${root}/`)) return null;
     relPath = absPath.slice(root.length + 1);
   }
-  return buildResolvedFile(ctx.workspaceId, relPath, lineSuffix);
+  return buildResolvedFile(ctx.workspaceId, relPath);
 }
 
 /**
@@ -176,20 +192,20 @@ export function resolveWorkspaceFileHref(
   if (FILE_SCHEME_RE.test(trimmed)) {
     const fileMatch = FILE_URL_PATH_RE.exec(trimmed);
     if (!fileMatch) return null;
-    const split = splitHrefLineAndFragment(fileMatch[1]);
-    if (!split) return null;
-    const decoded = safeDecodeUrlPath(split.pathPart);
+    const pathPart = stripHrefLineAndFragment(fileMatch[1]);
+    if (!pathPart) return null;
+    const decoded = safeDecodeUrlPath(pathPart);
     if (!decoded) return null;
-    return resolveAbsolutePathInRoot(decoded, { workspaceId: ctx.workspaceId, rootPath: root }, split.lineSuffix);
+    return resolveAbsolutePathInRoot(decoded, { workspaceId: ctx.workspaceId, rootPath: root });
   }
 
   // 2. Explicit absolute POSIX path
   if (trimmed.startsWith("/")) {
-    const split = splitHrefLineAndFragment(trimmed);
-    if (!split) return null;
-    const decoded = safeDecodeUrlPath(split.pathPart);
+    const pathPart = stripHrefLineAndFragment(trimmed);
+    if (!pathPart) return null;
+    const decoded = safeDecodeUrlPath(pathPart);
     if (!decoded) return null;
-    return resolveAbsolutePathInRoot(decoded, { workspaceId: ctx.workspaceId, rootPath: root }, split.lineSuffix);
+    return resolveAbsolutePathInRoot(decoded, { workspaceId: ctx.workspaceId, rootPath: root });
   }
 
   // 3. Reject URL schemes (https:, mailto:, javascript:, etc.), allowing filename.ext:42
@@ -198,14 +214,18 @@ export function resolveWorkspaceFileHref(
   }
 
   // 4. Explicit relative markdown link (e.g. notes/report.pdf or ./notes/report.pdf)
-  const split = splitHrefLineAndFragment(trimmed);
-  if (!split) return null;
-  const decoded = safeDecodeUrlPath(split.pathPart);
+  const pathPart = stripHrefLineAndFragment(trimmed);
+  if (!pathPart) return null;
+  const decoded = safeDecodeUrlPath(pathPart);
   if (!decoded) return null;
 
-  const relPath = decoded.startsWith("./") ? decoded.slice(2) : decoded;
+  const explicitDotSlash = decoded.startsWith("./");
+  const relPath = explicitDotSlash ? decoded.slice(2) : decoded;
   if (!relPath || relPath.startsWith("/") || relPath.endsWith("/")) return null;
-  return buildResolvedFile(ctx.workspaceId, relPath, split.lineSuffix);
+  if (!explicitDotSlash && looksLikeBareDomainSegment(relPath.split("/")[0])) {
+    return null;
+  }
+  return buildResolvedFile(ctx.workspaceId, relPath);
 }
 
 /**
@@ -226,8 +246,8 @@ export function resolveInlineCodeWorkspaceFile(
   }
   if (!trimmed.startsWith("/")) return null;
 
-  const { pathPart, lineSuffix } = splitBareLineSuffix(trimmed);
-  return resolveAbsolutePathInRoot(pathPart, ctx, lineSuffix);
+  const pathPart = stripBareLineSuffix(trimmed);
+  return resolveAbsolutePathInRoot(pathPart, ctx);
 }
 
 function stripTrailingSentencePunctuation(token: string): { core: string; trailing: string } {
@@ -254,11 +274,7 @@ export function tokenizeWorkspaceFilePaths(
   const root = normalizeWorkspaceRootPath(ctx.rootPath);
   if (!root) return [{ type: "text", text }];
 
-  const prefix = root === "/" ? "/" : `${escapeRegExp(root)}/`;
-  const matcher = new RegExp(
-    `(?:[fF][iI][lL][eE]:\\/\\/(?:[lL][oO][cC][aA][lL][hH][oO][sS][tT])?)?${prefix}[^\\s<>"'\`]+`,
-    "g",
-  );
+  const matcher = getRootPathMatcher(root);
 
   const segments: WorkspaceFileTextSegment[] = [];
   let cursor = 0;
@@ -290,8 +306,8 @@ export function tokenizeWorkspaceFilePaths(
     if (FILE_SCHEME_RE.test(core)) {
       resolved = resolveWorkspaceFileHref(core, { workspaceId: ctx.workspaceId, rootPath: root });
     } else {
-      const { pathPart, lineSuffix } = splitBareLineSuffix(core);
-      resolved = resolveAbsolutePathInRoot(pathPart, { workspaceId: ctx.workspaceId, rootPath: root }, lineSuffix);
+      const pathPart = stripBareLineSuffix(core);
+      resolved = resolveAbsolutePathInRoot(pathPart, { workspaceId: ctx.workspaceId, rootPath: root });
     }
 
     if (!resolved) continue;
@@ -300,7 +316,6 @@ export function tokenizeWorkspaceFilePaths(
     segments.push({ type: "file", text: core, file: resolved });
     cursor = start + core.length;
     if (trailing) {
-      // Keep trailing punctuation as normal text; advance cursor naturally.
       pushText(trailing);
       cursor = start + raw.length;
     }
@@ -312,8 +327,9 @@ export function tokenizeWorkspaceFilePaths(
 }
 
 /**
- * Safe `urlTransform` for `ReactMarkdown`: lets `file://` hrefs through ONLY when
- * a workspace context is active and the URL resolves inside `ctx.rootPath`.
+ * Safe `urlTransform` for `ReactMarkdown`: lets resolved workspace hrefs (including
+ * `file://` inside `rootPath` and `main.ts:42`) through when a workspace context is
+ * active, strips non-workspace `file:` URLs, and delegates everything else to `defaultTransform`.
  */
 export function workspaceMarkdownUrlTransform(
   url: string,
@@ -322,10 +338,10 @@ export function workspaceMarkdownUrlTransform(
   defaultTransform: (value: string) => string,
 ): string {
   const trimmed = url.trim();
+  if (ctx && key === "href" && resolveWorkspaceFileHref(trimmed, ctx)) {
+    return trimmed;
+  }
   if (FILE_SCHEME_RE.test(trimmed)) {
-    if (ctx && key === "href" && resolveWorkspaceFileHref(trimmed, ctx)) {
-      return trimmed;
-    }
     return "";
   }
   return defaultTransform(url);

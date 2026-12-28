@@ -108,7 +108,7 @@ function WorkspaceFileInlineLink({
       </span>
       <a
         aria-label={`Download ${file.filename}`}
-        className="ml-1 inline-flex h-5 w-5 shrink-0 translate-y-[2px] items-center justify-center rounded align-baseline transition hover:bg-[var(--fg-elevated)] hover:opacity-100"
+        className="ml-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded align-middle transition hover:bg-[var(--fg-elevated)] hover:opacity-100"
         data-workspace-file-download={file.relPath}
         download={file.filename}
         href={file.downloadUrl}
@@ -157,11 +157,13 @@ function LinkifiedInline({ children }: { children: ReactNode }) {
   if (Array.isArray(children)) {
     return (
       <>
-        {children.map((child, idx) =>
-          typeof child === "string"
-            ? <span key={`t-${idx}`} className="contents">{renderLinkifiedText(child, wsFileLinks, `a${idx}`)}</span>
-            : child,
-        )}
+        {children.map((child, idx) => {
+          if (typeof child !== "string") return child;
+          const rendered = renderLinkifiedText(child, wsFileLinks, `a${idx}`);
+          return rendered === child
+            ? child
+            : <span key={`t-${idx}`} className="contents">{rendered}</span>;
+        })}
       </>
     );
   }

@@ -1,6 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
+import remarkGfm from "remark-gfm";
 import type * as FileLinksModule from "../lib/workspace-file-links";
 
 register("../scripts/test-ts-loader.mjs", import.meta.url);
@@ -16,10 +20,6 @@ const {
 }: typeof FileLinksModule = await import("../lib/workspace-file-links" + ".ts");
 
 const CTX = { workspaceId: "ws_acme_01", rootPath: "/srv/acme/work" };
-const fakeDefaultTransform = (value: string) => {
-  if (/^(https?:|mailto:|\/|#|\.)/i.test(value) || !value.includes(":")) return value;
-  return "";
-};
 
 describe("normalizeWorkspaceRootPath", () => {
   it("normalizes valid POSIX roots and rejects invalid or virtual roots", () => {
@@ -64,7 +64,6 @@ describe("resolveWorkspaceFileHref", () => {
       relPath: "notes/report.pdf",
       filename: "report.pdf",
       downloadUrl: "/api/workspaces/ws_acme_01/files?path=notes%2Freport.pdf&raw=1&download=1",
-      lineSuffix: "#L10-L20",
     });
 
     const localhost = resolveWorkspaceFileHref("file://localhost/srv/acme/work/My%20Report.pdf", CTX);
@@ -91,26 +90,39 @@ describe("resolveWorkspaceFileHref", () => {
       relPath: "src/index.ts",
       filename: "index.ts",
       downloadUrl: "/api/workspaces/ws_acme_01/files?path=src%2Findex.ts&raw=1&download=1",
-      lineSuffix: ":42",
     });
 
     const absLines = resolveWorkspaceFileHref("/srv/acme/work/src/index.ts#L10-L20", CTX);
     assert.equal(absLines?.relPath, "src/index.ts");
-    assert.equal(absLines?.lineSuffix, "#L10-L20");
   });
 
-  it("resolves safe relative markdown file links and ignores app routes, anchors, and external URLs", () => {
+  it("resolves safe relative markdown file links and ignores domains, app routes, anchors, and external URLs", () => {
     const rel = resolveWorkspaceFileHref("notes/report.pdf", CTX);
     assert.equal(rel?.relPath, "notes/report.pdf");
     assert.equal(rel?.downloadUrl, "/api/workspaces/ws_acme_01/files?path=notes%2Freport.pdf&raw=1&download=1");
 
-    const dotRel = resolveWorkspaceFileHref("./notes/report.pdf#L5", CTX);
-    assert.equal(dotRel?.relPath, "notes/report.pdf");
-    assert.equal(dotRel?.lineSuffix, "#L5");
+    const dotRel = resolveWorkspaceFileHref("./notes/summary.md#L5", CTX);
+    assert.equal(dotRel?.relPath, "notes/summary.md");
 
-    const rootFileWithLine = resolveWorkspaceFileHref("report.pdf:12", CTX);
-    assert.equal(rootFileWithLine?.relPath, "report.pdf");
-    assert.equal(rootFileWithLine?.lineSuffix, ":12");
+    const rootFile = resolveWorkspaceFileHref("report.pdf", CTX);
+    assert.equal(rootFile?.relPath, "report.pdf");
+
+    const srcFile = resolveWorkspaceFileHref("src/index.ts", CTX);
+    assert.equal(srcFile?.relPath, "src/index.ts");
+
+    const rootFileWithLine = resolveWorkspaceFileHref("main.ts:42", CTX);
+    assert.equal(rootFileWithLine?.relPath, "main.ts");
+
+    // Explicit ./ allows a local file even if named like a domain
+    const explicitLocalDomain = resolveWorkspaceFileHref("./example.com", CTX);
+    assert.equal(explicitLocalDomain?.relPath, "example.com");
+
+    // Bare domains without ./ must NEVER match as workspace files
+    assert.equal(resolveWorkspaceFileHref("example.com", CTX), null);
+    assert.equal(resolveWorkspaceFileHref("foo.com/bar.html", CTX), null);
+    assert.equal(resolveWorkspaceFileHref("docs.acme.io/guide.md", CTX), null);
+    assert.equal(resolveWorkspaceFileHref("sub.acme.co.uk/index.html", CTX), null);
+    assert.equal(resolveWorkspaceFileHref("acme.dev", CTX), null);
 
     // Must NEVER touch app routes, anchors, external URLs, or extensionless links
     assert.equal(resolveWorkspaceFileHref("/artifacts/abc12345", CTX), null);
@@ -183,7 +195,6 @@ describe("resolveInlineCodeWorkspaceFile", () => {
         relPath: "src/app.tsx",
         filename: "app.tsx",
         downloadUrl: "/api/workspaces/ws_acme_01/files?path=src%2Fapp.tsx&raw=1&download=1",
-        lineSuffix: "#L10-L20",
       },
     );
     assert.equal(
@@ -209,14 +220,14 @@ describe("tokenizeWorkspaceFilePaths", () => {
       CTX,
     );
     assert.deepEqual(
-      segs.map((s) => (s.type === "file" ? { type: "file", text: s.text, relPath: s.file.relPath, lineSuffix: s.file.lineSuffix } : s)),
+      segs.map((s) => (s.type === "file" ? { type: "file", text: s.text, relPath: s.file.relPath } : s)),
       [
         { type: "text", text: "Saved to " },
-        { type: "file", text: "/srv/acme/work/notes/report.pdf", relPath: "notes/report.pdf", lineSuffix: undefined },
+        { type: "file", text: "/srv/acme/work/notes/report.pdf", relPath: "notes/report.pdf" },
         { type: "text", text: ". Also check (" },
-        { type: "file", text: "/srv/acme/work/src/app.ts:42", relPath: "src/app.ts", lineSuffix: ":42" },
+        { type: "file", text: "/srv/acme/work/src/app.ts:42", relPath: "src/app.ts" },
         { type: "text", text: "), and \"" },
-        { type: "file", text: "/srv/acme/work/docs/plan.md#L10-L20", relPath: "docs/plan.md", lineSuffix: "#L10-L20" },
+        { type: "file", text: "/srv/acme/work/docs/plan.md#L10-L20", relPath: "docs/plan.md" },
         { type: "text", text: "\";" },
       ],
     );
@@ -247,6 +258,17 @@ describe("tokenizeWorkspaceFilePaths", () => {
     );
   });
 
+  it("resets cached per-root RegExp state across repeated scans", () => {
+    const first = tokenizeWorkspaceFilePaths("/srv/acme/work/a.pdf", CTX);
+    const second = tokenizeWorkspaceFilePaths("/srv/acme/work/b.pdf", CTX);
+    assert.equal(first[0].type, "file");
+    assert.equal(second[0].type, "file");
+    if (first[0].type === "file" && second[0].type === "file") {
+      assert.equal(first[0].file.relPath, "a.pdf");
+      assert.equal(second[0].file.relPath, "b.pdf");
+    }
+  });
+
   it("never matches sibling roots, URLs containing the root substring, directories, or traversal", () => {
     const untouched = [
       "Visit https://example.com/srv/acme/work/notes/report.pdf for details.",
@@ -262,70 +284,99 @@ describe("tokenizeWorkspaceFilePaths", () => {
   });
 });
 
-describe("workspaceMarkdownUrlTransform & isFileSchemeHref", () => {
-  it("allows file:// hrefs ONLY when workspace context is active and path resolves inside rootPath", () => {
+describe("workspaceMarkdownUrlTransform & isFileSchemeHref (real defaultUrlTransform)", () => {
+  it("passes resolved workspace hrefs (including file:// and main.ts:42) and strips unsafe URLs", () => {
     assert.equal(isFileSchemeHref("file:///srv/acme/work/a.pdf"), true);
     assert.equal(isFileSchemeHref("FILE:///srv/acme/work/a.pdf"), true);
     assert.equal(isFileSchemeHref("https://example.com"), false);
 
+    // Real defaultUrlTransform blanks main.ts:42 as an unknown protocol; our transform preserves it when workspace is active.
+    assert.equal(defaultUrlTransform("main.ts:42"), "");
+    assert.equal(
+      workspaceMarkdownUrlTransform("main.ts:42", "href", CTX, defaultUrlTransform),
+      "main.ts:42",
+    );
+    assert.equal(
+      workspaceMarkdownUrlTransform("main.ts:42", "href", null, defaultUrlTransform),
+      "",
+    );
+
     // Allowed when active + inside root
     assert.equal(
-      workspaceMarkdownUrlTransform("file:///srv/acme/work/notes/report.pdf#L10", "href", CTX, fakeDefaultTransform),
+      workspaceMarkdownUrlTransform("file:///srv/acme/work/notes/report.pdf#L10", "href", CTX, defaultUrlTransform),
       "file:///srv/acme/work/notes/report.pdf#L10",
     );
 
     // Blocked when outside root, traversal, non-href attribute (img src), or no workspace context
     assert.equal(
-      workspaceMarkdownUrlTransform("file:///etc/passwd", "href", CTX, fakeDefaultTransform),
+      workspaceMarkdownUrlTransform("file:///etc/passwd", "href", CTX, defaultUrlTransform),
       "",
     );
     assert.equal(
-      workspaceMarkdownUrlTransform("file:///srv/acme/work-other/report.pdf", "href", CTX, fakeDefaultTransform),
+      workspaceMarkdownUrlTransform("file:///srv/acme/work-other/report.pdf", "href", CTX, defaultUrlTransform),
       "",
     );
     assert.equal(
-      workspaceMarkdownUrlTransform("file:///srv/acme/work/../secret.txt", "href", CTX, fakeDefaultTransform),
+      workspaceMarkdownUrlTransform("file:///srv/acme/work/../secret.txt", "href", CTX, defaultUrlTransform),
       "",
     );
     assert.equal(
-      workspaceMarkdownUrlTransform("file:///srv/acme/work/notes/report.pdf", "src", CTX, fakeDefaultTransform),
+      workspaceMarkdownUrlTransform("file:///srv/acme/work/notes/report.pdf", "src", CTX, defaultUrlTransform),
       "",
     );
     assert.equal(
-      workspaceMarkdownUrlTransform("file:///srv/acme/work/notes/report.pdf", "href", null, fakeDefaultTransform),
+      workspaceMarkdownUrlTransform("file:///srv/acme/work/notes/report.pdf", "href", null, defaultUrlTransform),
       "",
     );
 
-    // Normal URLs still go through defaultTransform
+    // Normal URLs still go through real defaultUrlTransform
     assert.equal(
-      workspaceMarkdownUrlTransform("https://example.com/a", "href", CTX, fakeDefaultTransform),
+      workspaceMarkdownUrlTransform("https://example.com/a", "href", CTX, defaultUrlTransform),
       "https://example.com/a",
     );
     assert.equal(
-      workspaceMarkdownUrlTransform("javascript:alert(1)", "href", CTX, fakeDefaultTransform),
+      workspaceMarkdownUrlTransform("javascript:alert(1)", "href", CTX, defaultUrlTransform),
       "",
     );
   });
 });
 
-describe("ReactMarkdown integration with workspaceMarkdownUrlTransform", () => {
-  it("keeps fenced code blocks unlinked and never emits clickable file:// anchors outside root", async () => {
-    const React = await import("react");
-    const { renderToStaticMarkup } = await import("react-dom/server");
-    const { default: ReactMarkdown, defaultUrlTransform } = await import("react-markdown");
-    const { default: remarkGfm } = await import("remark-gfm");
-
+describe("ReactMarkdown integration with real defaultUrlTransform", () => {
+  it("handles main.ts:42, domains, bold links, code-in-link, table cells, and fenced blocks with no language", () => {
     const InsidePre = React.createContext(false);
     const InsideLink = React.createContext(false);
 
     function renderMd(markdown: string, ctx: { workspaceId: string; rootPath: string } | null) {
-      const renderFileSpan = (relPath: string, downloadUrl: string, children: React.ReactNode) =>
+      const renderFileSpan = (relPath: string, downloadUrl: string, children: React.ReactNode, key?: string) =>
         React.createElement(
           "span",
-          { "data-ws-chip": relPath },
-          React.createElement("button", { type: "button", "data-open": relPath }, children),
+          { key, "data-ws-chip": relPath },
+          React.createElement("span", { role: "button", tabIndex: 0, "data-open": relPath }, children),
           React.createElement("a", { href: downloadUrl, download: relPath.split("/").pop(), "data-download": relPath }, "dl"),
         );
+
+      const Linkified = ({ children }: { children?: React.ReactNode }) => {
+        const insideLink = React.useContext(InsideLink);
+        if (!ctx || insideLink) return React.createElement(React.Fragment, null, children);
+        const linkifyStr = (s: string, prefix: string) => {
+          const segs = tokenizeWorkspaceFilePaths(s, ctx);
+          if (segs.length === 1 && segs[0].type === "text") return s;
+          return segs.map((seg, i) =>
+            seg.type === "file"
+              ? renderFileSpan(seg.file.relPath, seg.file.downloadUrl, seg.text, `${prefix}-${i}`)
+              : seg.text,
+          );
+        };
+        if (typeof children === "string") return React.createElement(React.Fragment, null, linkifyStr(children, "s"));
+        if (Array.isArray(children)) {
+          return React.createElement(
+            React.Fragment,
+            null,
+            children.map((c, idx) => (typeof c === "string" ? linkifyStr(c, `a${idx}`) : c)),
+          );
+        }
+        return React.createElement(React.Fragment, null, children);
+      };
 
       const LinkComp = ({ href, children }: { href?: string; children?: React.ReactNode }) => {
         if (ctx && href) {
@@ -366,6 +417,9 @@ describe("ReactMarkdown integration with workspaceMarkdownUrlTransform", () => {
             remarkPlugins: [remarkGfm],
             urlTransform: (url, key) => workspaceMarkdownUrlTransform(url, key, ctx, defaultUrlTransform),
             components: {
+              p: ({ children }) => React.createElement("p", null, React.createElement(Linkified, null, children)),
+              strong: ({ children }) => React.createElement("strong", null, React.createElement(Linkified, null, children)),
+              td: ({ children }) => React.createElement("td", null, React.createElement(Linkified, null, children)),
               a: LinkComp,
               code: CodeComp,
               pre: ({ children }) => React.createElement(InsidePre.Provider, { value: true }, React.createElement("pre", null, children)),
@@ -378,32 +432,56 @@ describe("ReactMarkdown integration with workspaceMarkdownUrlTransform", () => {
 
     const md = [
       "[In Root](file:///srv/acme/work/notes/report.pdf#L10-L20)",
+      "[main.ts:42](main.ts:42)",
+      "[site](example.com)",
+      "[page](foo.com/bar.html)",
       "[Outside Root](file:///etc/passwd)",
       "[Sibling](file:///srv/acme/work-other/report.pdf)",
       "[External](https://example.com/a.pdf)",
       "[Artifact](/artifacts/abc12345)",
-      "[Code Inside Link](/srv/acme/work/notes/report.pdf)",
-      "[`/srv/acme/work/notes/report.pdf`](https://example.com/doc)",
+      "**[Bold Link](file:///srv/acme/work/notes/bold.pdf)**",
+      "[`/srv/acme/work/notes/code-in-link.pdf`](file:///srv/acme/work/notes/code-in-link.pdf)",
+      "[`/srv/acme/work/notes/ext-code.pdf`](https://example.com/doc)",
       "`/srv/acme/work/notes/inline.pdf`",
+      "| File |\n| --- |\n| /srv/acme/work/notes/table.csv |",
       "```bash\ncat /srv/acme/work/notes/fenced-lang.pdf\n```",
       "```\n/srv/acme/work/notes/fenced-plain.pdf\n```",
     ].join("\n\n");
 
     const html = renderMd(md, CTX);
-    // In-root links and inline code produce open + download controls
+
+    // In-root links, main.ts:42, bold link, inline code, and table cell produce open + download controls
     assert.match(html, /data-open="notes\/report\.pdf"/);
     assert.match(html, /data-download="notes\/report\.pdf"/);
+    assert.match(html, /data-open="main\.ts"/);
+    assert.match(html, /data-download="main\.ts"/);
+    assert.match(html, /<strong><span data-ws-chip="notes\/bold\.pdf">/);
     assert.match(html, /data-open="notes\/inline\.pdf"/);
+    assert.match(html, /<td><span data-ws-chip="notes\/table\.csv">/);
+
+    // Code inside workspace file link emits exactly ONE chip (no nested duplicate download)
+    assert.equal((html.match(/data-open="notes\/code-in-link\.pdf"/g) || []).length, 1);
+    assert.equal((html.match(/data-download="notes\/code-in-link\.pdf"/g) || []).length, 1);
+
+    // Bare domains stay normal <a> links, NOT workspace file chips
+    assert.doesNotMatch(html, /data-open="example\.com"/);
+    assert.doesNotMatch(html, /data-open="foo\.com\/bar\.html"/);
+    assert.match(html, /<a href="example\.com"/);
+    assert.match(html, /<a href="foo\.com\/bar\.html"/);
+
     // Out-of-root and sibling file:// NEVER emit clickable <a href="file://..."> or <a href="">
     assert.doesNotMatch(html, /href="file:/i);
     assert.doesNotMatch(html, /href=""/);
     assert.match(html, /<span data-safe-fallback="1">Outside Root<\/span>/);
     assert.match(html, /<span data-safe-fallback="1">Sibling<\/span>/);
+
     // External and /artifacts links untouched
     assert.match(html, /<a href="https:\/\/example\.com\/a\.pdf"/);
     assert.match(html, /<a href="\/artifacts\/abc12345"/);
+
     // Code inside external link is NOT double-linkified
-    assert.match(html, /<a href="https:\/\/example\.com\/doc"[^>]*><code>\/srv\/acme\/work\/notes\/report\.pdf<\/code><\/a>/);
+    assert.match(html, /<a href="https:\/\/example\.com\/doc"[^>]*><code>\/srv\/acme\/work\/notes\/ext-code\.pdf<\/code><\/a>/);
+
     // Fenced code blocks (both with and without language) are NEVER linkified
     assert.doesNotMatch(html, /data-open="notes\/fenced-lang\.pdf"/);
     assert.doesNotMatch(html, /data-open="notes\/fenced-plain\.pdf"/);
