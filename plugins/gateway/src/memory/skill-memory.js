@@ -128,11 +128,26 @@ export async function prepareSkillMemory({ deployment, workspace, skillName, sca
   }
 }
 
-const ENV_REF_RE = /^\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}$/;
-const AUTOMEM_LITERAL_ENV = new Set(["AUTOMEM_API_KEY", "AUTOMEM_API_TOKEN", "AUTOMEM_ENDPOINT", "AUTOMEM_API_URL"]);
+// The only variables the runner sets for a skill. An MCP value that is just a
+// reference to one of these follows the scoped proxy; anything else (a
+// literal, a `${VAR:-fallback}`, a reference to some other inherited secret)
+// does not.
+const INJECTED_AUTOMEM_ENV = new Set(["AUTOMEM_ENDPOINT", "AUTOMEM_API_URL", "AUTOMEM_API_KEY", "AUTOMEM_API_TOKEN"]);
+const ENV_REF_RE = /\$\{([^}]*)\}/g;
 
-function literal(value) {
-  return typeof value === "string" && value.trim() !== "" && !ENV_REF_RE.test(value.trim());
+// True when every `${...}` in the value names an injected variable with no
+// fallback, and what's left is empty (env) or a bare auth scheme (header).
+function followsSkillEnv(value, { header = false } = {}) {
+  if (typeof value !== "string") return false;
+  let refs = 0;
+  let safe = true;
+  const rest = value.replace(ENV_REF_RE, (_, inner) => {
+    refs += 1;
+    if (!INJECTED_AUTOMEM_ENV.has(inner.trim())) safe = false;
+    return "";
+  });
+  if (!safe || refs === 0) return value.trim() === "";
+  return header ? /^\s*(Bearer|Token)?\s*$/i.test(rest) : rest.trim() === "";
 }
 
 function serverFindings(file, servers) {
@@ -141,13 +156,13 @@ function serverFindings(file, servers) {
   for (const [name, entry] of Object.entries(servers)) {
     if (!entry || typeof entry !== "object") continue;
     const keys = Object.entries(entry.env || {})
-      .filter(([k, v]) => AUTOMEM_LITERAL_ENV.has(k) && literal(v))
+      .filter(([k, v]) => AUTOMEM_ENV.includes(k) && !followsSkillEnv(v))
       .map(([k]) => k);
-    // A remote (http/sse) AutoMem MCP server with a literal auth header.
+    // A remote (http/sse) AutoMem MCP server with its own auth header.
     const looksAutoMem = /automem/i.test(`${name} ${entry.url || ""} ${entry.command || ""} ${(entry.args || []).join(" ")}`);
     if (looksAutoMem && entry.headers && typeof entry.headers === "object") {
       for (const [h, v] of Object.entries(entry.headers)) {
-        if (/^(authorization|x-api-key)$/i.test(h) && literal(v)) keys.push(`header ${h}`);
+        if (/^(authorization|x-api-key)$/i.test(h) && !followsSkillEnv(v, { header: true })) keys.push(`header ${h}`);
       }
     }
     if (keys.length) findings.push({ file, server: name, keys });
@@ -165,9 +180,10 @@ function readJson(file) {
 }
 
 /**
- * MCP server entries a `claude -p` skill run would load that carry their own
- * AutoMem endpoint or key (literal values, not `${VAR}` references). Such an
- * entry ignores the scoped env the runner provides. Values are never returned.
+ * MCP server entries a `claude -p` skill run would load that set an AutoMem
+ * endpoint or key (any alias the client reads) to something other than a
+ * plain reference to the runner's injected variables. Such an entry ignores
+ * the scoped env the runner provides. Values are never returned.
  */
 export function findHardcodedAutoMemMcp({ cwd, env = process.env, home = homedir() } = {}) {
   const findings = [];

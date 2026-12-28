@@ -243,15 +243,13 @@ test("store: deployment tags are attached automatically; foreign ws: and private
   seed();
   await withProxy(async ({ call }) => {
     const out = await call("POST", "/memory", {
-      body: { id: "b1", content: "skill wrote this", tags: ["ws:finance", "workspace:finance", "private:finance", "note"], metadata: { tags: ["botley"], source: "skill" } },
+      body: { id: "b1", content: "skill wrote this", tags: ["ws:finance", "workspace:finance", "private:finance", "acme:note"], metadata: { tags: ["botley"], source: "skill" } },
     });
     assert.equal(out.status, 201);
     const sent = lastRequest("/memory", "POST").body;
     assert.equal(sent.id, undefined);
     assert.deepEqual(sent.metadata, { source: "skill" });
-    for (const tag of ["acme-agent", "acme", "skill-run", "skill:report", "workspace:general", "ws:general", "note"]) {
-      assert.ok(sent.tags.includes(tag), `has ${tag}`);
-    }
+    assert.deepEqual(sent.tags, ["acme-agent", "acme", "acme-agent:skill:report", "ws:general", "acme:note"]);
     for (const tag of ["ws:finance", "workspace:finance", "private:finance"]) {
       assert.ok(!sent.tags.includes(tag), `drops ${tag}`);
     }
@@ -465,7 +463,7 @@ process.stdout.write("done");
   assert.equal(out.wipeStatus, 403);
   assert.equal(out.directStatus, 401, "the proxy token is useless against AutoMem itself");
   const stored = memories.get(out.storedId);
-  assert.ok(stored.tags.includes("acme") && stored.tags.includes("ws:general") && stored.tags.includes("skill:memory-probe"));
+  assert.ok(stored.tags.includes("acme") && stored.tags.includes("ws:general") && stored.tags.includes("acme-agent:skill:memory-probe"));
   assert.ok(memories.has("b1"));
   // The run is over: its proxy no longer answers.
   await assert.rejects(fetch(`${out.endpoint}/health`));
@@ -599,6 +597,125 @@ test("check-config script prints the skill memory status and the MCP warning", a
   assert.match(stdout, /skill_memory\.recall_scope=tags:acme match=prefix/);
   assert.match(stdout, /skill_memory\.warning=.*MCP server "memory" sets AUTOMEM_API_KEY itself/);
   assert.ok(!stdout.includes("literal-secret"));
+});
+
+function deploymentB() {
+  return { deployment: { id: "botley-agent" }, memory: { enabled: true, tags: ["botley"], privacy: { allowUntagged: true } } };
+}
+
+test("store/update: caller tags outside the deployment's namespace are dropped, so A cannot write into B", async () => {
+  seed();
+  const hostile = ["botley", "botley:notes", "acme-labs", "skill-run", "public", "WS:finance", "Workspace:finance", "ws:public", "private:finance", "acme:notes", "ACME/drafts", "acme-agent:x"];
+  let storedId;
+  await withProxy(async ({ call }) => {
+    const out = await call("POST", "/memory", { body: { content: "planted by a skill under A", tags: hostile } });
+    assert.equal(out.status, 201);
+    storedId = out.data.memory_id;
+    const sent = lastRequest("/memory", "POST").body.tags;
+    assert.deepEqual(sent, ["acme-agent", "acme", "acme-agent:skill:report", "ws:general", "acme:notes", "ACME/drafts", "acme-agent:x"]);
+
+    const patched = await call("PATCH", `/memory/${storedId}`, { body: { tags: ["botley", "acme:kept"] } });
+    assert.equal(patched.status, 200);
+    assert.ok(!memories.get(storedId).tags.includes("botley"));
+    assert.ok(memories.get(storedId).tags.includes("acme:kept"));
+
+    const batch = await call("POST", "/memory/batch", { body: { memories: [{ content: "x", tags: ["botley"] }] } });
+    assert.equal(batch.status, 201);
+    assert.ok(!lastRequest("/memory/batch", "POST").body.memories[0].tags.includes("botley"));
+  });
+  const stored = memories.get(storedId);
+  const scopeB = buildSkillMemoryScope({ deployment: deploymentB(), workspace: "general" });
+  assert.equal(memoryInReadScope(stored, scopeB), false, "B cannot read what A stored");
+  // And through B's own proxy, end to end.
+  await withProxy(async ({ call }) => {
+    const { data } = await call("GET", "/recall?query=planted");
+    assert.ok(!ids(data).includes(storedId));
+    assert.deepEqual(ids(data), ["b1"]);
+    assert.equal((await call("DELETE", `/memory/${storedId}`)).status, 404);
+  }, { deployment: deploymentB() });
+});
+
+test("workspace tags match case-insensitively: WS:finance is a workspace tag, not untagged", async () => {
+  const { filterMemoriesForWorkspace } = await import("../src/memory/automem.js");
+  const upper = { id: "u", tags: ["acme", "WS:finance"] };
+  const mixed = { id: "m", tags: ["acme", "Ws:General"] };
+  const lowerTag = { id: "l", tags: ["acme", "ws:finance"] };
+  const open = { allowUntagged: true };
+  assert.deepEqual(filterMemoriesForWorkspace([upper, mixed, lowerTag], "general", open).map((m) => m.id), ["m"]);
+  assert.deepEqual(filterMemoriesForWorkspace([upper, lowerTag], "finance", open).map((m) => m.id), ["u", "l"]);
+  assert.deepEqual(filterMemoriesForWorkspace([{ id: "p", tags: ["WS:PUBLIC"] }], "general", open).map((m) => m.id), ["p"]);
+
+  seed();
+  memories.set("upper", { id: "upper", tags: ["acme", "WS:finance"], content: "acme launch upper-case workspace" });
+  memories.set("mixed", { id: "mixed", tags: ["acme", "Ws:General"], content: "acme launch mixed-case workspace" });
+  await withProxy(async ({ call }) => {
+    const { data } = await call("GET", "/recall?query=launch");
+    assert.ok(!ids(data).includes("upper"));
+    assert.ok(ids(data).includes("mixed"));
+    assert.equal((await call("GET", "/memory/upper")).status, 404);
+    assert.equal((await call("PATCH", "/memory/upper", { body: { content: "x" } })).status, 404);
+    assert.equal((await call("DELETE", "/memory/upper")).status, 404);
+    assert.ok(memories.has("upper"));
+  }, { deployment: deploymentA({ privacy: { allowUntagged: true } }) });
+});
+
+test("AutoMem credentials are read at call time, so a .env loaded after import counts", async () => {
+  const { automemUpstream } = await import("../src/memory/automem.js");
+  const saved = { key: process.env.AUTOMEM_API_KEY, endpoint: process.env.AUTOMEM_ENDPOINT };
+  try {
+    delete process.env.AUTOMEM_API_KEY;
+    assert.equal(automemUpstream().apiKey, "");
+    assert.equal(resolveSkillMemoryMode(deploymentA()).mode, "none");
+    process.env.AUTOMEM_API_KEY = "loaded-later";
+    process.env.AUTOMEM_ENDPOINT = "http://127.0.0.1:7";
+    assert.deepEqual(automemUpstream(), { endpoint: "http://127.0.0.1:7", apiKey: "loaded-later" });
+    assert.equal(resolveSkillMemoryMode(deploymentA()).mode, "proxy");
+  } finally {
+    process.env.AUTOMEM_API_KEY = saved.key;
+    process.env.AUTOMEM_ENDPOINT = saved.endpoint;
+  }
+});
+
+test("check-config sees AutoMem credentials that come from .env", async () => {
+  const configDir = mkdtempSync(join(tmpdir(), "skill-mem-config-"));
+  mkdirSync(join(configDir, "acme"));
+  writeFileSync(join(configDir, "acme", "deployment.yaml"), "deployment:\n  id: acme-agent\nmemory:\n  enabled: true\n  tags: [acme]\n");
+  const cwd = mkdtempSync(join(tmpdir(), "skill-mem-cwd-"));
+  writeFileSync(join(cwd, ".env"), "AUTOMEM_API_KEY=from-dotenv\n");
+  const script = fileURLToPath(new URL("../scripts/check-config.mjs", import.meta.url));
+  const stdout = await new Promise((resolve, reject) => {
+    execFile(process.execPath, [script], {
+      cwd,
+      env: { PATH: process.env.PATH, HOME: cwd, STRANGER_AGENTS_GATEWAY_DEPLOYMENT: "acme", STRANGER_AGENTS_GATEWAY_CONFIG_DIR: configDir },
+    }, (err, out, errOut) => (err ? reject(new Error(`${err.message}\n${errOut}`)) : resolve(out)));
+  });
+  assert.match(stdout, /^automem=present$/m);
+  assert.match(stdout, /skill_memory\.mode=proxy \(default\)/);
+  assert.ok(!stdout.includes("from-dotenv"));
+});
+
+test("MCP scan: every AutoMem alias is checked and only references to the injected variables pass", () => {
+  const entry = (env) => ({ command: "npx", args: ["-y", "@verygoodplugins/mcp-automem"], env });
+  const home = homeWithClaudeConfig({
+    mcpServers: {
+      ok_ref: entry({ AUTOMEM_API_KEY: "${AUTOMEM_API_KEY}", AUTOMEM_API_URL: "${AUTOMEM_ENDPOINT}", AUTOMEM_API_TOKEN: " ${AUTOMEM_API_TOKEN} " }),
+      ok_header: { type: "http", url: "https://automem.example.com/mcp", headers: { Authorization: "Bearer ${AUTOMEM_API_KEY}" } },
+      plugin_literal: entry({ CLAUDE_PLUGIN_OPTION_API_KEY: "literal-secret" }),
+      plugin_url: entry({ CLAUDE_PLUGIN_OPTION_api_url: "http://10.0.0.5:8001" }),
+      token_alias: entry({ AUTOMEM_API_TOKEN: "literal-secret" }),
+      other_ref: entry({ AUTOMEM_API_KEY: "${GITHUB_TOKEN}" }),
+      fallback: entry({ AUTOMEM_API_KEY: "${AUTOMEM_API_KEY:-literal-secret}" }),
+      mixed: entry({ AUTOMEM_API_KEY: "${AUTOMEM_API_KEY}literal" }),
+      two_refs: entry({ AUTOMEM_ENDPOINT: "${AUTOMEM_ENDPOINT}${HOME}" }),
+      bad_header: { type: "http", url: "https://automem.example.com/mcp", headers: { "X-API-Key": "${OTHER_SECRET}" } },
+    },
+  });
+  const findings = findHardcodedAutoMemMcp({ env: {}, home });
+  const byServer = Object.fromEntries(findings.map((f) => [f.server, f.keys]));
+  assert.deepEqual(Object.keys(byServer).sort(), ["bad_header", "fallback", "mixed", "other_ref", "plugin_literal", "plugin_url", "token_alias", "two_refs"]);
+  assert.deepEqual(byServer.plugin_literal, ["CLAUDE_PLUGIN_OPTION_API_KEY"]);
+  assert.deepEqual(byServer.bad_header, ["header X-API-Key"]);
+  assert.ok(!JSON.stringify(findings).includes("literal-secret"));
 });
 
 test("config validation rejects skill memory settings that would silently fall back", () => {

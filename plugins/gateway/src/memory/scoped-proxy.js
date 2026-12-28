@@ -15,8 +15,10 @@ import { filterMemoriesForWorkspace, recallTagsFor } from "./automem.js";
  *     every returned memory is filtered again here (tag scope, ws: workspace
  *     scope, privacy.allowUntagged, privacy.privateTags), so a server that
  *     widens a match (graph expansion, priority ids) cannot leak.
- *   - store: the deployment's tags and the run's ws: tag are always attached;
- *     a caller cannot plant ws: tags for another workspace or private tags.
+ *   - store / update: the deployment's tags and the run's ws: tag are always
+ *     attached, and caller tags survive only inside the deployment's own
+ *     namespace (`<own tag>` or `<own tag>:...`). A skill cannot tag a memory
+ *     into another deployment, another workspace, or a private set.
  *   - read / update / delete / associate by id: the target is fetched first
  *     and must be in scope; mutations also need a deployment-owned tag.
  *   - anything else (admin, consolidate, export, bulk delete, graph, ...) is
@@ -82,11 +84,11 @@ export function buildSkillMemoryScope({ deployment, workspace, skillName } = {})
     deploymentId,
     workspace: ws,
     ownerTags,
+    // Everything stamped here sits in the deployment's own namespace or is
+    // the run's own workspace tag; nothing top-level another deployment could own.
     storeTags: uniq([
       ...ownerTags,
-      "skill-run",
-      ...(skillName ? [`skill:${skillName}`] : []),
-      `workspace:${ws}`,
+      ...(skillName ? [`${deploymentId}:skill:${skillName}`] : []),
       `ws:${ws}`,
     ]),
     recallTags: uniq(recallTagsFor(memory)),
@@ -125,15 +127,23 @@ export function memoryOwnedByScope(memory, scope) {
   return scope.ownerTags.some((t) => tags.has(lower(t)));
 }
 
-/** Caller tags minus anything that would move a memory out of this run's workspace or into a private set. */
+/**
+ * A caller tag a skill may attach: one of the deployment's own tags or a
+ * sub-tag of one (`acme`, `acme:notes`, `acme/notes`), and never a workspace
+ * or private tag. Anything else could name another deployment's namespace
+ * (a store tagged `botley` would surface in, and belong to, that deployment).
+ */
+export function storeTagAllowed(tag, scope) {
+  const prefixes = tagPrefixes(tag);
+  if (!prefixes.length) return false;
+  if (prefixes[0] === "ws" || prefixes[0] === "workspace") return false;
+  if (scope.privateTagNames.has(lower(tag)) || scope.privateTagNames.has(prefixes.at(-1))) return false;
+  return scope.ownerTags.some((own) => prefixes.includes(tagPrefixes(own).at(-1)));
+}
+
+/** The tags a skill store or update ends up with: forced scope tags plus allowed caller tags. */
 export function scopedStoreTags(callerTags, scope) {
-  const kept = normalizeTags(callerTags).filter((tag) => {
-    const t = lower(tag);
-    if (t.startsWith("ws:") || t.startsWith("workspace:")) return false;
-    if (scope.privateTagNames.has(t)) return false;
-    return true;
-  });
-  return uniq([...scope.storeTags, ...kept]);
+  return uniq([...scope.storeTags, ...normalizeTags(callerTags).filter((tag) => storeTagAllowed(tag, scope))]);
 }
 
 function sanitizeMemory(memory) {

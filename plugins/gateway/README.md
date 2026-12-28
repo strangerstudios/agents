@@ -222,7 +222,8 @@ per-run token) and gives the child `AUTOMEM_ENDPOINT` / `AUTOMEM_API_URL` and
 `AUTOMEM_API_KEY` / `AUTOMEM_API_TOKEN` pointing at it. The proxy enforces the
 same scope chat turns use (`memory.tags` / `recall_tags`, `tag_match`, the
 `ws:` workspace tag, `privacy.allowUntagged`, `privacy.privateTags`), stamps
-the deployment's tags on every store, refuses changes to memories the
+the deployment's tags on every store, keeps caller tags only inside the
+deployment's own namespace (`acme`, `acme:*`), refuses changes to memories the
 deployment didn't write, and answers 403 to everything else (admin, bulk
 delete, export, graph). It shuts down when the run ends, including on failure,
 timeout, or a worker that never started. All worker kinds (`local-claude`,
@@ -239,7 +240,8 @@ With `memory.enabled: false` or no `AUTOMEM_API_KEY`, skills get no AutoMem
 unless `skill_scope: unscoped` is set. `npm run check` prints the mode, the
 recall scope, and a warning when the worker user's Claude config
 (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`, plus `.mcp.json` in
-the skills home) gives an MCP server its own literal AutoMem endpoint or key.
+the skills home) gives an MCP server its own AutoMem endpoint or key: any value
+other than a bare `${AUTOMEM_*}` reference to the injected variables.
 Such an entry ignores the scoped env, so drop the `env` values and let the
 server inherit them. See [docs/memory.md](../../docs/memory.md#skill-runs).
 

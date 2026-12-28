@@ -145,14 +145,15 @@ skill child ──AUTOMEM_ENDPOINT=http://127.0.0.1:<port>──▶ scoped proxy
 | Request | What the proxy does |
 |---------|---------------------|
 | `GET /recall`, `GET /memory/by-tag` | Narrows `tags` to the deployment's recall tags (asking for another deployment's tag returns nothing), then filters every returned memory again by tag scope, `ws:` workspace, `allowUntagged`, and `privateTags`. Relation and expansion data is dropped. |
-| `POST /memory`, `POST /memory/batch` | Adds the deployment id, `memory.tags`, `skill-run`, `skill:<name>`, and the run's `ws:` / `workspace:` tags. Strips caller `ws:` / `workspace:` tags, private tags, and ids. |
+| `POST /memory`, `POST /memory/batch`, tags on `PATCH` | Adds the deployment id, `memory.tags`, `<deployment id>:skill:<name>`, and the run's `ws:` tag. Caller tags survive only inside the deployment's own namespace: one of its own tags or a sub-tag (`acme`, `acme:notes`). Every other tag is dropped: another deployment's tag, top-level tags, `ws:` / `workspace:` tags in any case, private tags. Caller ids are dropped too. |
 | `GET/PATCH/DELETE /memory/<id>` | Fetches the memory first. Out of scope looks like 404. Changes also need a tag the deployment stamps (its id or `memory.tags`). |
 | `POST /associate` | Both memories must be readable and one must belong to the deployment. |
 | `GET /health` | Allowed. |
 | Anything else | 403 (admin, consolidate, backup, graph, bulk delete, ...). |
 
-Private tags never unlock on query words inside a skill run: whoever steers
-the skill controls the query. They're served only in their `allow`
+Workspace tags match case-insensitively everywhere (`WS:finance` is
+`ws:finance`), as AutoMem does. Private tags never unlock on query words
+inside a skill run: whoever steers the skill controls the query. They're served only in their `allow`
 workspaces. The proxy closes when the run ends, so a leftover process loses
 access too.
 
@@ -189,9 +190,14 @@ itself. For the user the gateway runs as:
 // "env": { "AUTOMEM_API_KEY": "..." }
 ```
 
-`npm run check` (in `plugins/gateway`) lists any MCP entry with a literal
-AutoMem endpoint or key, and the gateway logs the same warning on the first
-skill run.
+`npm run check` (in `plugins/gateway`) lists any MCP entry that sets an
+AutoMem endpoint or key itself: `AUTOMEM_*`, `CLAUDE_PLUGIN_OPTION_API_*`,
+or an AutoMem server's auth header. A value passes only if it is a bare
+reference to a variable the runner injects (`${AUTOMEM_ENDPOINT}`,
+`${AUTOMEM_API_URL}`, `${AUTOMEM_API_KEY}`, `${AUTOMEM_API_TOKEN}`, or
+`Bearer ${AUTOMEM_API_KEY}` in a header). Literals, references to any other
+variable, and `${VAR:-fallback}` defaults are flagged. The gateway logs the
+same warning on the first skill run.
 
 ### What this does not cover
 
