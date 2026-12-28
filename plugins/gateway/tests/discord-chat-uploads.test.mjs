@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { publishDiscordUploads } from "../src/platforms/discord/uploads.js";
-import { PLACEHOLDER_ONLY_NOTICE } from "../src/runtime/upload-paths.js";
+import { PLACEHOLDER_ONLY_NOTICE, writeBuiltinExport } from "../src/runtime/upload-paths.js";
 
 function setup(t, count = 0) {
   const dir = mkdtempSync(fileURLToPath(new URL("discord-uploads-", import.meta.url)));
@@ -135,13 +135,21 @@ test("model-derived missing filenames cannot trigger mentions", async (t) => {
 });
 
 
-test("built-in export tmp files are sent with default upload roots", async (t) => {
+test("built-in exports are sent with default upload roots under their plain filename", async (t) => {
+  const { channel, logger, sent } = setup(t);
+  const path = writeBuiltinExport("example-export.md", "example export");
+  t.after(() => rmSync(dirname(path), { recursive: true, force: true }));
+  await publishDiscordUploads({ channel, logger, uploadPaths: [path] });
+  assert.deepEqual(sent, [{ files: [{ attachment: path, name: "example-export.md" }], allowedMentions: { parse: [], repliedUser: false } }]);
+});
+
+test("loose agents-gateway-* files in the shared temp dir are no longer trusted", async (t) => {
   const { channel, logger, sent } = setup(t);
   const path = join(tmpdir(), `agents-gateway-export-discord-test-${process.pid}.md`);
-  writeFileSync(path, "example export");
+  writeFileSync(path, "planted");
   t.after(() => rmSync(path, { force: true }));
   await publishDiscordUploads({ channel, logger, uploadPaths: [path] });
-  assert.deepEqual(sent, [{ files: [{ attachment: path, name: `agents-gateway-export-discord-test-${process.pid}.md` }], allowedMentions: { parse: [], repliedUser: false } }]);
+  assert.deepEqual(sent, [{ content: `_Attachment skipped: \`agents-gateway-export-discord-test-${process.pid}.md\` is outside the allowed upload locations._`, allowedMentions: { parse: [], repliedUser: false } }]);
 });
 
 test("system paths produce a system-file notice with mentions suppressed", async (t) => {

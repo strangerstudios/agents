@@ -139,12 +139,30 @@ test("writeCache copies [UPLOAD:] files into files/ so replay survives temp clea
   writeFileSync(chart, "png-bytes");
   const cachePath = join(dir, "acme-report-2026-03-04.txt");
 
-  writeCache(cachePath, `Here you go [UPLOAD: ${chart} ] and [UPLOAD:${join(scratch, "gone.png")}]`, dir);
+  writeCache(cachePath, `Here you go [UPLOAD: ${chart} ] and [UPLOAD:${join(scratch, "gone.png")}]`, dir, { allowedRoots: [scratch] });
 
   const persisted = join(dir, "files", "acme-report-2026-03-04-chart.png");
   assert.equal(readFileSync(persisted, "utf8"), "png-bytes");
   const { rawOutput } = readCache(cachePath);
   assert.equal(rawOutput, `Here you go [UPLOAD:${persisted}] and [UPLOAD:${join(scratch, "gone.png")}]`);
+});
+
+test("writeCache copies only files the upload filter allows, so replay cannot launder outside paths", () => {
+  const dir = freshDir();
+  const allowedRoot = freshDir();
+  const outsideRoot = freshDir();
+  const report = join(allowedRoot, "report.md");
+  const outside = join(outsideRoot, "private.md");
+  const secret = join(allowedRoot, "deploy.env");
+  for (const path of [report, outside, secret]) writeFileSync(path, "synthetic");
+  const cachePath = join(dir, "acme-report-2026-03-04.txt");
+
+  writeCache(cachePath, `[UPLOAD:${report}] [UPLOAD:${outside}] [UPLOAD:${secret}]`, dir, { allowedRoots: [allowedRoot] });
+
+  const persisted = join(dir, "files", "acme-report-2026-03-04-report.md");
+  assert.equal(readCache(cachePath).rawOutput, `[UPLOAD:${persisted}] [UPLOAD:${outside}] [UPLOAD:${secret}]`);
+  assert.equal(existsSync(join(dir, "files", "acme-report-2026-03-04-private.md")), false);
+  assert.equal(existsSync(join(dir, "files", "acme-report-2026-03-04-deploy.env")), false);
 });
 
 test("writeCache swallows write failures instead of throwing", () => {

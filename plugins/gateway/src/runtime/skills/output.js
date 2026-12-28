@@ -1,10 +1,9 @@
 import { createReadStream } from "fs";
-import { classifyUploadPaths, filterUploadPaths, PLACEHOLDER_ONLY_NOTICE } from "../upload-paths.js";
+import { buildUploadSkippedNotice, PLACEHOLDER_ONLY_NOTICE, screenUploadPaths, uploadDisplayName, writeBuiltinExport } from "../upload-paths.js";
 import { buildSlackBlocks, buildSlackFallbackText, planSlackReply } from "../../platforms/slack/status-formatter.js";
 import { slackifyMarkdown } from "../../platforms/slack/helpers.js";
 import { discordifyMarkdown } from "../../platforms/discord/helpers.js";
 import { planDiscordReply } from "../../platforms/discord/reply-planner.js";
-import { buildDiscordUploadSkippedNotice } from "../../platforms/discord/uploads.js";
 
 /**
  * Skill output rendering. Handles:
@@ -61,20 +60,16 @@ export function deriveSnippetFilename(skillName, params = {}) {
   return slug ? `${skillName}-${slug}-${date}.md` : `${skillName}-${date}.md`;
 }
 
-async function uploadFiles({ client, channelId, threadTs, paths, initialComment, platform, allowedRoots }) {
-  if (platform === "discord") {
-    const { allowed, denied } = filterUploadPaths(paths, { allowedRoots });
-    paths = allowed;
-    for (const { path, reason } of denied) {
-      console.warn(`[skills] discord upload skipped: ${path} (${reason})`);
-      await client.chat.postMessage({
-        channel: channelId,
-        thread_ts: threadTs,
-        text: buildDiscordUploadSkippedNotice(path, reason),
-      }).catch(() => {});
-    }
+async function uploadFiles({ client, channelId, threadTs, paths, initialComment, platform, allowedRoots, extraRoots }) {
+  const { valid, missing, placeholders, denied } = screenUploadPaths(paths, { allowedRoots, extraRoots });
+  for (const { path, reason } of denied) {
+    console.warn(`[skills] ${platform} upload skipped: ${path} (${reason})`);
+    await client.chat.postMessage({
+      channel: channelId,
+      thread_ts: threadTs,
+      text: buildUploadSkippedNotice(path, reason),
+    }).catch(() => {});
   }
-  const { valid, missing, placeholders } = classifyUploadPaths(paths);
 
   for (const filePath of missing) {
     await client.chat.postMessage({
@@ -87,7 +82,7 @@ async function uploadFiles({ client, channelId, threadTs, paths, initialComment,
   if (placeholders.length) {
     console.warn(`[skills] dropped placeholder upload path(s): ${placeholders.join(", ")}`);
     // A placeholder-only result would otherwise fail silently — surface one notice.
-    if (!valid.length && !missing.length) {
+    if (!valid.length && !missing.length && !denied.length) {
       await client.chat.postMessage({
         channel: channelId,
         thread_ts: threadTs,
@@ -101,7 +96,7 @@ async function uploadFiles({ client, channelId, threadTs, paths, initialComment,
     channel_id: channelId,
     thread_ts: threadTs,
     initial_comment: initialComment || undefined,
-    file_uploads: valid.map((filePath) => ({ filename: filePath.split("/").pop(), file: createReadStream(filePath) })),
+    file_uploads: valid.map((filePath) => ({ filename: uploadDisplayName(filePath), file: createReadStream(filePath) })),
   }).catch((err) => {
     console.error(`[skills] upload failed: ${err?.data?.error || err.message}`);
   });
@@ -135,7 +130,7 @@ async function postTextSection({ client, channelId, threadTs, text, formatter })
  * @param {string} args.skillName
  * @param {object} args.params
  */
-export async function postSkillOutput({ client, channelId, threadTs, rawOutput, frontmatter = {}, skillName, params = {}, platform = "slack", allowedRoots }) {
+export async function postSkillOutput({ client, channelId, threadTs, rawOutput, frontmatter = {}, skillName, params = {}, platform = "slack", allowedRoots, extraRoots }) {
   const formatter = getFormatter(platform);
   const sections = splitReplyBreaks(rawOutput);
   const isMultiReply = sections.length > 1;
@@ -144,11 +139,9 @@ export async function postSkillOutput({ client, channelId, threadTs, rawOutput, 
   if (isSnippet && !isMultiReply) {
     const filename = deriveSnippetFilename(skillName, params);
     const { cleanOutput, uploadPaths } = extractUploadMarkers(sections[0] || rawOutput || "");
-    const tmpPath = `/tmp/${platform === "discord" ? "agents-gateway-" : ""}${filename}`;
-    const { writeFileSync } = await import("fs");
-    writeFileSync(tmpPath, cleanOutput, "utf-8");
+    const tmpPath = writeBuiltinExport(filename, cleanOutput);
     await uploadFiles({
-      client, channelId, threadTs, platform, allowedRoots,
+      client, channelId, threadTs, platform, allowedRoots, extraRoots,
       paths: [tmpPath, ...uploadPaths],
       initialComment: frontmatter.snippet_comment || `\`${skillName}\` finished.`,
     });
@@ -164,7 +157,7 @@ export async function postSkillOutput({ client, channelId, threadTs, rawOutput, 
       sectionsPosted += 1;
     }
     if (uploadPaths.length > 0) {
-      await uploadFiles({ client, channelId, threadTs, paths: uploadPaths, platform, allowedRoots });
+      await uploadFiles({ client, channelId, threadTs, paths: uploadPaths, platform, allowedRoots, extraRoots });
       filesUploaded += uploadPaths.length;
     }
   }

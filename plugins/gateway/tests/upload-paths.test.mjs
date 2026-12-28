@@ -1,11 +1,11 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync, mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { writeFileSync, mkdtempSync, mkdirSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { finished } from "node:stream/promises";
-import { classifyUploadPaths, filterUploadPaths, isPlaceholderUploadPath, PLACEHOLDER_ONLY_NOTICE } from "../src/runtime/upload-paths.js";
+import { classifyUploadPaths, filterUploadPaths, isPlaceholderUploadPath, PLACEHOLDER_ONLY_NOTICE, uploadDisplayName, writeBuiltinExport } from "../src/runtime/upload-paths.js";
 import { uploadFilesToThread } from "../src/platforms/slack/helpers.js";
 import { postSkillOutput } from "../src/runtime/skills/output.js";
 
@@ -74,7 +74,7 @@ test("classifyUploadPaths treats a directory as missing, not valid", () => {
 
 test("placeholder + real file: uploads the real file, no user-facing message", async () => {
   const client = captureClient();
-  await uploadFilesToThread(client, "C", "1.0", [placeholder, realFile]);
+  await uploadFilesToThread(client, "C", "1.0", [placeholder, realFile], { allowedRoots: [dir] });
   assert.equal(client.posts.length, 0);
   assert.equal(client.uploads.length, 1);
   assert.deepEqual(client.uploads[0].file_uploads.map((f) => f.filename), ["real.png"]);
@@ -82,7 +82,7 @@ test("placeholder + real file: uploads the real file, no user-facing message", a
 
 test("placeholder only: no upload, exactly one notice", async () => {
   const client = captureClient();
-  await uploadFilesToThread(client, "C", "1.0", [placeholder, placeholder]);
+  await uploadFilesToThread(client, "C", "1.0", [placeholder, placeholder], { allowedRoots: [dir] });
   assert.equal(client.uploads.length, 0);
   assert.equal(client.posts.length, 1);
   assert.equal(client.posts[0].text, PLACEHOLDER_ONLY_NOTICE);
@@ -90,7 +90,7 @@ test("placeholder only: no upload, exactly one notice", async () => {
 
 test("missing concrete path: keeps the attachment-failed message", async () => {
   const client = captureClient();
-  await uploadFilesToThread(client, "C", "1.0", [missingFile]);
+  await uploadFilesToThread(client, "C", "1.0", [missingFile], { allowedRoots: [dir] });
   assert.equal(client.uploads.length, 0);
   assert.equal(client.posts.length, 1);
   assert.ok(client.posts[0].text.includes("nope.png"));
@@ -99,7 +99,7 @@ test("missing concrete path: keeps the attachment-failed message", async () => {
 
 test("placeholder + missing path: only the concrete missing-file message", async () => {
   const client = captureClient();
-  await uploadFilesToThread(client, "C", "1.0", [placeholder, missingFile]);
+  await uploadFilesToThread(client, "C", "1.0", [placeholder, missingFile], { allowedRoots: [dir] });
   assert.equal(client.posts.length, 1);
   assert.ok(client.posts[0].text.includes("Attachment failed"));
 });
@@ -124,7 +124,7 @@ test("skills pipeline: placeholder + real marker uploads real file without notic
   await postSkillOutput({
     client, channelId: "C", threadTs: "1.0",
     rawOutput: `Done!\n[UPLOAD:${placeholder}]\n[UPLOAD:${realFile}]`,
-    skillName: "t", params: {}, platform: "slack",
+    skillName: "t", params: {}, platform: "slack", allowedRoots: [dir],
   });
   assert.equal(client.uploads.length, 1);
   assert.deepEqual(client.uploads[0].file_uploads.map((f) => f.filename), ["real.png"]);
@@ -263,29 +263,72 @@ test("upload filtering checks lexical and realpath parent components of symlinks
 });
 
 
-test("built-in temp upload prefixes cannot hide sensitive basenames", () => {
-  const denied = ["credentials.json", "secret.yml", "tokens.txt", "id_rsa", "wp-config.php"]
-    .map((name) => join(tmpdir(), `agents-gateway-${name}`));
-  const allowed = join(tmpdir(), "agents-gateway-export-1.md");
+test("built-in export ids cannot hide sensitive basenames", (t) => {
+  const names = ["credentials.json", "secret.yml", "tokens.txt", "id_rsa", "wp-config.php", ".env", "deploy.pem"];
+  const denied = names.map((name) => writeBuiltinExport(name, "synthetic"));
+  const allowed = writeBuiltinExport("export-1.md", "ok");
+  t.after(() => rmSync(dirname(allowed), { recursive: true, force: true }));
   assert.deepEqual(filterUploadPaths([...denied, allowed], { allowedRoots: [] }), {
     allowed: [allowed], denied: denied.map((path) => ({ path, reason: "sensitive basename" })),
   });
 });
 
-test("default upload roots allow only direct built-in tmp files with safe basenames", (t) => {
-  const builtin = join(tmpdir(), `agents-gateway-export-test-${process.pid}.md`);
-  writeFileSync(builtin, "export");
-  t.after(() => rmSync(builtin, { force: true }));
+test("built-in exports live in a private per-process dir with unguessable names", (t) => {
+  const first = writeBuiltinExport("notes.md", "a");
+  const second = writeBuiltinExport("notes.md", "b");
+  t.after(() => rmSync(dirname(first), { recursive: true, force: true }));
+  assert.equal(dirname(first), dirname(second));
+  assert.notEqual(first, second);
+  assert.match(dirname(first), /agents-gateway-[^/]+$/);
+  assert.equal(statSync(dirname(first)).mode & 0o777, 0o700);
+  assert.equal(statSync(first).mode & 0o777, 0o600);
+  assert.equal(uploadDisplayName(first), "notes.md");
+  // Unsafe filename characters are neutralized rather than creating subpaths.
+  const traversal = writeBuiltinExport("../../etc/passwd", "x");
+  assert.equal(dirname(traversal), dirname(first));
+  assert.equal(uploadDisplayName(traversal), "..-..-etc-passwd");
+});
+
+test("default upload roots allow built-in exports but not loose or guessed temp files", (t) => {
+  const builtin = writeBuiltinExport("export-test.md", "export");
+  t.after(() => rmSync(dirname(builtin), { recursive: true, force: true }));
+  // A planted or legacy-style file in the shared temp dir is not trusted.
+  const loose = join(tmpdir(), `agents-gateway-export-test-${process.pid}.md`);
+  writeFileSync(loose, "planted");
+  t.after(() => rmSync(loose, { force: true }));
+  // Right dir, but not a name the gateway issued.
+  const guessed = join(dirname(builtin), "export-test.md");
+  writeFileSync(guessed, "guessed");
   const other = join(tmpdir(), "other.md");
-  const nested = join(tmpdir(), "sub", "agents-gateway-x.md");
-  const sensitive = join(tmpdir(), "agents-gateway-export-test.key");
-  assert.deepEqual(filterUploadPaths([builtin, other, nested, sensitive]), {
+  const nested = join(dirname(builtin), "sub", `${"0".repeat(8)}-0000-0000-0000-${"0".repeat(12)}-x.md`);
+  assert.deepEqual(filterUploadPaths([builtin, loose, guessed, other, nested]), {
     allowed: [builtin], denied: [
+      { path: loose, reason: "outside allowed roots" },
+      { path: guessed, reason: "outside allowed roots" },
       { path: other, reason: "outside allowed roots" },
       { path: nested, reason: "outside allowed roots" },
-      { path: sensitive, reason: "sensitive basename" },
     ],
   });
+});
+
+test("built-in export dir is replaced, not re-created by name or followed through a symlink, if removed", (t) => {
+  const first = writeBuiltinExport("a.md", "a");
+  rmSync(dirname(first), { recursive: true, force: true });
+  const second = writeBuiltinExport("b.md", "b");
+  t.after(() => rmSync(dirname(second), { recursive: true, force: true }));
+  assert.notEqual(dirname(second), dirname(first));
+  assert.equal(statSync(dirname(second)).mode & 0o777, 0o700);
+  assert.deepEqual(filterUploadPaths([first, second]).allowed, [second]);
+
+  // Someone swaps the dir for a symlink to a location they control.
+  const decoy = mkdtempSync(join(dir, "decoy-"));
+  rmSync(dirname(second), { recursive: true, force: true });
+  symlinkSync(decoy, dirname(second));
+  t.after(() => rmSync(dirname(second), { force: true }));
+  const third = writeBuiltinExport("c.md", "c");
+  t.after(() => rmSync(dirname(third), { recursive: true, force: true }));
+  assert.notEqual(dirname(third), dirname(second));
+  assert.ok(!dirname(third).startsWith(decoy));
 });
 
 test("upload roots beneath dot-directories allow reports but deny hidden descendants", (t) => {
@@ -300,4 +343,55 @@ test("upload roots beneath dot-directories allow reports but deny hidden descend
   assert.deepEqual(filterUploadPaths([report, hidden], { allowedRoots: [root] }), {
     allowed: [report], denied: [{ path: hidden, reason: "sensitive basename" }],
   });
+});
+
+test("Slack uploads deny paths outside allowed roots, secrets, traversal, and symlink escapes with a notice", async (t) => {
+  const root = join(dir, "slack-root");
+  const outsideDir = join(dir, "slack-outside");
+  mkdirSync(root);
+  mkdirSync(outsideDir);
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(outsideDir, { recursive: true, force: true }); });
+  const report = join(root, "report.csv");
+  const outside = join(outsideDir, "private.md");
+  writeFileSync(report, "a,b");
+  writeFileSync(outside, "synthetic");
+  writeFileSync(join(root, ".env"), "API_KEY=synthetic");
+  writeFileSync(join(root, "secrets.json"), "{}");
+  symlinkSync(outside, join(root, "escape.md"));
+  t.mock.method(console, "warn", () => {});
+  const client = captureClient();
+  const remembered = [];
+  await uploadFilesToThread(client, "C", "1.0", [
+    report, outside, join(root, ".env"), join(root, "secrets.json"), `${root}/../slack-outside/private.md`, join(root, "escape.md"), "/etc/passwd",
+  ], { allowedRoots: [root], rememberOwnPost: (ts) => remembered.push(ts) });
+  assert.deepEqual(client.posts.map((post) => post.text), [
+    "_Attachment skipped: `private.md` is outside the allowed upload locations._",
+    "_Attachment skipped: `.env` looks like a sensitive file and was not attached._",
+    "_Attachment skipped: `secrets.json` looks like a sensitive file and was not attached._",
+    "_Attachment skipped: `private.md` is outside the allowed upload locations._",
+    "_Attachment skipped: `escape.md` is outside the allowed upload locations._",
+    "_Attachment skipped: `passwd` is a system file and was not attached._",
+  ]);
+  assert.ok(client.posts.every((post) => post.channel === "C" && post.thread_ts === "1.0"));
+  assert.equal(remembered.length, 6, "skip notices are remembered as own posts");
+  assert.equal(client.uploads.length, 1);
+  assert.deepEqual(client.uploads[0].file_uploads.map((f) => f.filename), ["report.csv"]);
+});
+
+test("Slack uploads without configured roots fall back to defaults, not to any readable file", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const exported = writeBuiltinExport("summary.md", "# summary");
+  t.after(() => rmSync(dirname(exported), { recursive: true, force: true }));
+  const client = captureClient();
+  await uploadFilesToThread(client, "C", "1.0", [realFile, exported]);
+  assert.deepEqual(client.posts.map((post) => post.text), ["_Attachment skipped: `real.png` is outside the allowed upload locations._"]);
+  assert.deepEqual(client.uploads[0].file_uploads.map((f) => f.filename), ["summary.md"]);
+});
+
+test("Slack: a denied path suppresses the placeholder-only notice", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const client = captureClient();
+  await uploadFilesToThread(client, "C", "1.0", [placeholder, "/etc/passwd"], { allowedRoots: [dir] });
+  assert.deepEqual(client.posts.map((post) => post.text), ["_Attachment skipped: `passwd` is a system file and was not attached._"]);
+  assert.equal(client.uploads.length, 0);
 });

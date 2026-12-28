@@ -1,12 +1,48 @@
-import { realpathSync, statSync } from "node:fs";
+import { lstatSync, mkdtempSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { tmpdir } from "node:os";
 
-const BUILTIN_UPLOAD_PREFIX = "agents-gateway-";
+// Built-in exports (export_content, summarize_chat, skill snippets) live in a
+// private per-process directory, not loose in the shared temp dir. A loose
+// `/tmp/agents-gateway-*` allowance let any local process plant an attachable
+// file, and let one conversation attach another's export by guessing its
+// timestamped name. Each export gets an unguessable name, so only a turn that
+// saw the tool result can reference it.
+const BUILTIN_EXPORT_PREFIX = "agents-gateway-";
+const BUILTIN_EXPORT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-/;
+let builtinExportDir = null;
+
+function isOwnPrivateDir(dir) {
+  try {
+    const stat = lstatSync(dir);
+    return stat.isDirectory() && (typeof process.getuid !== "function" || stat.uid === process.getuid());
+  } catch {
+    return false;
+  }
+}
+
+function exportDir() {
+  // A temp cleaner may delete the dir; never re-create the same (visible) name,
+  // which another local user could have claimed in the meantime.
+  if (!builtinExportDir || !isOwnPrivateDir(builtinExportDir)) {
+    builtinExportDir = realpathSync(mkdtempSync(path.join(tmpdir(), BUILTIN_EXPORT_PREFIX)));
+  }
+  return builtinExportDir;
+}
+
+/** Write a built-in export the upload filter will accept. Returns its path. */
+export function writeBuiltinExport(filename, content) {
+  const safeName = String(filename || "export").replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 120) || "export";
+  const filePath = path.join(exportDir(), `${randomUUID()}-${safeName}`);
+  writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  return filePath;
+}
 
 function isBuiltinUploadPath(resolved) {
-  return path.dirname(resolved) === realpathSync(tmpdir())
-    && path.basename(resolved).startsWith(BUILTIN_UPLOAD_PREFIX);
+  return builtinExportDir !== null
+    && path.dirname(resolved) === builtinExportDir
+    && BUILTIN_EXPORT_ID.test(path.basename(resolved));
 }
 
 function isInsideRoot(candidate, root) {
@@ -30,8 +66,13 @@ function resolveUploadPath(filePath, cwd) {
   }
 }
 
-export function filterUploadPaths(paths = [], { allowedRoots, cwd = process.cwd() } = {}) {
-  const roots = (allowedRoots ?? [path.join(cwd, "data", "uploads")])
+// Every [UPLOAD:] handler must run marker paths through this before
+// classifyUploadPaths: a model reply (or injected tool output) can name any
+// readable file. `allowedRoots` is the deployment's `uploads.allowed_roots`
+// (default data/uploads); `extraRoots` adds caller-owned roots on top, such
+// as the skill cache's copied-files dir.
+export function filterUploadPaths(paths = [], { allowedRoots, extraRoots = [], cwd = process.cwd() } = {}) {
+  const roots = [...(allowedRoots ?? [path.join(cwd, "data", "uploads")]), ...extraRoots]
     .map((root) => ({ absolute: path.resolve(cwd, root), resolved: resolveUploadPath(root, cwd) }));
   const allowed = [];
   const denied = [];
@@ -49,11 +90,8 @@ export function filterUploadPaths(paths = [], { allowedRoots, cwd = process.cwd(
         ? matchedRoot.absolute : matchedRoot?.resolved;
       return (root && isInsideRoot(candidate, root) ? path.relative(root, candidate) : path.basename(candidate)).split(path.sep);
     });
-    // Built-in filename prefixes do not hide sensitive basenames.
-    for (const candidate of [absolute, resolved]) {
-      const basename = path.basename(candidate);
-      if (basename.startsWith(BUILTIN_UPLOAD_PREFIX)) components.push(basename.slice(BUILTIN_UPLOAD_PREFIX.length));
-    }
+    // The random export id does not hide a sensitive basename.
+    if (builtin) components.push(path.basename(resolved).replace(BUILTIN_EXPORT_ID, ""));
     let reason;
     if (SYSTEM_UPLOAD_PREFIXES.some((prefix) => absolute.startsWith(prefix) || resolved.startsWith(prefix))) {
       reason = "system path";
@@ -68,9 +106,24 @@ export function filterUploadPaths(paths = [], { allowedRoots, cwd = process.cwd(
   return { allowed, denied };
 }
 
+/** Attachment filename to show users: built-in exports drop their random id. */
+export function uploadDisplayName(filePath) {
+  const basename = path.basename(String(filePath || ""));
+  return isBuiltinUploadPath(filePath) ? basename.replace(BUILTIN_EXPORT_ID, "") : basename;
+}
+
+/** User-facing notice for a path filterUploadPaths denied (Slack/Discord/Android markdown). */
+export function buildUploadSkippedNotice(filePath, reason) {
+  const description = reason === "sensitive basename"
+    ? "looks like a sensitive file and was not attached"
+    : reason === "system path" ? "is a system file and was not attached" : "is outside the allowed upload locations";
+  return `_Attachment skipped: \`${path.basename(String(filePath || ""))}\` ${description}._`;
+}
+
 /**
- * Upload-path classification shared by the Slack chat flow and the skills
- * output pipeline (both platforms). Splits [UPLOAD:] marker paths into:
+ * Upload-path classification shared by every platform's chat flow and the
+ * skills output pipeline (after filterUploadPaths; see screenUploadPaths).
+ * Splits [UPLOAD:] marker paths into:
  * - valid: existing regular files, ready to upload
  * - missing: concrete paths with no file behind them (user-visible error)
  * - placeholders: unresolved template paths copied from docs/examples
@@ -126,3 +179,18 @@ export function classifyUploadPaths(uploadPaths = []) {
   }
   return { valid, missing, placeholders };
 }
+
+/**
+ * The full [UPLOAD:] gate for a platform handler: unresolved placeholders are
+ * set aside first (they get the quiet placeholder handling, not a "skipped"
+ * notice), the rest go through filterUploadPaths, and only allowed paths are
+ * checked on disk, so a denied path never reveals whether it exists.
+ */
+export function screenUploadPaths(uploadPaths = [], options = {}) {
+  const isPlaceholder = (filePath) => isPlaceholderUploadPath(String(filePath || "").trim());
+  const { allowed, denied } = filterUploadPaths(uploadPaths.filter((filePath) => !isPlaceholder(filePath)), options);
+  const { placeholders } = classifyUploadPaths(uploadPaths.filter(isPlaceholder));
+  const { valid, missing } = classifyUploadPaths(allowed);
+  return { valid, missing, placeholders, denied };
+}
+

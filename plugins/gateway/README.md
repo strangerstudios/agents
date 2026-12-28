@@ -365,7 +365,8 @@ model call through `handleTurn`'s `abortSignal` (a tool already executing may
 finish, but its result is dropped) and clears the queue; with no turn running it
 stops background skill jobs started from that thread. Skills post through an
 in-process messenger, so progress notes edit in place (`message.updated`) and
-`[UPLOAD:]` files are copied into the channel's store. The app has no
+`[UPLOAD:]` files are copied into the channel's store (only paths
+`uploads.allowed_roots` allows, as on every other platform). The app has no
 reactions: a plain "yes"/"no" reply answers a pending skill suggestion, and the
 watchdog's keep-going/stop asks take text replies as on Slack. User and
 assistant rows are mirrored into the history DB (`platform: android`) so

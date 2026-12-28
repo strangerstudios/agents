@@ -132,7 +132,16 @@ memory:
     #     allow: [investing]
     #     when_query_matches: [portfolio, holding, stock, crypto, tax]
 
-# Upload roots resolve relative to the gateway working directory; default: data/uploads.
+# Where `[UPLOAD:/path]` markers may attach files from, on every platform
+# (Slack, Discord, Android, Ember, X, and skill output). Roots resolve relative
+# to the gateway working directory; default: data/uploads. Setting the list
+# replaces the default. Always allowed on top: the gateway's own export files
+# (export_content, summarize_chat, snippet skills), and for skill replays the
+# skill cache's files/ dir. Always refused, even inside a root: dotfiles and
+# dot-directories, secret-looking names (.env, *.pem, credentials.*, ...),
+# databases, system paths, and symlinks that resolve outside the roots.
+# Add any directory your skills write generated files to (for example an
+# image generator's output dir), or those attachments are skipped.
 # uploads:
 #   allowed_roots:
 #     - data/uploads

@@ -1136,6 +1136,7 @@ export class SlackWorkspaceClient {
       const threadTs = replyThreadTs;
       await uploadFilesToThread(client, event.channel, threadTs, [...new Set(uploadPaths)], {
         rememberOwnPost: (ts) => this.ownPosts.remember(ts),
+        allowedRoots: this.deployment.uploads?.allowed_roots,
       });
     }
 

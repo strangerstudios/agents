@@ -7,7 +7,7 @@ import { tool, generateText } from "ai";
 import { z } from "zod";
 import { lookupMemories, storeMemory, recallTagsFor } from "../memory/automem.js";
 import Database from "better-sqlite3";
-import { homedir, tmpdir } from "os";
+import { homedir } from "os";
 import { randomUUID } from "node:crypto";
 import net from "node:net";
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -22,6 +22,7 @@ import { buildPluginTools, mergePluginTools } from "./tool-plugins.js";
 import { describeImage, findTurnImage } from "./image-analysis.js";
 import { getUserPluginSecretByEmail, getRequesterPluginSecret } from "./user-plugin-secrets.js";
 import { extractDocumentText } from "./document-extract.js";
+import { writeBuiltinExport } from "./upload-paths.js";
 import { createReminder, listReminders, cancelReminder, getReminder } from "../services/reminders/store.js";
 import { getMessenger, listMessengerKeys } from "../services/reminders/messengers.js";
 import { canTargetOthers, resolveDeliveryTarget } from "../services/reminders/delivery.js";
@@ -743,8 +744,7 @@ ${transcript}
 \`\`\`
 `;
 
-  const filePath = join(tmpdir(), `agents-gateway-chat-summary-${Date.now()}.md`);
-  await writeFile(filePath, markdown, "utf8");
+  const filePath = writeBuiltinExport("chat-summary.md", markdown);
   return { title: generatedTitle, filePath, messageCount: messages.length, summary: summaryBody };
 }
 
@@ -1129,10 +1129,7 @@ export function buildTools({ context, profile, deployment, acl, onToolEvent, tur
         filename: z.string().min(1).describe("Filename with extension, e.g. notes.md"),
       }),
       execute: async ({ content, filename }) => {
-        const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, "-");
-        const filePath = join(tmpdir(), `agents-gateway-export-${Date.now()}-${safeName}`);
-        await writeFile(filePath, content, "utf8");
-        return `[UPLOAD:${filePath}]`;
+        return `[UPLOAD:${writeBuiltinExport(filename, content)}]`;
       },
     }),
     list_directory: tool({

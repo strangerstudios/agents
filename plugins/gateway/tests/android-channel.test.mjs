@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { AndroidChannelClient, activityLabel, replyToolCalls, isSessionResetCommand } from "../src/platforms/android/client.js";
 import { normalizeAndroidConfig } from "../src/platforms/android/config.js";
@@ -11,10 +11,11 @@ import { classifyPost, normalizeOutgoingText } from "../src/platforms/android/me
 import { resolveAndroidProfile } from "../src/config/resolve-profile.js";
 import { postSkillOutput } from "../src/runtime/skills/output.js";
 import { getPending } from "../src/runtime/skills/registry.js";
+import { writeBuiltinExport } from "../src/runtime/upload-paths.js";
 
 const SECRET = "test-secret-0123456789abcdef";
 
-async function setup(t, { turnHandler } = {}) {
+async function setup(t, { turnHandler, uploadRoots } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "android-channel-"));
   const calls = { turns: [], logs: [] };
   const deployment = {
@@ -22,6 +23,7 @@ async function setup(t, { turnHandler } = {}) {
     history: { enabled: true, db_path: join(dir, "messages.db") },
     people: { owner: { emails: ["owner@example.com"], admin: true } },
     profiles: { defaults: { admin: { label: "admin" }, chat: { label: "chat" } } },
+    ...(uploadRoots ? { uploads: { allowed_roots: uploadRoots(dir) } } : {}),
   };
   const settings = {
     ...normalizeAndroidConfig({ enabled: true, secret: SECRET, person: "owner" }, { historyDbPath: deployment.history.db_path }),
@@ -249,9 +251,11 @@ test("messenger: files.uploadV2 stores the file and serves it at /files/:id", as
 test("[UPLOAD:] markers in a turn reply become stored files on the reply message", async (t) => {
   let uploadPath;
   const { api, dir } = await setup(t, {
+    uploadRoots: (dir) => [join(dir, "uploads")],
     turnHandler: async () => ({ text: `Here you go [UPLOAD:${uploadPath}]`, model: "acme/fast-model" }),
   });
-  uploadPath = join(dir, "notes.md");
+  mkdirSync(join(dir, "uploads"));
+  uploadPath = join(dir, "uploads", "notes.md");
   writeFileSync(uploadPath, "# notes");
   const thread = (await api("POST", "/threads", {})).body.thread;
   const res = await api("POST", `/threads/${thread.id}/messages`, { text: "send it", wait: true });
@@ -259,6 +263,54 @@ test("[UPLOAD:] markers in a turn reply become stored files on the reply message
   const reply = res.body.messages[0];
   assert.equal(reply.files[0].name, "notes.md");
   assert.equal((await api("GET", reply.files[0].url)).body, "# notes");
+});
+
+test("[UPLOAD:] markers outside upload roots, secrets, traversal, and symlink escapes are not attached", async (t) => {
+  let markers = [];
+  const { api, dir } = await setup(t, {
+    uploadRoots: (dir) => [join(dir, "uploads")],
+    turnHandler: async () => ({ text: `Here you go ${markers.map((path) => `[UPLOAD:${path}]`).join(" ")}`, model: "acme/fast-model" }),
+  });
+  const root = join(dir, "uploads");
+  mkdirSync(root);
+  const outside = join(dir, "private-notes.md");
+  writeFileSync(outside, "outside");
+  writeFileSync(join(root, ".env"), "API_KEY=synthetic");
+  writeFileSync(join(root, "credentials.json"), "{}");
+  symlinkSync(outside, join(root, "escape.md"));
+  markers = [outside, join(root, ".env"), join(root, "credentials.json"), `${root}/../private-notes.md`, join(root, "escape.md"), "/etc/hosts"];
+  const thread = (await api("POST", "/threads", {})).body.thread;
+  const res = await api("POST", `/threads/${thread.id}/messages`, { text: "send it", wait: true });
+  const reply = res.body.messages[0];
+  assert.deepEqual(reply.files, []);
+  assert.equal(res.body.reply, [
+    "Here you go",
+    "_Attachment skipped: `private-notes.md` is outside the allowed upload locations._",
+    "_Attachment skipped: `.env` looks like a sensitive file and was not attached._",
+    "_Attachment skipped: `credentials.json` looks like a sensitive file and was not attached._",
+    "_Attachment skipped: `private-notes.md` is outside the allowed upload locations._",
+    "_Attachment skipped: `escape.md` is outside the allowed upload locations._",
+    "_Attachment skipped: `hosts` is a system file and was not attached._",
+  ].join("\n\n"));
+  assert.ok(!JSON.stringify(res.body).includes("synthetic"), "file contents never reach the reply");
+});
+
+test("[UPLOAD:] markers fall back to default roots when none are configured, still allowing built-in exports", async (t) => {
+  let markers = [];
+  const { api, dir } = await setup(t, {
+    turnHandler: async () => ({ text: `Done ${markers.map((path) => `[UPLOAD:${path}]`).join(" ")}`, model: "acme/fast-model" }),
+  });
+  const exported = writeBuiltinExport("notes.md", "# exported");
+  t.after(() => rmSync(dirname(exported), { recursive: true, force: true }));
+  const stray = join(dir, "stray.md");
+  writeFileSync(stray, "stray");
+  markers = [exported, stray];
+  const thread = (await api("POST", "/threads", {})).body.thread;
+  const res = await api("POST", `/threads/${thread.id}/messages`, { text: "send it", wait: true });
+  const reply = res.body.messages[0];
+  assert.deepEqual(reply.files.map((file) => file.name), ["notes.md"]);
+  assert.equal((await api("GET", reply.files[0].url)).body, "# exported");
+  assert.equal(res.body.reply, "Done\n\n_Attachment skipped: `stray.md` is outside the allowed upload locations._");
 });
 
 test("one turn per thread: a second message queues behind the first", async (t) => {

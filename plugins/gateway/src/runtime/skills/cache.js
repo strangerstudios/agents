@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync } from "fs";
 import { readdir, stat, unlink } from "fs/promises";
 import { join } from "path";
+import { filterUploadPaths, uploadDisplayName } from "../upload-paths.js";
 
 const DEFAULT_MAX_AGE_MS = 48 * 60 * 60 * 1000;
 
@@ -60,8 +61,10 @@ export function readCache(cachePath) {
 /**
  * Write rawOutput (markers preserved) and copy any [UPLOAD:] files into a
  * persistent files/ subdir so cache replay survives /tmp cleanup.
+ * Only files that pass the upload filter are copied: replay trusts files/, so
+ * copying anything else would launder an outside path into an allowed root.
  */
-export function writeCache(cachePath, rawOutput, cacheDir) {
+export function writeCache(cachePath, rawOutput, cacheDir, { allowedRoots } = {}) {
   if (!cachePath || !cacheDir) return;
   try {
     mkdirSync(cacheDir, { recursive: true });
@@ -71,8 +74,9 @@ export function writeCache(cachePath, rawOutput, cacheDir) {
     const persistedOutput = String(rawOutput || "").replace(/\[UPLOAD:([^\]]+)\]/g, (marker, filePath) => {
       const src = filePath.trim();
       if (!existsSync(src)) return marker;
+      if (!filterUploadPaths([src], { allowedRoots }).allowed.length) return marker;
       mkdirSync(filesDir, { recursive: true });
-      const filename = src.split("/").pop();
+      const filename = uploadDisplayName(src);
       const dest = join(filesDir, `${cacheKey}-${filename}`);
       try {
         copyFileSync(src, dest);
