@@ -5,7 +5,8 @@ import { DefaultChatTransport, type UIMessage } from "ai";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useBranding } from "./branding-provider";
 import { resolveDefaultScheme, resolveDefaultTheme } from "@/config/branding";
-import { DecisionCardsChatContext, MarkdownContent } from "./markdown-content";
+import { DecisionCardsChatContext, MarkdownContent, WorkspaceFileLinksContext, type WorkspaceFileLinksContextValue } from "./markdown-content";
+import { normalizeWorkspaceRootPath } from "@/lib/workspace-file-links";
 import { HtmlContent, looksLikeHtmlFragment } from "./html-content";
 import { ArtifactPane, type PendingDiff } from "./artifact-pane";
 import { Icons } from "./nav/icons";
@@ -658,6 +659,7 @@ export function BrewChatWorkspace() {
   }, []);
   const [sessionPrefill, setSessionPrefill] = useState<{ threadId: string; text: string; nonce: number } | null>(null);
   const [wsOpenPath, setWsOpenPath] = useState<{ path: string; nonce: number } | null>(null);
+  const wsOpenPathNonceRef = useRef(0);
   const [workspaceFilesNonce, setWorkspaceFilesNonce] = useState(0);
   // Which list a file in the Files viewer was opened from: the Files crumb goes back to it.
   const [wsFileFrom, setWsFileFrom] = useState<"changed" | "all">("changed");
@@ -3521,6 +3523,34 @@ export function BrewChatWorkspace() {
       : wsView === "files"
   );
 
+  // Open a workspace file from a chat message link via the same Files-pane path used by Changed files.
+  const openWorkspaceFileActionRef = useRef<(relPath: string) => void>(() => {});
+  openWorkspaceFileActionRef.current = (relPath: string) => {
+    const normalized = relPath.replace(/^\/+/, "");
+    if (!normalized) return;
+    const nonce = Math.max(Date.now(), wsOpenPathNonceRef.current + 1);
+    wsOpenPathNonceRef.current = nonce;
+    setContextEditTarget(null);
+    setSkillEditTarget(null);
+    setWsOpenPath({ path: normalized, nonce });
+    setWsFileFrom("all");
+    showWsView("files");
+    if (!layout.artifactOpen) layout.toggleArtifact();
+  };
+  const handleOpenWorkspaceFile = useCallback((relPath: string) => {
+    openWorkspaceFileActionRef.current(relPath);
+  }, []);
+  const wsFileLinksRoot = wsHasPanel && wsCanFilesEarly && !activeWorkspace?.files_blocked && activeWorkspace?.kind !== "virtual"
+    ? normalizeWorkspaceRootPath(activeWorkspace?.root_path)
+    : null;
+  const wsFileLinksWorkspaceId = wsFileLinksRoot && activeThread?.workspaceId ? activeThread.workspaceId : null;
+  const workspaceFileLinksCtx = useMemo<WorkspaceFileLinksContextValue | null>(
+    () => (wsFileLinksWorkspaceId && wsFileLinksRoot
+      ? { workspaceId: wsFileLinksWorkspaceId, rootPath: wsFileLinksRoot, onOpenFile: handleOpenWorkspaceFile }
+      : null),
+    [wsFileLinksWorkspaceId, wsFileLinksRoot, handleOpenWorkspaceFile],
+  );
+
   // Preserve workspace artifact cache when switching between threads in the same workspace.
   useEffect(() => {
     setWsView(activeIsOrchestrator ? "decisions" : "changed");
@@ -5867,6 +5897,7 @@ export function BrewChatWorkspace() {
           {activeSessionHarness && (centerView === "chat" || (voice.active && voice.voiceThreadId === activeThreadId)) && (
             <div className={centerView === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
             <DecisionCardsChatContext.Provider value={activeCardsChat}>
+            <WorkspaceFileLinksContext.Provider value={workspaceFileLinksCtx}>
             {/* While working, preview is "verb · elapsed" and moves every poll: its parsed form (liveLine) is shown as livePreview, not refetched; the 2s working interval follows the tail. */}
             <SessionView
               key={activeThreadId}
@@ -5906,6 +5937,7 @@ export function BrewChatWorkspace() {
               onVoiceStateChange={handleSessionVoiceState}
               onVoiceActionsChange={handleSessionVoiceActions}
             />
+            </WorkspaceFileLinksContext.Provider>
             </DecisionCardsChatContext.Provider>
             </div>
           )}
@@ -6172,6 +6204,7 @@ export function BrewChatWorkspace() {
               );
             })() : (
               <JobsProvider threadId={activeThreadId} onSettled={syncJobMessages}>
+              <WorkspaceFileLinksContext.Provider value={workspaceFileLinksCtx}>
               <div className="mx-auto flex max-w-3xl flex-col gap-4">
                 {hiddenMessages > 0 && (
                   <div className="py-1 text-center text-xs" role="status" style={{ color: "var(--fg-text-dim)" }}>Loading earlier messages…</div>
@@ -6324,6 +6357,7 @@ export function BrewChatWorkspace() {
                   </div>
                 ) : chatError && <div className="max-w-3xl rounded-2xl border px-4 py-3 text-sm" style={{ background: "var(--fg-error-bg)", borderColor: "var(--fg-error-border)", color: "var(--fg-error-text)" }}>{chatError.message}</div>}
               </div>
+              </WorkspaceFileLinksContext.Provider>
               </JobsProvider>
             )}
           </div>

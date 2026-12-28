@@ -1,16 +1,36 @@
 "use client";
 
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { type ComponentProps, type ReactNode, createContext, memo, useContext, useState } from "react";
 import { DataChart, parseChartSpec } from "./data-chart";
 import { useFeatures } from "@/lib/features-client";
 import { SESSION_DECISIONS_FEATURE } from "@/lib/orchestrator/flags";
 import { parseDecisionBlock, parseResolveBlock } from "@/lib/orchestrator/parser";
+import {
+  isFileSchemeHref,
+  resolveInlineCodeWorkspaceFile,
+  resolveWorkspaceFileHref,
+  tokenizeWorkspaceFilePaths,
+  workspaceMarkdownUrlTransform,
+  type ResolvedWorkspaceFileLink,
+} from "@/lib/workspace-file-links";
 import { DecisionInlineChip, DecisionResolveInlineChip } from "./orchestrator/decision-chip";
 
 /** True inside a decision-card agent chat (orchestrator.session_decisions), so its decision fences render as chips. */
 export const DecisionCardsChatContext = createContext(false);
+
+export type WorkspaceFileLinksContextValue = {
+  workspaceId: string;
+  rootPath: string;
+  onOpenFile: (relPath: string) => void;
+};
+
+/** Active workspace context for chat messages, turning in-workspace file links into Open-in-Files + Download controls. */
+export const WorkspaceFileLinksContext = createContext<WorkspaceFileLinksContextValue | null>(null);
+
+const InsidePreContext = createContext(false);
+const InsideLinkContext = createContext(false);
 
 type MarkdownContentProps = {
   content: string;
@@ -48,6 +68,135 @@ function CodeCopyButton({ code }: { code: string }) {
   );
 }
 
+function WorkspaceFileInlineLink({
+  file,
+  onOpenFile,
+  codeStyle = false,
+  children,
+}: {
+  file: ResolvedWorkspaceFileLink;
+  onOpenFile: (relPath: string) => void;
+  codeStyle?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <span className="inline">
+      <span
+        className={
+          codeStyle
+            ? "inline cursor-pointer rounded px-1.5 py-0.5 text-[13px] font-mono underline decoration-dotted underline-offset-2 transition hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)] [overflow-wrap:anywhere] [box-decoration-break:clone] [-webkit-box-decoration-break:clone]"
+            : "inline cursor-pointer underline underline-offset-2 transition hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)] [overflow-wrap:anywhere]"
+        }
+        data-workspace-file-open={file.relPath}
+        onClick={() => onOpenFile(file.relPath)}
+        onKeyDown={(ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            onOpenFile(file.relPath);
+          }
+        }}
+        role="button"
+        style={
+          codeStyle
+            ? { background: "var(--fg-elevated)", color: "var(--fg-accent-subtle-text)" }
+            : { color: "var(--fg-accent-subtle-text)" }
+        }
+        tabIndex={0}
+        title={`Open ${file.relPath} in Files`}
+      >
+        {children}
+      </span>
+      <a
+        aria-label={`Download ${file.filename}`}
+        className="ml-1 inline-flex h-5 w-5 shrink-0 translate-y-[2px] items-center justify-center rounded align-baseline transition hover:bg-[var(--fg-elevated)] hover:opacity-100"
+        data-workspace-file-download={file.relPath}
+        download={file.filename}
+        href={file.downloadUrl}
+        onClick={(ev) => ev.stopPropagation()}
+        style={{ color: "var(--fg-text-muted)" }}
+        title={`Download ${file.filename}`}
+      >
+        <svg aria-hidden="true" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
+          <path d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </a>
+    </span>
+  );
+}
+
+function renderLinkifiedText(
+  text: string,
+  wsFileLinks: WorkspaceFileLinksContextValue,
+  keyPrefix: string,
+): ReactNode {
+  const segments = tokenizeWorkspaceFilePaths(text, wsFileLinks);
+  if (segments.length === 1 && segments[0].type === "text") return text;
+  return segments.map((seg, i) =>
+    seg.type === "file" ? (
+      <WorkspaceFileInlineLink
+        key={`${keyPrefix}-f-${i}`}
+        file={seg.file}
+        onOpenFile={wsFileLinks.onOpenFile}
+      >
+        {seg.text}
+      </WorkspaceFileInlineLink>
+    ) : (
+      seg.text
+    ),
+  );
+}
+
+function LinkifiedInline({ children }: { children: ReactNode }) {
+  const wsFileLinks = useContext(WorkspaceFileLinksContext);
+  const insideLink = useContext(InsideLinkContext);
+  if (!wsFileLinks || insideLink) return <>{children}</>;
+
+  if (typeof children === "string") {
+    return <>{renderLinkifiedText(children, wsFileLinks, "s")}</>;
+  }
+  if (Array.isArray(children)) {
+    return (
+      <>
+        {children.map((child, idx) =>
+          typeof child === "string"
+            ? <span key={`t-${idx}`} className="contents">{renderLinkifiedText(child, wsFileLinks, `a${idx}`)}</span>
+            : child,
+        )}
+      </>
+    );
+  }
+  return <>{children}</>;
+}
+
+function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const wsFileLinks = useContext(WorkspaceFileLinksContext);
+  if (wsFileLinks && href) {
+    const resolved = resolveWorkspaceFileHref(href, wsFileLinks);
+    if (resolved) {
+      return (
+        <WorkspaceFileInlineLink file={resolved} onOpenFile={wsFileLinks.onOpenFile}>
+          <InsideLinkContext.Provider value={true}>{children}</InsideLinkContext.Provider>
+        </WorkspaceFileInlineLink>
+      );
+    }
+  }
+  // Never emit a clickable file:// link or empty href stripped by urlTransform.
+  if (!href || isFileSchemeHref(href)) {
+    return <span className="[overflow-wrap:anywhere]">{children}</span>;
+  }
+  return (
+    <a
+      className="underline underline-offset-2 hover:opacity-80"
+      href={href}
+      rel="noopener noreferrer"
+      style={{ color: "var(--fg-accent-subtle-text)" }}
+      target="_blank"
+    >
+      <InsideLinkContext.Provider value={true}>{children}</InsideLinkContext.Provider>
+    </a>
+  );
+}
+
 function extractText(children: ReactNode): string {
   if (typeof children === "string") return children;
   if (Array.isArray(children)) return children.map(extractText).join("");
@@ -57,26 +206,128 @@ function extractText(children: ReactNode): string {
   return "";
 }
 
+function MarkdownCode({
+  className,
+  children,
+  orchestratorOn,
+  ...rest
+}: ComponentProps<"code"> & { orchestratorOn: boolean }) {
+  const insidePre = useContext(InsidePreContext);
+  const insideLink = useContext(InsideLinkContext);
+  const wsFileLinks = useContext(WorkspaceFileLinksContext);
+  const isInline = !insidePre && !className;
+
+  if (isInline) {
+    if (wsFileLinks && !insideLink) {
+      const rawText = extractText(children);
+      const whole = resolveInlineCodeWorkspaceFile(rawText, wsFileLinks);
+      if (whole) {
+        return (
+          <WorkspaceFileInlineLink
+            codeStyle
+            file={whole}
+            onOpenFile={wsFileLinks.onOpenFile}
+          >
+            {children}
+          </WorkspaceFileInlineLink>
+        );
+      }
+      if (typeof children === "string") {
+        const segs = tokenizeWorkspaceFilePaths(children, wsFileLinks);
+        if (segs.some((s) => s.type === "file")) {
+          return (
+            <code
+              className="rounded px-1.5 py-0.5 text-[13px] font-mono [overflow-wrap:anywhere] [box-decoration-break:clone] [-webkit-box-decoration-break:clone]"
+              style={{ background: "var(--fg-elevated)", color: "var(--fg-accent-subtle-text)" }}
+              {...rest}
+            >
+              {segs.map((seg, i) =>
+                seg.type === "file" ? (
+                  <WorkspaceFileInlineLink
+                    key={`ic-${i}`}
+                    file={seg.file}
+                    onOpenFile={wsFileLinks.onOpenFile}
+                  >
+                    {seg.text}
+                  </WorkspaceFileInlineLink>
+                ) : (
+                  seg.text
+                ),
+              )}
+            </code>
+          );
+        }
+      }
+    }
+    return (
+      <code
+        className="rounded px-1.5 py-0.5 text-[13px] font-mono [overflow-wrap:anywhere] [box-decoration-break:clone] [-webkit-box-decoration-break:clone]"
+        style={{ background: "var(--fg-elevated)", color: "var(--fg-accent-subtle-text)" }}
+        {...rest}
+      >
+        {children}
+      </code>
+    );
+  }
+
+  const language = className?.replace("language-", "") || "";
+  const codeText = extractText(children).replace(/\n$/, "");
+  if (language === "chart") {
+    const spec = parseChartSpec(codeText);
+    if (spec) return <DataChart spec={spec} />;
+    // fall through to a normal code block if the JSON is malformed
+  }
+  if (orchestratorOn && language === "decision") {
+    const spec = parseDecisionBlock(codeText);
+    if (spec) return <DecisionInlineChip spec={spec} />;
+  }
+  if (orchestratorOn && language === "decision-resolve") {
+    const spec = parseResolveBlock(codeText);
+    if (spec) return <DecisionResolveInlineChip spec={spec} />;
+  }
+  return (
+    <div className="group/code mb-3 overflow-hidden rounded-xl border" style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-tool-bg)" }}>
+      <div className="flex items-center justify-between border-b px-3 py-1.5" style={{ borderColor: "var(--fg-elevated-border)" }}>
+        <span className="text-[11px] uppercase tracking-widest" style={{ color: "var(--fg-text-dim)" }}>
+          {language || "code"}
+        </span>
+        <CodeCopyButton code={codeText} />
+      </div>
+      <pre className="overflow-x-auto p-4">
+        <code
+          className="text-[13px] font-mono leading-6"
+          style={{ color: "var(--fg-text-secondary)" }}
+          {...rest}
+        >
+          {children}
+        </code>
+      </pre>
+    </div>
+  );
+}
+
 function MarkdownContentImpl({ content }: MarkdownContentProps) {
   const features = useFeatures();
   const cardsChat = useContext(DecisionCardsChatContext);
+  const wsFileLinks = useContext(WorkspaceFileLinksContext);
   // Decision fences render as chips everywhere under the orchestrator flag, and in decision-card chats under the session flag.
   const orchestratorOn = features.isEnabled("orchestrator") || (cardsChat && features.isEnabled(SESSION_DECISIONS_FEATURE));
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
+      urlTransform={(url, key) => workspaceMarkdownUrlTransform(url, key, wsFileLinks, defaultUrlTransform)}
       components={{
         p: ({ children }) => (
-          <p className="mb-3 last:mb-0 leading-7 [overflow-wrap:anywhere]">{children}</p>
+          <p className="mb-3 last:mb-0 leading-7 [overflow-wrap:anywhere]"><LinkifiedInline>{children}</LinkifiedInline></p>
         ),
         h1: ({ children }) => (
-          <h1 className="mb-3 mt-5 text-xl font-semibold" style={{ color: "var(--fg-text)" }}>{children}</h1>
+          <h1 className="mb-3 mt-5 text-xl font-semibold" style={{ color: "var(--fg-text)" }}><LinkifiedInline>{children}</LinkifiedInline></h1>
         ),
         h2: ({ children }) => (
-          <h2 className="mb-3 mt-4 text-lg font-semibold" style={{ color: "var(--fg-text)" }}>{children}</h2>
+          <h2 className="mb-3 mt-4 text-lg font-semibold" style={{ color: "var(--fg-text)" }}><LinkifiedInline>{children}</LinkifiedInline></h2>
         ),
         h3: ({ children }) => (
-          <h3 className="mb-2 mt-3 text-base font-semibold" style={{ color: "var(--fg-text)" }}>{children}</h3>
+          <h3 className="mb-2 mt-3 text-base font-semibold" style={{ color: "var(--fg-text)" }}><LinkifiedInline>{children}</LinkifiedInline></h3>
         ),
         ul: ({ children }) => (
           <ul className="mb-3 ml-5 list-disc space-y-1">{children}</ul>
@@ -84,79 +335,24 @@ function MarkdownContentImpl({ content }: MarkdownContentProps) {
         ol: ({ children }) => (
           <ol className="mb-3 ml-5 list-decimal space-y-1">{children}</ol>
         ),
-        li: ({ children }) => <li className="leading-7 [overflow-wrap:anywhere]">{children}</li>,
-        a: ({ href, children }) => (
-          <a
-            className="underline underline-offset-2 hover:opacity-80"
-            href={href}
-            rel="noopener noreferrer"
-            style={{ color: "var(--fg-accent-subtle-text)" }}
-            target="_blank"
-          >
-            {children}
-          </a>
-        ),
+        li: ({ children }) => <li className="leading-7 [overflow-wrap:anywhere]"><LinkifiedInline>{children}</LinkifiedInline></li>,
+        a: ({ href, children }) => <MarkdownLink href={href}>{children}</MarkdownLink>,
         strong: ({ children }) => (
-          <strong className="font-semibold" style={{ color: "var(--fg-text)" }}>{children}</strong>
+          <strong className="font-semibold" style={{ color: "var(--fg-text)" }}><LinkifiedInline>{children}</LinkifiedInline></strong>
         ),
         em: ({ children }) => (
-          <em className="italic" style={{ color: "var(--fg-text-secondary)" }}>{children}</em>
+          <em className="italic" style={{ color: "var(--fg-text-secondary)" }}><LinkifiedInline>{children}</LinkifiedInline></em>
+        ),
+        del: ({ children }) => (
+          <del><LinkifiedInline>{children}</LinkifiedInline></del>
         ),
         blockquote: ({ children }) => (
           <blockquote className="mb-3 border-l-2 pl-4 italic" style={{ borderColor: "var(--fg-accent-subtle-border)", color: "var(--fg-text-secondary)" }}>
-            {children}
+            <LinkifiedInline>{children}</LinkifiedInline>
           </blockquote>
         ),
-        code: (props: ComponentProps<"code">) => {
-          const { className, children, ...rest } = props;
-          const isInline = !className;
-          if (isInline) {
-            return (
-              <code
-                className="rounded px-1.5 py-0.5 text-[13px] font-mono [overflow-wrap:anywhere] [box-decoration-break:clone] [-webkit-box-decoration-break:clone]"
-                style={{ background: "var(--fg-elevated)", color: "var(--fg-accent-subtle-text)" }}
-                {...rest}
-              >
-                {children}
-              </code>
-            );
-          }
-          const language = className?.replace("language-", "") || "";
-          const codeText = extractText(children).replace(/\n$/, "");
-          if (language === "chart") {
-            const spec = parseChartSpec(codeText);
-            if (spec) return <DataChart spec={spec} />;
-            // fall through to a normal code block if the JSON is malformed
-          }
-          if (orchestratorOn && language === "decision") {
-            const spec = parseDecisionBlock(codeText);
-            if (spec) return <DecisionInlineChip spec={spec} />;
-          }
-          if (orchestratorOn && language === "decision-resolve") {
-            const spec = parseResolveBlock(codeText);
-            if (spec) return <DecisionResolveInlineChip spec={spec} />;
-          }
-          return (
-            <div className="group/code mb-3 overflow-hidden rounded-xl border" style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-tool-bg)" }}>
-              <div className="flex items-center justify-between border-b px-3 py-1.5" style={{ borderColor: "var(--fg-elevated-border)" }}>
-                <span className="text-[11px] uppercase tracking-widest" style={{ color: "var(--fg-text-dim)" }}>
-                  {language || "code"}
-                </span>
-                <CodeCopyButton code={codeText} />
-              </div>
-              <pre className="overflow-x-auto p-4">
-                <code
-                  className="text-[13px] font-mono leading-6"
-                  style={{ color: "var(--fg-text-secondary)" }}
-                  {...rest}
-                >
-                  {children}
-                </code>
-              </pre>
-            </div>
-          );
-        },
-        pre: ({ children }) => <>{children}</>,
+        code: (props: ComponentProps<"code">) => <MarkdownCode {...props} orchestratorOn={orchestratorOn} />,
+        pre: ({ children }) => <InsidePreContext.Provider value={true}>{children}</InsidePreContext.Provider>,
         table: ({ children }) => (
           <div className="mb-3 overflow-x-auto rounded-xl border" style={{ borderColor: "var(--fg-elevated-border)" }}>
             <table className="w-full text-sm">{children}</table>
@@ -164,12 +360,12 @@ function MarkdownContentImpl({ content }: MarkdownContentProps) {
         ),
         th: ({ children }) => (
           <th className="border-b px-3 py-2 text-left font-semibold" style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-elevated)", color: "var(--fg-text)" }}>
-            {children}
+            <LinkifiedInline>{children}</LinkifiedInline>
           </th>
         ),
         td: ({ children }) => (
           <td className="border-b px-3 py-2" style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-secondary)" }}>
-            {children}
+            <LinkifiedInline>{children}</LinkifiedInline>
           </td>
         ),
         hr: () => <hr className="my-4" style={{ borderColor: "var(--fg-elevated-border)" }} />,
