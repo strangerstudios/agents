@@ -13,6 +13,7 @@ import { normalizeDiscordConfig, getSharedDiscordSettings } from "../src/platfor
 import { normalizeEmberConfig } from "../src/platforms/ember/config.js";
 import { normalizeWebchatConfig } from "../src/platforms/webchat/config.js";
 import { normalizeXConfig } from "../src/platforms/x/config.js";
+import { describeSkillMemory } from "../src/memory/skill-memory.js";
 
 loadEnv();
 
@@ -94,6 +95,9 @@ if (xPlatform?.enabled) {
 }
 
 console.log(`history.db_path=${config.history?.db_path || "missing"}`);
+
+console.log(`automem=${process.env.AUTOMEM_API_KEY ? "present" : "missing"}`);
+for (const line of describeSkillMemory(config)) console.log(line);
 
 // Tool plugins: load the modules (throws on a missing dir or bad export) and
 // run each factory once with a stub turn so a broken plugin fails here, not

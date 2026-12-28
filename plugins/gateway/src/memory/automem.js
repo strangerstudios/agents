@@ -3,6 +3,12 @@ const AUTOMEM_API_KEY = process.env.AUTOMEM_API_KEY;
 const TIMEOUT_MS = 5000;
 const DEEP_RECALL_TIMEOUT_MS = 20000;
 
+// The gateway's own AutoMem endpoint and key. Skill runs never receive these;
+// the scoped proxy (scoped-proxy.js) forwards to them on a skill's behalf.
+export function automemUpstream() {
+  return { endpoint: AUTOMEM_ENDPOINT, apiKey: AUTOMEM_API_KEY || "" };
+}
+
 // Explicit remembering language opts a query into the expensive recall options
 // (auto_decompose + expand_entities) and the longer timeout; everything else
 // gets a fast plain vector recall.

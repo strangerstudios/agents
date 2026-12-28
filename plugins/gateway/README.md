@@ -58,7 +58,7 @@ secrets. `.env.local` loads before `.env`; both are git-ignored. Main vars:
 - `DISCORD_BOT_WHITELIST` — comma-separated bot ids the bot may converse with (optional)
 - `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GOOGLE_AI_API_KEY` /
   `OPENAI_COMPATIBLE_BASE_URL` + `OPENAI_COMPATIBLE_API_KEY`
-- `AUTOMEM_ENDPOINT` / `AUTOMEM_API_KEY`
+- `AUTOMEM_ENDPOINT` / `AUTOMEM_API_KEY` (skill runs get a scoped proxy instead; see [Skill memory scoping](#skill-memory-scoping))
 - `MESSAGES_DB_PATH`
 - `STRANGER_AGENTS_GATEWAY_RELEVANCE_GATE` — opt-in (`on`); see [Relevance gate](#relevance-gate)
 - `WALKIE_DISABLE_FLAG` — walkie soft kill-switch flag file (default `data/walkie.disabled`); see [Walkie hot-toggle](#walkie-hot-toggle)
@@ -213,6 +213,35 @@ Before a run, the runner probes auth and caches the result for 5 minutes.
 calls the free models list instead. A 401 means signed out: the run is skipped
 and the thread gets the usual single line. Any other failure counts as unknown,
 and the run goes ahead.
+
+### Skill memory scoping
+
+Skill runs never get the gateway's own `AUTOMEM_API_KEY`. For each run the
+runner starts a loopback AutoMem proxy (`127.0.0.1`, random port, random
+per-run token) and gives the child `AUTOMEM_ENDPOINT` / `AUTOMEM_API_URL` and
+`AUTOMEM_API_KEY` / `AUTOMEM_API_TOKEN` pointing at it. The proxy enforces the
+same scope chat turns use (`memory.tags` / `recall_tags`, `tag_match`, the
+`ws:` workspace tag, `privacy.allowUntagged`, `privacy.privateTags`), stamps
+the deployment's tags on every store, refuses changes to memories the
+deployment didn't write, and answers 403 to everything else (admin, bulk
+delete, export, graph). It shuts down when the run ends, including on failure,
+timeout, or a worker that never started. All worker kinds (`local-claude`,
+`api`, `exec`) get the same treatment.
+
+```yaml
+memory:
+  skill_scope: proxy          # default; or none (no AutoMem) / unscoped (legacy, full key)
+  # skill_endpoint: https://memory.example.com   # an operator-run scoped endpoint instead
+  # skill_api_key: ${SKILL_AUTOMEM_KEY}
+```
+
+With `memory.enabled: false` or no `AUTOMEM_API_KEY`, skills get no AutoMem
+unless `skill_scope: unscoped` is set. `npm run check` prints the mode, the
+recall scope, and a warning when the worker user's Claude config
+(`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`, plus `.mcp.json` in
+the skills home) gives an MCP server its own literal AutoMem endpoint or key.
+Such an entry ignores the scoped env, so drop the `env` values and let the
+server inherit them. See [docs/memory.md](../../docs/memory.md#skill-runs).
 
 ### Skill workspaces
 

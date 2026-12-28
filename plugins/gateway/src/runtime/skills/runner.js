@@ -13,6 +13,7 @@ import { createWatchdog, wantsWatchdog, watchdogSettings } from "./watchdog.js";
 import { checkClaudeAuth, detectAuthFailure, noteAuthFailure, shouldAlertThread, signedOutText } from "./claude-auth.js";
 import { applyWorkspaceEnv, provisionWorkspace, teardownWorkspace, workspaceConfig, workspaceName } from "./workspace.js";
 import { storeMemory } from "../../memory/automem.js";
+import { prepareSkillMemory } from "../../memory/skill-memory.js";
 import { buildTemporalContextBlock, getTemporalContext } from "../time-context.js";
 import { usesStandardMarkdown } from "../platform-format.js";
 
@@ -525,6 +526,19 @@ export async function start(args) {
   // shell can override it, so scripts treat it as a guardrail hint, not an auth boundary.
   skillEnv.SKILL_USER_ID = userId || "";
   skillEnv.SKILL_USER_NAME = userName || "";
+  // AutoMem for the child: a per-run proxy scoped to this deployment (or no
+  // access), never the gateway's own key. Closed when the job ends, however it ends.
+  const skillMemory = await prepareSkillMemory({
+    deployment, workspace, skillName, cwd,
+    scanMcp: primaryKind === "local-claude" || fallback?.worker === "local-claude",
+  });
+  Object.assign(skillEnv, skillMemory.env);
+  let skillMemoryClosed = false;
+  const closeSkillMemory = () => {
+    if (skillMemoryClosed) return;
+    skillMemoryClosed = true;
+    skillMemory.close().catch((err) => console.error(`[skills] memory proxy close failed: ${err.message}`));
+  };
   const worker = startOnFallback
     ? createWorkerOfKind(fallback.worker, { deployment, skillName, frontmatter })
     : createWorkerOfKind(primaryKind, { deployment, skillName, frontmatter });
@@ -582,6 +596,7 @@ export async function start(args) {
   const finishWithoutWorker = (status, code) => {
     job.status = status;
     job.finishedAt = Date.now();
+    closeSkillMemory();
     try { unlinkSync(progressFile); } catch { /* never written */ }
     for (const l of job.closeListeners) {
       try { l(code); } catch { /* ignore */ }
@@ -755,6 +770,7 @@ export async function start(args) {
     } catch (err) {
       console.error(`[skills] post-close error for ${id}:`, err.message);
     } finally {
+      closeSkillMemory();
       await closeWorkspace(code);
       for (const l of job.closeListeners) {
         try { l(code); } catch { /* ignore */ }
@@ -825,7 +841,13 @@ export async function start(args) {
     };
     provisionAndLaunch().catch((err) => console.error(`[skills] workspace launch error for ${id}: ${err.message}`));
   } else {
-    await launchWorker();
+    try {
+      await launchWorker();
+    } catch (err) {
+      // A worker that failed to start never emits close; don't leave its proxy open.
+      closeSkillMemory();
+      throw err;
+    }
   }
 
   async function provisionAndLaunch() {
@@ -852,6 +874,8 @@ export async function start(args) {
     }
     cwd = job.workspace.cwd;
     skillEnv = applyWorkspaceEnv(skillEnv, job.workspace);
+    // Workspace env can't swap in other AutoMem credentials either.
+    Object.assign(skillEnv, skillMemory.env);
     // Workspace env can't override who started the job.
     skillEnv.SKILL_USER_ID = userId || "";
     skillEnv.SKILL_USER_NAME = userName || "";

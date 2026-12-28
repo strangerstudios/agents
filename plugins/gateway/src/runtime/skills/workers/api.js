@@ -6,6 +6,7 @@ import { getLanguageModel } from "../../../providers/language-model.js";
 import { getModelDefinition } from "../../../providers/catalog.js";
 import { skillPath } from "./local-claude.js";
 import { PROVIDER_SECRET_ENV } from "./secret-env.js";
+import { AUTOMEM_ENV } from "../../../memory/skill-memory.js";
 
 /**
  * API skill worker: runs a skill as an agentic generateText loop against any
@@ -54,7 +55,7 @@ export function resolveApiModel(input) {
 /** Environment for the bash tool: gateway env minus provider secrets, repaired PATH, then the skill env. */
 export function buildSkillShellEnv(extraEnv = {}) {
   const env = { ...process.env, PATH: skillPath() };
-  for (const name of PROVIDER_SECRET_ENV) delete env[name];
+  for (const name of [...PROVIDER_SECRET_ENV, ...AUTOMEM_ENV]) delete env[name];
   delete env.CLAUDECODE;
   // A non-interactive bash still sources $BASH_ENV (and sh sources $ENV), which
   // could export the provider keys straight back.

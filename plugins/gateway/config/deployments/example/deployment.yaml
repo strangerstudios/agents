@@ -131,6 +131,9 @@ memory:
     #     deny: [work]
     #     allow: [investing]
     #     when_query_matches: [portfolio, holding, stock, crypto, tax]
+  # Skill runs reach AutoMem through a per-run proxy scoped like chat recall
+  # (see docs/memory.md#skill-runs). none: no AutoMem; unscoped: full key (legacy).
+  # skill_scope: proxy
 
 # Upload roots resolve relative to the gateway working directory; default: data/uploads.
 # uploads:

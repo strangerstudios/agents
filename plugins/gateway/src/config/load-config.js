@@ -5,6 +5,7 @@ import yaml from "js-yaml";
 import { validateScopesConfig } from "../runtime/resource-scope.js";
 import { validateUrlGuardsConfig } from "../runtime/url-guards.js";
 import { validateEmberPeerHandoffConfig } from "../platforms/ember/peer-handoff.js";
+import { validateSkillMemoryConfig } from "../memory/skill-memory.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
@@ -99,6 +100,7 @@ export function loadDeploymentConfig(deploymentId) {
   validateScopesConfig(config, { where });
   validateUrlGuardsConfig(config, { where });
   validateEmberPeerHandoffConfig(config, { where });
+  validateSkillMemoryConfig(config, { where });
   config.__meta = {
     deploymentId,
     configPath,

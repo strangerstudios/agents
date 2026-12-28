@@ -3,6 +3,7 @@ import { EventEmitter } from "events";
 import { homedir } from "os";
 import { join } from "path";
 import { existsSync, readFileSync, statSync } from "fs";
+import { AUTOMEM_ENV } from "../../../memory/skill-memory.js";
 
 const KILL_GRACE_MS = 5000;
 
@@ -80,7 +81,11 @@ function runnerTokenEnv(deployment) {
 
 export function buildClaudeEnv(extraEnv = {}, { deployment } = {}) {
   const auth = runnerTokenEnv(deployment) || claudeAuthOverride();
-  return { ...process.env, PATH: skillPath(), ...extraEnv, ...auth, CLAUDECODE: undefined };
+  // The gateway's AutoMem key is unscoped; a skill run only ever gets the
+  // scoped values the runner passes in extraEnv (see memory/skill-memory.js).
+  const base = { ...process.env };
+  for (const name of AUTOMEM_ENV) delete base[name];
+  return { ...base, PATH: skillPath(), ...extraEnv, ...auth, CLAUDECODE: undefined };
 }
 
 // Frontmatter names a tier, not a version. Bump these when a generation ships,
