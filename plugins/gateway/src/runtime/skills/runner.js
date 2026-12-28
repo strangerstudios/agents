@@ -6,7 +6,7 @@ import { createWorkerOfKind, resolveWorkerKind } from "./workers/index.js";
 import { resolveCommand } from "./workers/exec.js";
 import { loadSkill } from "./discover.js";
 import { getJobs } from "./registry.js";
-import { isSkillCacheEnabled, getCachePath, readCache, writeCache } from "./cache.js";
+import { isSkillCacheEnabled, getCachePath, readCache, writeCache, cacheFilesDir } from "./cache.js";
 import { postSkillOutput } from "./output.js";
 import { claudeConfigDir, collectProgress, createProgressState, formatProgressLines, formatProgressNote, progressSettings, trackTranscript } from "./progress.js";
 import { createWatchdog, wantsWatchdog, watchdogSettings } from "./watchdog.js";
@@ -377,11 +377,12 @@ export async function start(args) {
 
   const cacheDir = join(deployment?.skills?.cache_dir || "data/skill-cache");
   const uploadRoots = deployment?.uploads?.allowed_roots;
-  // Cached replays attach the copies writeCache made, which already passed the
-  // upload filter; allow that one dir on top of the deployment's roots.
-  const cacheUploadRoots = [join(cacheDir, "files")];
   const cacheEnabled = isSkillCacheEnabled(frontmatter);
   const cachePath = cacheEnabled ? getCachePath(skillName, workflowParams, cacheDir) : null;
+  // Cached replays attach the copies writeCache made for this entry, which
+  // already passed the upload filter; allow only that entry's dir on top of
+  // the deployment's roots (never all of files/, which may hold legacy copies).
+  const cacheUploadRoots = cachePath ? [cacheFilesDir(cachePath, cacheDir)] : [];
 
   if (cacheEnabled && !refresh && cachePath) {
     const cached = readCache(cachePath);

@@ -73,7 +73,7 @@ test("Discord skill uploads honor configured roots", async (t) => {
     rawOutput: `[UPLOAD:${report}]` });
   assert.deepEqual(client.posts, []);
   assert.equal(client.uploads.length, 1);
-  assert.equal(client.uploads[0].file_uploads[0].file.path, report);
+  assert.equal(client.uploads[0].file_uploads[0].file.uploadPath, report);
   assert.equal(client.uploads[0].channel_id, "C");
   assert.equal(client.uploads[0].thread_ts, "T");
 });
@@ -86,7 +86,7 @@ test("skill uploads allow built-in exports with default roots on both platforms"
     await postSkillOutput({ client, channelId: "C", platform, rawOutput: `[UPLOAD:${path}]` });
     assert.deepEqual(client.posts, [], platform);
     assert.equal(client.uploads.length, 1, platform);
-    assert.equal(client.uploads[0].file_uploads[0].file.path, path);
+    assert.equal(client.uploads[0].file_uploads[0].file.uploadPath, path);
     assert.equal(client.uploads[0].file_uploads[0].filename, "report.md");
   }
 });
@@ -106,7 +106,7 @@ test("Slack skill uploads skip sensitive, system, and outside-root paths like Di
     "_Attachment skipped: `hosts` is a system file and was not attached._",
   ]);
   assert.equal(client.uploads.length, 1);
-  assert.deepEqual(client.uploads[0].file_uploads.map(({ file }) => file.path), [report]);
+  assert.deepEqual(client.uploads[0].file_uploads.map(({ file }) => file.uploadPath), [report]);
 });
 
 test("snippet skill output is written as a private built-in export and uploaded under its plain name", async (t) => {
@@ -116,11 +116,11 @@ test("snippet skill output is written as a private built-in export and uploaded 
     frontmatter: { output: "snippet" }, rawOutput: "snippet body" });
   assert.deepEqual(client.posts, []);
   const [{ filename, file }] = client.uploads[0].file_uploads;
-  t.after(() => rmSync(dirname(file.path), { recursive: true, force: true }));
+  t.after(() => rmSync(dirname(file.uploadPath), { recursive: true, force: true }));
   assert.match(filename, /^acme-report-\d{4}-\d{2}-\d{2}\.md$/);
-  assert.equal(dirname(file.path), realpathSync(dirname(file.path)));
-  assert.equal(statSync(dirname(file.path)).mode & 0o777, 0o700);
-  assert.equal(statSync(file.path).mode & 0o777, 0o600);
+  assert.equal(dirname(file.uploadPath), realpathSync(dirname(file.uploadPath)));
+  assert.equal(statSync(dirname(file.uploadPath)).mode & 0o777, 0o700);
+  assert.equal(statSync(file.uploadPath).mode & 0o777, 0o600);
 });
 
 test("cached skill replays may attach files from the skill cache's files dir via extraRoots", async (t) => {
@@ -128,7 +128,7 @@ test("cached skill replays may attach files from the skill cache's files dir via
   const client = captureClient();
   await postSkillOutput({ client, channelId: "C", platform: "slack", allowedRoots: [], extraRoots: [dir], rawOutput: `[UPLOAD:${report}]` });
   assert.deepEqual(client.posts, []);
-  assert.equal(client.uploads[0].file_uploads[0].file.path, report);
+  assert.equal(client.uploads[0].file_uploads[0].file.uploadPath, report);
 });
 
 test("slack platform formats with mrkdwn (default)", async () => {

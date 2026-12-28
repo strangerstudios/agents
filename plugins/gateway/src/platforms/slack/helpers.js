@@ -1,5 +1,4 @@
-import { createReadStream } from "fs";
-import { buildUploadSkippedNotice, PLACEHOLDER_ONLY_NOTICE, screenUploadPaths, uploadDisplayName } from "../../runtime/upload-paths.js";
+import { buildUploadSkippedNotice, closeUploadStreams, openUploadStreams, PLACEHOLDER_ONLY_NOTICE, screenUploadPaths } from "../../runtime/upload-paths.js";
 import { sqliteTimestamp, storeMessage } from "../../history/store.js";
 import { downscaleImage } from "../../runtime/image-utils.js";
 import {
@@ -673,14 +672,25 @@ export async function uploadFilesToThread(client, channelId, threadTs, uploadPat
 
   if (!valid.length) return;
 
-  await client.files.uploadV2({
-    channel_id: channelId,
-    thread_ts: threadTs,
-    file_uploads: valid.map((filePath) => ({
-      filename: uploadDisplayName(filePath),
-      file: createReadStream(filePath),
-    })),
-  });
+  const { opened, changed } = openUploadStreams(valid);
+  for (const { path, reason } of changed) {
+    console.warn(`[agents-gateway] slack upload skipped: ${path} (${reason})`);
+    remember(await client.chat.postMessage({
+      channel: channelId,
+      thread_ts: threadTs,
+      text: buildUploadSkippedNotice(path, reason),
+    }).catch(() => null));
+  }
+  if (!opened.length) return;
+  try {
+    await client.files.uploadV2({
+      channel_id: channelId,
+      thread_ts: threadTs,
+      file_uploads: opened.map(({ name, stream }) => ({ filename: name, file: stream })),
+    });
+  } finally {
+    closeUploadStreams(opened);
+  }
 }
 
 /** Marks a fetched history as incomplete: the thread, or its starter, couldn't be read. */

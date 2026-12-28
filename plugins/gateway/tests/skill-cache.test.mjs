@@ -1,10 +1,12 @@
 import test, { after, mock } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { cleanupCache, getCachePath, isSkillCacheEnabled, readCache, writeCache } from "../src/runtime/skills/cache.js";
+import { CACHE_FILES_POLICY, cacheFilesDir, cleanupCache, getCachePath, isSkillCacheEnabled, readCache, writeCache } from "../src/runtime/skills/cache.js";
+import { filterUploadPaths } from "../src/runtime/upload-paths.js";
+import { postSkillOutput } from "../src/runtime/skills/output.js";
 
 const root = mkdtempSync(join(tmpdir(), "skill-cache-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -132,7 +134,7 @@ test("writeCache is a no-op without a path or dir", () => {
   assert.equal(existsSync(join(dir, "x.txt")), false);
 });
 
-test("writeCache copies [UPLOAD:] files into files/ so replay survives temp cleanup", () => {
+test("writeCache copies [UPLOAD:] files into the entry's files dir so replay survives temp cleanup", () => {
   const dir = freshDir();
   const scratch = freshDir();
   const chart = join(scratch, "chart.png");
@@ -141,10 +143,14 @@ test("writeCache copies [UPLOAD:] files into files/ so replay survives temp clea
 
   writeCache(cachePath, `Here you go [UPLOAD: ${chart} ] and [UPLOAD:${join(scratch, "gone.png")}]`, dir, { allowedRoots: [scratch] });
 
-  const persisted = join(dir, "files", "acme-report-2026-03-04-chart.png");
+  const entryDir = cacheFilesDir(cachePath, dir);
+  assert.equal(entryDir, join(dir, "files", "acme-report-2026-03-04"));
+  const persisted = join(entryDir, "chart.png");
   assert.equal(readFileSync(persisted, "utf8"), "png-bytes");
+  assert.equal(statSync(persisted).mode & 0o777, 0o600);
   const { rawOutput } = readCache(cachePath);
   assert.equal(rawOutput, `Here you go [UPLOAD:${persisted}] and [UPLOAD:${join(scratch, "gone.png")}]`);
+  assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).filesPolicy, CACHE_FILES_POLICY);
 });
 
 test("writeCache copies only files the upload filter allows, so replay cannot launder outside paths", () => {
@@ -159,10 +165,61 @@ test("writeCache copies only files the upload filter allows, so replay cannot la
 
   writeCache(cachePath, `[UPLOAD:${report}] [UPLOAD:${outside}] [UPLOAD:${secret}]`, dir, { allowedRoots: [allowedRoot] });
 
-  const persisted = join(dir, "files", "acme-report-2026-03-04-report.md");
-  assert.equal(readCache(cachePath).rawOutput, `[UPLOAD:${persisted}] [UPLOAD:${outside}] [UPLOAD:${secret}]`);
-  assert.equal(existsSync(join(dir, "files", "acme-report-2026-03-04-private.md")), false);
-  assert.equal(existsSync(join(dir, "files", "acme-report-2026-03-04-deploy.env")), false);
+  const entryDir = cacheFilesDir(cachePath, dir);
+  assert.equal(readCache(cachePath).rawOutput, `[UPLOAD:${join(entryDir, "report.md")}] [UPLOAD:${outside}] [UPLOAD:${secret}]`);
+  assert.equal(existsSync(join(entryDir, "private.md")), false);
+  assert.equal(existsSync(join(entryDir, "deploy.env")), false);
+});
+
+test("readCache treats a legacy entry with upload markers as a miss, keeping text-only legacy entries", () => {
+  const dir = freshDir();
+  mkdirSync(join(dir, "files"));
+  const legacyCopy = join(dir, "files", "acme-report-2026-03-04-credentials.json");
+  writeFileSync(legacyCopy, "{\"token\":\"synthetic\"}");
+  writeFileSync(join(dir, "legacy-upload.txt"), JSON.stringify({ rawOutput: `Report [UPLOAD:${legacyCopy}]` }));
+  writeFileSync(join(dir, "legacy-text.txt"), JSON.stringify({ text: `Report [UPLOAD:${legacyCopy}]` }));
+  writeFileSync(join(dir, "legacy-plain.txt"), `Report\n[UPLOAD:${legacyCopy}]`);
+  writeFileSync(join(dir, "old-policy.txt"), JSON.stringify({ filesPolicy: 1, rawOutput: `[UPLOAD:${legacyCopy}]` }));
+  writeFileSync(join(dir, "legacy-no-upload.txt"), JSON.stringify({ rawOutput: "text only" }));
+  for (const name of ["legacy-upload.txt", "legacy-text.txt", "legacy-plain.txt", "old-policy.txt"]) {
+    assert.equal(readCache(join(dir, name)), null, name);
+  }
+  assert.deepEqual(readCache(join(dir, "legacy-no-upload.txt")), { rawOutput: "text only" });
+});
+
+test("a legacy cached copy like <key>-credentials.json is refused even if replayed", async (t) => {
+  const dir = freshDir();
+  mkdirSync(join(dir, "files"));
+  const legacyCopy = join(dir, "files", "acme-report-2026-03-04-credentials.json");
+  const numbered = join(dir, "files", "0-credentials.json");
+  writeFileSync(legacyCopy, "synthetic");
+  writeFileSync(numbered, "synthetic");
+  const cachePath = join(dir, "acme-report-2026-03-04.txt");
+  // Replay trusts only this entry's own dir, never all of files/.
+  const extraRoots = [cacheFilesDir(cachePath, dir)];
+  assert.deepEqual(filterUploadPaths([legacyCopy, numbered], { allowedRoots: [], extraRoots }).denied.map(({ reason }) => reason),
+    ["sensitive basename", "outside allowed roots"]);
+  // Even under an operator root that covers files/, the cache-key prefix does
+  // not hide the sensitive name.
+  assert.deepEqual(filterUploadPaths([legacyCopy], { allowedRoots: [dir] }).denied, [{ path: legacyCopy, reason: "sensitive basename" }]);
+  t.mock.method(console, "warn", () => {});
+  const posts = [];
+  const uploads = [];
+  const client = { chat: { async postMessage(a) { posts.push(a); } }, files: { async uploadV2(a) { uploads.push(a); } } };
+  await postSkillOutput({ client, channelId: "C", platform: "slack", allowedRoots: [], extraRoots, rawOutput: `[UPLOAD:${legacyCopy}]` });
+  assert.deepEqual(uploads, []);
+  assert.deepEqual(posts.map(({ text }) => text), ["_Attachment skipped: `acme-report-2026-03-04-credentials.json` looks like a sensitive file and was not attached._"]);
+});
+
+test("writeCache replaces an entry's files on refresh", () => {
+  const dir = freshDir();
+  const scratch = freshDir();
+  writeFileSync(join(scratch, "a.png"), "a");
+  writeFileSync(join(scratch, "b.png"), "b");
+  const cachePath = join(dir, "acme-report-2026-03-04.txt");
+  writeCache(cachePath, `[UPLOAD:${join(scratch, "a.png")}]`, dir, { allowedRoots: [scratch] });
+  writeCache(cachePath, `[UPLOAD:${join(scratch, "b.png")}]`, dir, { allowedRoots: [scratch] });
+  assert.deepEqual(readdirSync(cacheFilesDir(cachePath, dir)), ["b.png"]);
 });
 
 test("writeCache swallows write failures instead of throwing", () => {
@@ -172,24 +229,28 @@ test("writeCache swallows write failures instead of throwing", () => {
   assert.doesNotThrow(() => writeCache(join(blocker, "x.txt"), "body", blocker));
 });
 
-test("cleanupCache removes only entries older than maxAgeMs, in both the cache and files/ dirs", async () => {
+test("cleanupCache removes stale entries and per-entry files, and every legacy flat copy in files/", async () => {
   const dir = freshDir();
-  mkdirSync(join(dir, "files"));
+  mkdirSync(join(dir, "files", "stale-entry"), { recursive: true });
+  mkdirSync(join(dir, "files", "fresh-entry"), { recursive: true });
   const old = (Date.now() - 3 * 60 * 60 * 1000) / 1000;
-  for (const name of ["stale.txt", "files/stale.png"]) {
+  for (const name of ["stale.txt", "files/stale-entry/chart.png"]) {
     writeFileSync(join(dir, name), "x");
     utimesSync(join(dir, name), old, old);
   }
   writeFileSync(join(dir, "fresh.txt"), "x");
-  writeFileSync(join(dir, "files", "fresh.png"), "x");
+  writeFileSync(join(dir, "files", "fresh-entry", "chart.png"), "x");
+  // Pre-policy flat copy: dropped however fresh it is.
+  writeFileSync(join(dir, "files", "acme-report-2026-03-04-credentials.json"), "x");
 
   const removed = await cleanupCache(dir, { maxAgeMs: 60 * 60 * 1000 });
 
-  assert.equal(removed, 2);
+  assert.equal(removed, 3);
   assert.equal(existsSync(join(dir, "stale.txt")), false);
-  assert.equal(existsSync(join(dir, "files", "stale.png")), false);
+  assert.equal(existsSync(join(dir, "files", "stale-entry")), false);
+  assert.equal(existsSync(join(dir, "files", "acme-report-2026-03-04-credentials.json")), false);
   assert.equal(existsSync(join(dir, "fresh.txt")), true);
-  assert.equal(existsSync(join(dir, "files", "fresh.png")), true);
+  assert.equal(existsSync(join(dir, "files", "fresh-entry", "chart.png")), true);
   assert.equal(existsSync(join(dir, "files")), true);
 });
 

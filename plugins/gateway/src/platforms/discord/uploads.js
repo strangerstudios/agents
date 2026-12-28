@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import { buildUploadSkippedNotice, PLACEHOLDER_ONLY_NOTICE, screenUploadPaths, uploadDisplayName } from "../../runtime/upload-paths.js";
+import { buildUploadSkippedNotice, closeUploadStreams, openUploadStreams, PLACEHOLDER_ONLY_NOTICE, screenUploadPaths } from "../../runtime/upload-paths.js";
 
 export async function sendFilesInBatches(channel, files, { content, allowedMentions, logger = console } = {}) {
   const sent = [];
@@ -40,7 +40,16 @@ export async function publishDiscordUploads({ channel, uploadPaths = [], allowed
     if (!valid.length && !missing.length && !denied.length) await send({ content: PLACEHOLDER_ONLY_NOTICE });
   }
 
-  if (valid.length) {
-    await sendFilesInBatches(channel, valid.map((path) => ({ attachment: path, name: uploadDisplayName(path) })), { logger });
+  if (!valid.length) return;
+  const { opened, changed } = openUploadStreams(valid);
+  for (const { path, reason } of changed) {
+    logger.warn?.(`[agents-gateway] discord upload skipped: ${path} (${reason})`);
+    await send({ content: buildUploadSkippedNotice(path, reason) });
+  }
+  if (!opened.length) return;
+  try {
+    await sendFilesInBatches(channel, opened.map(({ name, stream }) => ({ attachment: stream, name })), { logger });
+  } finally {
+    closeUploadStreams(opened);
   }
 }

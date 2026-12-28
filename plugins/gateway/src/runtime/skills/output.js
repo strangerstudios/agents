@@ -1,5 +1,4 @@
-import { createReadStream } from "fs";
-import { buildUploadSkippedNotice, PLACEHOLDER_ONLY_NOTICE, screenUploadPaths, uploadDisplayName, writeBuiltinExport } from "../upload-paths.js";
+import { buildUploadSkippedNotice, closeUploadStreams, openUploadStreams, PLACEHOLDER_ONLY_NOTICE, screenUploadPaths, writeBuiltinExport } from "../upload-paths.js";
 import { buildSlackBlocks, buildSlackFallbackText, planSlackReply } from "../../platforms/slack/status-formatter.js";
 import { slackifyMarkdown } from "../../platforms/slack/helpers.js";
 import { discordifyMarkdown } from "../../platforms/discord/helpers.js";
@@ -62,14 +61,17 @@ export function deriveSnippetFilename(skillName, params = {}) {
 
 async function uploadFiles({ client, channelId, threadTs, paths, initialComment, platform, allowedRoots, extraRoots }) {
   const { valid, missing, placeholders, denied } = screenUploadPaths(paths, { allowedRoots, extraRoots });
-  for (const { path, reason } of denied) {
-    console.warn(`[skills] ${platform} upload skipped: ${path} (${reason})`);
-    await client.chat.postMessage({
-      channel: channelId,
-      thread_ts: threadTs,
-      text: buildUploadSkippedNotice(path, reason),
-    }).catch(() => {});
-  }
+  const postSkipped = async (entries) => {
+    for (const { path, reason } of entries) {
+      console.warn(`[skills] ${platform} upload skipped: ${path} (${reason})`);
+      await client.chat.postMessage({
+        channel: channelId,
+        thread_ts: threadTs,
+        text: buildUploadSkippedNotice(path, reason),
+      }).catch(() => {});
+    }
+  };
+  await postSkipped(denied);
 
   for (const filePath of missing) {
     await client.chat.postMessage({
@@ -92,14 +94,17 @@ async function uploadFiles({ client, channelId, threadTs, paths, initialComment,
   }
 
   if (!valid.length) return;
+  const { opened, changed } = openUploadStreams(valid);
+  await postSkipped(changed);
+  if (!opened.length) return;
   await client.files.uploadV2({
     channel_id: channelId,
     thread_ts: threadTs,
     initial_comment: initialComment || undefined,
-    file_uploads: valid.map((filePath) => ({ filename: uploadDisplayName(filePath), file: createReadStream(filePath) })),
+    file_uploads: opened.map(({ name, stream }) => ({ filename: name, file: stream })),
   }).catch((err) => {
     console.error(`[skills] upload failed: ${err?.data?.error || err.message}`);
-  });
+  }).finally(() => closeUploadStreams(opened));
 }
 
 async function postTextSection({ client, channelId, threadTs, text, formatter }) {

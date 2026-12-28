@@ -3,7 +3,7 @@ import { resolveXUserProfile, getProfileDefinition } from "../../config/resolve-
 import { handleTurn } from "../../runtime/turn-handler.js";
 import { isDmAllowed } from "../../runtime/acl.js";
 import { classifyErrorMessage, detectStopCommand } from "../../runtime/thread-utils.js";
-import { classifyUploadPaths, filterUploadPaths } from "../../runtime/upload-paths.js";
+import { classifyUploadPaths, filterUploadPaths, readVerifiedUpload } from "../../runtime/upload-paths.js";
 import {
   getOrCreateConversationSession,
   getPlatformState,
@@ -969,7 +969,7 @@ export class XClient {
     const mediaIds = [];
     for (const filePath of selected) {
       try {
-        const uploaded = await this.api.uploadMedia({ filePath });
+        const uploaded = await this.api.uploadMedia({ filePath, data: readVerifiedUpload(filePath) });
         if (uploaded?.id) mediaIds.push(uploaded.id);
       } catch (err) {
         this.logger.warn?.(

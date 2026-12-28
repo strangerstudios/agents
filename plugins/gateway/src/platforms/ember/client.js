@@ -5,7 +5,7 @@ import { resolveEmberUserProfile, getProfileDefinition } from "../../config/reso
 import { handleTurn } from "../../runtime/turn-handler.js";
 import { isDmAllowed } from "../../runtime/acl.js";
 import { classifyErrorMessage, detectStopCommand } from "../../runtime/thread-utils.js";
-import { classifyUploadPaths, filterUploadPaths } from "../../runtime/upload-paths.js";
+import { buildUploadSkippedNotice, readVerifiedUpload, screenUploadPaths, uploadDisplayName, UploadChangedError } from "../../runtime/upload-paths.js";
 import { getOrCreateConversationSession, getWatchedThread, sqliteTimestamp, stopWatchingThread, storeMessage, trackSessionActivity } from "../../history/store.js";
 import { getThreadHistory } from "../../history/messages.js";
 import { buildAssistantTurnMetadata } from "../../history/tool-trace.js";
@@ -997,9 +997,16 @@ export class EmberClient {
     const uploadable = [];
     if (uploadPaths.length) {
       if (!delivery.peerTrigger && (resolution.permissionLevel === "admin" || profile?.can_upload_files === true)) {
-        const { allowed, denied } = filterUploadPaths(uploadPaths, { allowedRoots: this.deployment.uploads?.allowed_roots });
-        const { valid, missing } = classifyUploadPaths(allowed);
-        uploadable.push(...valid);
+        const { valid, missing, denied } = screenUploadPaths(uploadPaths, { allowedRoots: this.deployment.uploads?.allowed_roots });
+        // Read now, from a verified fd: the upload itself happens after the reply posts.
+        for (const path of valid) {
+          try {
+            uploadable.push({ path, data: readVerifiedUpload(path) });
+          } catch (err) {
+            if (!(err instanceof UploadChangedError)) throw err;
+            notes.push(buildUploadSkippedNotice(path, err.reason));
+          }
+        }
         for (const { path } of denied) notes.push(`_Attachment skipped: \`${basename(path)}\` is not in an allowed upload location._`);
         for (const path of missing) notes.push(`_Attachment failed: \`${basename(path)}\` was referenced but doesn't exist on disk._`);
       } else {
@@ -1020,9 +1027,9 @@ export class EmberClient {
       incomplete = true;
       this.logger.error?.(`[agents-gateway][ember] reply delivery failed ws=${workspace} room=${channelId}: ${err.message}`);
     }
-    for (const path of uploadable) {
+    for (const { path, data } of uploadable) {
       try {
-        await poster.upload(path);
+        await poster.upload(path, { data, name: uploadDisplayName(path) });
       } catch (err) {
         this.logger.error?.(`[agents-gateway][ember] upload failed room=${channelId} file=${basename(path)}: ${err.message}`);
       }

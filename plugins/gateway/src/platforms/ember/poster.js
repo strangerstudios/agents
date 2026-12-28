@@ -75,10 +75,10 @@ export class EmberPoster {
     await res.body?.cancel?.().catch(() => {});
   }
 
-  /** Post a local file as an attachment message. */
-  async upload(filePath) {
+  /** Post a local file as an attachment message; `data` skips reading `filePath` again. */
+  async upload(filePath, { data, name } = {}) {
     const form = new FormData();
-    form.append("attachment", new Blob([await readFile(filePath)]), basename(filePath));
+    form.append("attachment", new Blob([data ?? await readFile(filePath)]), name || basename(filePath));
     const res = await this.send("POST", this.url(), { body: form });
     await res.body?.cancel?.().catch(() => {});
     return messageIdFromLocation(res.headers.get("location"));

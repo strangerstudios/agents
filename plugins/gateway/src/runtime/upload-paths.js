@@ -1,4 +1,7 @@
-import { lstatSync, mkdtempSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import {
+  closeSync, constants as fsConstants, createReadStream, fstatSync, lstatSync, mkdtempSync,
+  openSync, readFileSync, readlinkSync, readSync, realpathSync, statSync, writeFileSync, writeSync,
+} from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { tmpdir } from "node:os";
@@ -55,6 +58,7 @@ const SENSITIVE_UPLOAD_BASENAMES = [
   /^(credentials?|secrets?|tokens?)(\.|$)/i, /^database\.ya?ml$/i,
   /\.(db|sqlite3?)(-wal|-shm)?$/i,
 ];
+const CACHE_KEY_DATE = /-\d{4}-\d{2}-\d{2}-/g;
 const SYSTEM_UPLOAD_PREFIXES = ["/etc/", "/proc/", "/sys/", "/root/", "/var/run/"];
 
 function resolveUploadPath(filePath, cwd) {
@@ -92,6 +96,11 @@ export function filterUploadPaths(paths = [], { allowedRoots, extraRoots = [], c
     });
     // The random export id does not hide a sensitive basename.
     if (builtin) components.push(path.basename(resolved).replace(BUILTIN_EXPORT_ID, ""));
+    // Nor does a legacy skill-cache copy name (`<skill>[-<param>]-YYYY-MM-DD-<file>`).
+    for (const candidate of [absolute, resolved]) {
+      const basename = path.basename(candidate);
+      for (const match of basename.matchAll(CACHE_KEY_DATE)) components.push(basename.slice(match.index + match[0].length));
+    }
     let reason;
     if (SYSTEM_UPLOAD_PREFIXES.some((prefix) => absolute.startsWith(prefix) || resolved.startsWith(prefix))) {
       reason = "system path";
@@ -106,6 +115,121 @@ export function filterUploadPaths(paths = [], { allowedRoots, extraRoots = [], c
   return { allowed, denied };
 }
 
+// filterUploadPaths approves a canonical path, but the bytes are read later
+// (after notices post, while streams queue). A local writer could swap the
+// file, or a parent directory, for a symlink in between. So uploads never
+// re-open by path: open once without following a final symlink, confirm the
+// open fd is still a regular file at exactly the approved canonical path, and
+// read only from that fd.
+export const UPLOAD_CHANGED = "changed";
+const UPLOAD_OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+const COPY_DEST_FLAGS = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+
+export class UploadChangedError extends Error {
+  constructor(filePath, detail) {
+    super(`upload source changed after validation: ${path.basename(String(filePath || ""))} (${detail})`);
+    this.reason = UPLOAD_CHANGED;
+  }
+}
+
+function fdMatchesPath(fd, canonicalPath, stat) {
+  try {
+    return readlinkSync(`/proc/self/fd/${fd}`) === canonicalPath;
+  } catch {
+    // No procfs: the path must still be canonical and name the opened inode.
+    try {
+      const current = statSync(canonicalPath);
+      return realpathSync(canonicalPath) === canonicalPath && current.dev === stat.dev && current.ino === stat.ino;
+    } catch {
+      return false;
+    }
+  }
+}
+
+/** Open a filterUploadPaths-approved canonical path; returns a verified fd. */
+export function openVerifiedUpload(canonicalPath) {
+  let fd;
+  try {
+    fd = openSync(canonicalPath, UPLOAD_OPEN_FLAGS);
+  } catch (error) {
+    throw new UploadChangedError(canonicalPath, error.code || error.message);
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new UploadChangedError(canonicalPath, "not a regular file");
+    if (!fdMatchesPath(fd, canonicalPath, stat)) throw new UploadChangedError(canonicalPath, "resolves elsewhere");
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+/**
+ * Readable stream over a verified fd (closed when the stream ends or is
+ * destroyed). `uploadPath` names the source for logs; it is deliberately not
+ * `path`, which some upload libraries would re-open by name.
+ */
+export function openUploadStream(canonicalPath) {
+  const stream = createReadStream(null, { fd: openVerifiedUpload(canonicalPath) });
+  stream.uploadPath = canonicalPath;
+  return stream;
+}
+
+/**
+ * Open every screened path right before sending. `opened` streams must be
+ * consumed or destroyed (see closeUploadStreams); `changed` entries take the
+ * usual skipped notice.
+ */
+export function openUploadStreams(canonicalPaths = []) {
+  const opened = [];
+  const changed = [];
+  for (const filePath of canonicalPaths) {
+    try {
+      opened.push({ path: filePath, name: uploadDisplayName(filePath), stream: openUploadStream(filePath) });
+    } catch (error) {
+      if (!(error instanceof UploadChangedError)) throw error;
+      changed.push({ path: filePath, reason: UPLOAD_CHANGED });
+    }
+  }
+  return { opened, changed };
+}
+
+/** Release fds of streams a failed send never read. */
+export function closeUploadStreams(opened = []) {
+  for (const { stream } of opened) stream.destroy();
+}
+
+/** Whole file from a verified fd. */
+export function readVerifiedUpload(canonicalPath) {
+  const fd = openVerifiedUpload(canonicalPath);
+  try {
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Copy from a verified fd into a new file (never through an existing path or symlink). */
+export function copyVerifiedUpload(canonicalPath, destPath) {
+  const source = openVerifiedUpload(canonicalPath);
+  try {
+    const dest = openSync(destPath, COPY_DEST_FLAGS, 0o600);
+    try {
+      const buffer = Buffer.allocUnsafe(1024 * 1024);
+      let read;
+      while ((read = readSync(source, buffer, 0, buffer.length, null)) > 0) {
+        let written = 0;
+        while (written < read) written += writeSync(dest, buffer, written, read - written);
+      }
+    } finally {
+      closeSync(dest);
+    }
+  } finally {
+    closeSync(source);
+  }
+}
+
 /** Attachment filename to show users: built-in exports drop their random id. */
 export function uploadDisplayName(filePath) {
   const basename = path.basename(String(filePath || ""));
@@ -116,7 +240,9 @@ export function uploadDisplayName(filePath) {
 export function buildUploadSkippedNotice(filePath, reason) {
   const description = reason === "sensitive basename"
     ? "looks like a sensitive file and was not attached"
-    : reason === "system path" ? "is a system file and was not attached" : "is outside the allowed upload locations";
+    : reason === "system path" ? "is a system file and was not attached"
+      : reason === UPLOAD_CHANGED ? "changed before it could be attached and was not sent"
+        : "is outside the allowed upload locations";
   return `_Attachment skipped: \`${path.basename(String(filePath || ""))}\` ${description}._`;
 }
 

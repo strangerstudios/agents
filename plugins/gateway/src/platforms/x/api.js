@@ -199,6 +199,7 @@ export class XApiClient {
 
   async uploadMedia({
     filePath,
+    data = null,
     mediaType = null,
     mediaCategory = null,
     chunkSize = DEFAULT_MEDIA_CHUNK_BYTES,
@@ -213,18 +214,23 @@ export class XApiClient {
     const resolvedCategory = mediaCategory || info?.mediaCategory || "tweet_image";
     const maxBytes = info?.maxBytes || 5 * 1024 * 1024;
 
-    const stat = statSync(filePath);
-    if (!stat.isFile()) {
-      throw new XApiError(`X media path is not a regular file: ${filePath}`);
+    // `data`: bytes the caller already read from a verified fd (see openVerifiedUpload).
+    let size = data?.length;
+    if (data === null) {
+      const stat = statSync(filePath);
+      if (!stat.isFile()) {
+        throw new XApiError(`X media path is not a regular file: ${filePath}`);
+      }
+      size = stat.size;
     }
-    if (stat.size <= 0) {
+    if (size <= 0) {
       throw new XApiError(`X media file is empty: ${basename(filePath)}`);
     }
-    if (stat.size > maxBytes) {
+    if (size > maxBytes) {
       throw new XApiError(`X media file exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit: ${basename(filePath)}`);
     }
 
-    const bytes = readFileSync(filePath);
+    const bytes = data ?? readFileSync(filePath);
     const initRes = await this.request("POST", "/2/media/upload/initialize", {
       body: {
         media_type: resolvedType,

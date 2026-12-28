@@ -7,6 +7,11 @@ import { dirname, join } from "node:path";
 import { publishDiscordUploads } from "../src/platforms/discord/uploads.js";
 import { PLACEHOLDER_ONLY_NOTICE, writeBuiltinExport } from "../src/runtime/upload-paths.js";
 
+// Uploads arrive as fd-backed streams; compare them by the path they were opened from.
+const byPath = (payload) => (payload.files
+  ? { ...payload, files: payload.files.map((file) => ({ ...file, attachment: file.attachment?.uploadPath ?? file.attachment })) }
+  : payload);
+
 function setup(t, count = 0) {
   const dir = mkdtempSync(fileURLToPath(new URL("discord-uploads-", import.meta.url)));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -18,7 +23,7 @@ function setup(t, count = 0) {
   const sent = [];
   const errors = [];
   const warnings = [];
-  const channel = { async send(payload) { sent.push(payload); } };
+  const channel = { async send(payload) { sent.push(byPath(payload)); } };
   const logger = { error(text) { errors.push(text); }, warn(text) { warnings.push(text); } };
   return { dir, paths, sent, errors, warnings, channel, logger, allowedRoots: [dir] };
 }
@@ -55,7 +60,7 @@ test("send failures are logged and later batches still send", async (t) => {
   channel.send = async (payload) => {
     attempts += 1;
     if (attempts === 1) throw new Error("attachment rejected");
-    sent.push(payload);
+    sent.push(byPath(payload));
   };
   await assert.doesNotReject(publishDiscordUploads({ channel, allowedRoots, uploadPaths: paths, logger }));
   assert.equal(attempts, 2);
@@ -83,7 +88,7 @@ test("notice send failures are logged without aborting uploads", async (t) => {
   const { dir, paths, errors, sent, channel, logger, allowedRoots } = setup(t, 1);
   channel.send = async (payload) => {
     if (payload.content) throw new Error("notice rejected");
-    sent.push(payload);
+    sent.push(byPath(payload));
   };
   await assert.doesNotReject(publishDiscordUploads({ channel, allowedRoots, uploadPaths: [join(dir, "missing.txt"), ...paths], logger }));
   assert.equal(errors.length, 1);
