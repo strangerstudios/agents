@@ -57,15 +57,29 @@ function compositeRgba(rgba: string, bgHex: string): [number, number, number] {
   ];
 }
 
-function extractRuleVars(css: string, selectorSnippet: string): Record<string, string> {
-  const idx = css.indexOf(selectorSnippet);
-  assert.notEqual(idx, -1, `missing CSS rule containing ${selectorSnippet}`);
-  const openBrace = css.indexOf("{", idx);
-  const closeBrace = css.indexOf("}", openBrace);
-  const body = css.slice(openBrace + 1, closeBrace);
+function extractThemeAndSchemeVars(
+  css: string,
+  scheme: string,
+  theme: "light" | "dark",
+): Record<string, string> {
   const vars: Record<string, string> = {};
-  for (const m of body.matchAll(/(--fg-[a-z0-9-]+)\s*:\s*([^;]+);/g)) {
-    vars[m[1]] = m[2].trim();
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const ruleRe = /([^{}@]+)\{([^{}]+)\}/g;
+  for (const m of stripped.matchAll(ruleRe)) {
+    const selectors = m[1].split(",").map((s) => s.trim());
+    const body = m[2];
+    const matchesThemeDefault = selectors.some(
+      (sel) =>
+        (theme === "light" && (sel === ":root" || sel === '[data-theme="light"]')) ||
+        (theme === "dark" && sel === '[data-theme="dark"]'),
+    );
+    const matchesScheme = selectors.some(
+      (sel) => sel === `[data-scheme="${scheme}"][data-theme="${theme}"]`,
+    );
+    if (!matchesThemeDefault && !matchesScheme) continue;
+    for (const vm of body.matchAll(/(--fg-[a-z0-9-]+)\s*:\s*([^;]+);/g)) {
+      vars[vm[1]] = vm[2].trim();
+    }
   }
   return vars;
 }
@@ -105,35 +119,47 @@ describe("CSS custom property tokens", () => {
     );
   });
 
-  it("defines semantic status tokens with WCAG AA contrast (>= 4.5:1) in both light and dark Mocha", () => {
-    const lightVars = extractRuleVars(css, '[data-scheme="mocha"][data-theme="light"]');
-    const darkVars = extractRuleVars(css, '[data-scheme="mocha"][data-theme="dark"]');
-
+  it("defines theme-level semantic status tokens resolved with WCAG AA contrast (>= 4.5:1) across all 12 scheme/theme combos", () => {
+    const schemes = ["mocha", "liftoff", "cashmoney", "sendit", "mostmac", "fineprint"] as const;
+    const themes = ["light", "dark"] as const;
     const statusPairs = [
       ["--fg-status-success-text", "--fg-status-success-bg"],
       ["--fg-status-warn-text", "--fg-status-warn-bg"],
       ["--fg-status-info-text", "--fg-status-info-bg"],
     ] as const;
 
-    for (const [label, vars] of [["light", lightVars], ["dark", darkVars]] as const) {
+    // Theme-level rules must define all 6 status tokens so custom schemes inherit them too.
+    for (const theme of themes) {
+      const customVars = extractThemeAndSchemeVars(css, "custom-example", theme);
       for (const [textVar, bgVar] of statusPairs) {
-        assert.ok(vars[textVar], `${label} theme must define ${textVar}`);
-        assert.ok(vars[bgVar], `${label} theme must define ${bgVar}`);
-        for (const surface of [vars["--fg-panel"], vars["--fg-elevated"]]) {
-          const composited = compositeRgba(vars[bgVar], surface);
-          const ratio = contrastRatio(hexToRgb(vars[textVar]), composited);
-          assert.ok(
-            ratio >= 4.5,
-            `${label} ${textVar} (${vars[textVar]}) on ${bgVar} over ${surface} has contrast ${ratio.toFixed(2)}:1 (< 4.5:1)`,
-          );
+        assert.ok(customVars[textVar], `theme-level ${theme} rule must define ${textVar}`);
+        assert.ok(customVars[bgVar], `theme-level ${theme} rule must define ${bgVar}`);
+      }
+    }
+
+    for (const scheme of schemes) {
+      for (const theme of themes) {
+        const vars = extractThemeAndSchemeVars(css, scheme, theme);
+        for (const [textVar, bgVar] of statusPairs) {
+          assert.ok(vars[textVar], `${scheme}/${theme} must resolve ${textVar}`);
+          assert.ok(vars[bgVar], `${scheme}/${theme} must resolve ${bgVar}`);
+          for (const surface of [vars["--fg-panel"], vars["--fg-elevated"]]) {
+            assert.ok(surface, `${scheme}/${theme} must define panel and elevated surfaces`);
+            const composited = compositeRgba(vars[bgVar], surface);
+            const ratio = contrastRatio(hexToRgb(vars[textVar]), composited);
+            assert.ok(
+              ratio >= 4.5,
+              `${scheme}/${theme} ${textVar} (${vars[textVar]}) on ${bgVar} over ${surface} has contrast ${ratio.toFixed(2)}:1 (< 4.5:1)`,
+            );
+          }
         }
       }
     }
   });
 
   it("maintains lifted contrast for Mocha dark and light dim, muted, and placeholder tokens", () => {
-    const lightVars = extractRuleVars(css, '[data-scheme="mocha"][data-theme="light"]');
-    const darkVars = extractRuleVars(css, '[data-scheme="mocha"][data-theme="dark"]');
+    const lightVars = extractThemeAndSchemeVars(css, "mocha", "light");
+    const darkVars = extractThemeAndSchemeVars(css, "mocha", "dark");
 
     assert.ok(contrastRatio(hexToRgb(darkVars["--fg-text-dim"]), hexToRgb(darkVars["--fg-panel"])) >= 4.0);
     assert.ok(contrastRatio(hexToRgb(darkVars["--fg-text-muted"]), hexToRgb(darkVars["--fg-accent-subtle-bg"])) >= 4.5);
@@ -144,7 +170,10 @@ describe("CSS custom property tokens", () => {
     assert.ok(contrastRatio(hexToRgb(lightVars["--fg-placeholder"]), hexToRgb(lightVars["--fg-input-bg"])) >= 4.5);
   });
 
-  it("includes a baseline :focus-visible outline rule", () => {
-    assert.match(css, /:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--fg-accent\)/);
+  it("scopes the baseline :focus-visible outline rule inside @layer base so Tailwind utilities can override it", () => {
+    assert.match(
+      css,
+      /@layer\s+base\s*\{[\s\S]*?:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--fg-accent\)[^}]*\}[\s\S]*?\}/,
+    );
   });
 });

@@ -90,6 +90,7 @@ Object.assign(globalThis, {
   PointerEvent: PointerEventCtor,
   Event: win.Event,
   DOMException: win.DOMException,
+  MutationObserver: win.MutationObserver,
   AudioContext: FakeAudioContext,
   MediaRecorder: FakeMediaRecorder,
   requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 16),
@@ -672,13 +673,20 @@ test("VoiceDebugPanel renders empty state, pausedAway banner, Standby pill, verd
   }
 });
 
-test("VoiceDebugPanel canvas drawFrame reads resolved CSS theme tokens via getComputedStyle", async () => {
+test("VoiceDebugPanel canvas drawFrame caches resolved CSS theme tokens and refreshes on data-theme changes", async () => {
   const m = mountContainer();
   const originalGetContext = win.HTMLCanvasElement.prototype.getContext;
+  const originalGetComputedStyle = win.getComputedStyle;
   const originalHiddenDesc = Object.getOwnPropertyDescriptor(win.document, "hidden");
   Object.defineProperty(win.document, "hidden", { value: false, configurable: true });
   const fillStyles: string[] = [];
   const strokeStyles: string[] = [];
+  let computedStyleCalls = 0;
+
+  win.getComputedStyle = ((...args: Parameters<typeof originalGetComputedStyle>) => {
+    computedStyleCalls += 1;
+    return originalGetComputedStyle.apply(win, args);
+  }) as typeof originalGetComputedStyle;
 
   win.document.documentElement.style.setProperty("--fg-input-bg", "#FFFFFF");
   win.document.documentElement.style.setProperty("--fg-elevated-border", "#DDD8D1");
@@ -719,17 +727,26 @@ test("VoiceDebugPanel canvas drawFrame reads resolved CSS theme tokens via getCo
         }),
       );
     });
-    // Wait for requestAnimationFrame tick (16ms polyfill)
-    await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+    // Wait for several RAF ticks (16ms polyfill)
+    await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
 
     assert.ok(fillStyles.includes("#FFFFFF"), `expected canvas fill to use --fg-input-bg (#FFFFFF), saw: ${fillStyles.join(", ")}`);
     assert.ok(fillStyles.includes("#635B53"), `expected Mic off label to use --fg-text-muted (#635B53), saw: ${fillStyles.join(", ")}`);
     assert.ok(strokeStyles.includes("#DDD8D1"), `expected grid lines to use --fg-elevated-border (#DDD8D1), saw: ${strokeStyles.join(", ")}`);
     assert.equal(fillStyles.some((s) => s.includes("15, 23, 42")), false, "canvas must not use hardcoded dark slate-navy fill");
+    assert.equal(computedStyleCalls, 1, "getComputedStyle should be called once on mount, not on every RAF frame");
+
+    // Switching theme attribute updates cached colors via MutationObserver
+    win.document.documentElement.style.setProperty("--fg-input-bg", "#110E0B");
+    win.document.documentElement.setAttribute("data-theme", "dark");
+    await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+    assert.ok(fillStyles.includes("#110E0B"), `expected canvas fill to refresh to #110E0B on theme change, saw: ${fillStyles.join(", ")}`);
   } finally {
     win.HTMLCanvasElement.prototype.getContext = originalGetContext;
+    win.getComputedStyle = originalGetComputedStyle;
     if (originalHiddenDesc) Object.defineProperty(win.document, "hidden", originalHiddenDesc);
     else delete (win.document as unknown as Record<string, unknown>).hidden;
+    win.document.documentElement.removeAttribute("data-theme");
     win.document.documentElement.style.removeProperty("--fg-input-bg");
     win.document.documentElement.style.removeProperty("--fg-elevated-border");
     win.document.documentElement.style.removeProperty("--fg-text-muted");

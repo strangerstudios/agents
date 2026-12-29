@@ -55,9 +55,48 @@ function peerStatusLabel(peerStatus: VoiceDebugPeerStatus): string {
   }
 }
 
+type CanvasThemeColors = {
+  surfaceFill: string;
+  gridColor: string;
+  mutedColor: string;
+  accentColor: string;
+  micTraceColor: string;
+  outTraceColor: string;
+  vadTraceColor: string;
+};
+
+const DEFAULT_CANVAS_COLORS: CanvasThemeColors = {
+  surfaceFill: "#110E0B",
+  gridColor: "#3A3028",
+  mutedColor: "#9E958C",
+  accentColor: "#F0C06E",
+  micTraceColor: "#4ADE80",
+  outTraceColor: "#38BDF8",
+  vadTraceColor: "#FBBF24",
+};
+
 function readCssVar(styles: CSSStyleDeclaration | null, name: string, fallback: string): string {
   const val = styles?.getPropertyValue(name)?.trim();
   return val || fallback;
+}
+
+function resolveCanvasThemeColors(): CanvasThemeColors {
+  const rootStyles =
+    typeof window !== "undefined" &&
+    typeof document !== "undefined" &&
+    typeof window.getComputedStyle === "function" &&
+    document.documentElement
+      ? window.getComputedStyle(document.documentElement)
+      : null;
+  return {
+    surfaceFill: readCssVar(rootStyles, "--fg-input-bg", DEFAULT_CANVAS_COLORS.surfaceFill),
+    gridColor: readCssVar(rootStyles, "--fg-elevated-border", DEFAULT_CANVAS_COLORS.gridColor),
+    mutedColor: readCssVar(rootStyles, "--fg-text-muted", DEFAULT_CANVAS_COLORS.mutedColor),
+    accentColor: readCssVar(rootStyles, "--fg-accent", DEFAULT_CANVAS_COLORS.accentColor),
+    micTraceColor: readCssVar(rootStyles, "--fg-status-success-text", DEFAULT_CANVAS_COLORS.micTraceColor),
+    outTraceColor: readCssVar(rootStyles, "--fg-status-info-text", DEFAULT_CANVAS_COLORS.outTraceColor),
+    vadTraceColor: readCssVar(rootStyles, "--fg-status-warn-text", DEFAULT_CANVAS_COLORS.vadTraceColor),
+  };
 }
 
 function peerStatusTone(peerStatus: VoiceDebugPeerStatus): { bg: string; color: string } {
@@ -141,10 +180,27 @@ function VoiceDebugPanelInner({
   const readoutRef = useRef<HTMLSpanElement | null>(null);
   const micStatusRef = useRef<HTMLSpanElement | null>(null);
   const snapRef = useRef(snap);
+  const themeColorsRef = useRef<CanvasThemeColors>(DEFAULT_CANVAS_COLORS);
 
   useEffect(() => {
     snapRef.current = snap;
   }, [snap]);
+
+  // Cache resolved CSS theme tokens and refresh only on mount/visibility or data-theme/data-scheme changes.
+  useEffect(() => {
+    if (!visible || typeof document === "undefined" || !document.documentElement) return;
+    const refreshColors = () => {
+      themeColorsRef.current = resolveCanvasThemeColors();
+    };
+    refreshColors();
+    if (typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(refreshColors);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-scheme", "style"],
+    });
+    return () => observer.disconnect();
+  }, [visible]);
 
   // Lightweight countdown ticker ONLY while panel is visible and a follow-up window is open.
   useEffect(() => {
@@ -253,17 +309,15 @@ function VoiceDebugPanelInner({
       const h = cssH;
       ctx.clearRect(0, 0, w, h);
 
-      const rootStyles =
-        typeof window.getComputedStyle === "function" && document.documentElement
-          ? window.getComputedStyle(document.documentElement)
-          : null;
-      const surfaceFill = readCssVar(rootStyles, "--fg-input-bg", "#110E0B");
-      const gridColor = readCssVar(rootStyles, "--fg-elevated-border", "#3A3028");
-      const mutedColor = readCssVar(rootStyles, "--fg-text-muted", "#9E958C");
-      const accentColor = readCssVar(rootStyles, "--fg-accent", "#F0C06E");
-      const micTraceColor = readCssVar(rootStyles, "--fg-status-success-text", "#4ADE80");
-      const outTraceColor = readCssVar(rootStyles, "--fg-status-info-text", "#38BDF8");
-      const vadTraceColor = readCssVar(rootStyles, "--fg-status-warn-text", "#FBBF24");
+      const {
+        surfaceFill,
+        gridColor,
+        mutedColor,
+        accentColor,
+        micTraceColor,
+        outTraceColor,
+        vadTraceColor,
+      } = themeColorsRef.current;
 
       // Theme-aware background surface and horizontal grid
       ctx.fillStyle = surfaceFill;

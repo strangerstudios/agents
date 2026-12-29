@@ -5873,7 +5873,7 @@ export function BrewChatWorkspace() {
             {centerView === "chat" && (activeAgent || activeSessionHarness) && (
               <AgentAvatar agent={activeAgent} harness={activeSessionHarness} size={isMobile ? 32 : 24} />
             )}
-            <h2 className="min-w-[120px] flex-1 truncate text-base font-semibold md:text-sm md:font-medium" style={{ color: "var(--fg-text)" }}>
+            <h2 className="min-w-0 flex-1 truncate text-base font-semibold md:min-w-[120px] md:text-sm md:font-medium" style={{ color: "var(--fg-text)" }}>
               {centerView === "chat" && activeThread && (activeHasHistory || messages.length > 0) ? (
                 <button className="group/title flex max-w-full items-center gap-1.5 rounded text-left hover:opacity-80" onClick={() => void copyChatLink(activeThread.id)} onContextMenu={(e) => { e.preventDefault(); void copyChatLink(activeThread.id); }} title="Copy link to this chat" type="button">
                   {activeOrchestratorMark && <OrchestratorMark />}
@@ -7250,7 +7250,7 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
               style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text)", minHeight: "60px" }}
               value={editText}
               onChange={(e) => { onEditChange?.(e.target.value); e.target.style.height = "auto"; e.target.style.height = e.target.scrollHeight + "px"; }}
-              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onEditSubmit?.(); } if (e.key === "Escape") { onEditCancel?.(); } }}
+              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onEditSubmit?.(); } if (e.key === "Escape") { e.preventDefault(); onEditCancel?.(); } }}
             />
             <div className="flex items-center gap-2">
               <button
