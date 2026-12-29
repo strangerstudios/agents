@@ -11,6 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { UIMessage } from "ai";
 import { pickRecorderMimeType } from "@/lib/dictation";
 import { useFeatures } from "@/lib/features-client";
+import { buildWakeTranscribePrompt, isTranscribePromptEcho } from "@/lib/transcribe";
 import {
   attachWorkletCapture,
   DEFAULT_PRE_ROLL_MS,
@@ -546,9 +547,16 @@ export function useVoiceMode({
     );
   }, [isAmbientDictateActive]);
 
-  const transcribeWavBlob = useCallback(async (clip: Blob, signal: AbortSignal): Promise<string> => {
+  const transcribeWavBlob = useCallback(async (
+    clip: Blob,
+    signal: AbortSignal,
+    opts?: { wakePrompt?: boolean },
+  ): Promise<string> => {
     const fileName = clip.type.includes("wav") ? "voice.wav" : "voice";
-    const wakePrompt = isAmbientGatingActive() ? getActiveAmbientWakePhrase() : null;
+    const wakePrompt =
+      opts?.wakePrompt && isAmbientGatingActive()
+        ? buildWakeTranscribePrompt(getActiveAmbientWakePhrase())
+        : undefined;
     let lastErr: Error | null = null;
 
     // One bounded retry on transient 5xx/429/408 or network errors before surfacing failure.
@@ -1074,6 +1082,14 @@ export function useVoiceMode({
 
     const clipSeq = ++ambientStandbyClipSeqRef.current;
     const turnId = `standby-${clipSeq}`;
+    const isStandbyWakeCheck =
+      ambientLiveStandbyActiveRef.current &&
+      !ambientLiveConnectingRef.current &&
+      !liveVoiceRef.current.isConnected();
+    const sentPrompt =
+      isStandbyWakeCheck && isAmbientGatingActive()
+        ? buildWakeTranscribePrompt(getActiveAmbientWakePhrase())
+        : undefined;
     const controller = new AbortController();
     ambientLiveStandbyControllersRef.current.add(controller);
     const transcribeStartPerf = perfNow();
@@ -1086,7 +1102,7 @@ export function useVoiceMode({
       counters: { standbyTranscribeCalls: 1 },
     });
     try {
-      const text = await transcribeWavBlob(clip, controller.signal);
+      const text = await transcribeWavBlob(clip, controller.signal, { wakePrompt: isStandbyWakeCheck });
       if (
         controller.signal.aborted ||
         !activeSessionRef.current ||
@@ -1108,6 +1124,20 @@ export function useVoiceMode({
       const trimmed = text.trim();
       if (!trimmed) {
         dictateSpeechStoppedPerfRef.current = null;
+        return;
+      }
+      if (sentPrompt && isTranscribePromptEcho(trimmed, sentPrompt)) {
+        dictateSpeechStoppedPerfRef.current = null;
+        debugBus.emit({
+          kind: "verdict",
+          code: "echo",
+          label: "Prompt echo ignored",
+          text: trimmed,
+          turnId,
+          latencyMs: transcribeMs,
+          redactable: true,
+          counters: { droppedTurns: 1 },
+        });
         return;
       }
 
@@ -1203,7 +1233,7 @@ export function useVoiceMode({
     } finally {
       ambientLiveStandbyControllersRef.current.delete(controller);
     }
-  }, [connectLiveFromAmbientStandby, debugBus, getActiveAmbientWakePhrase, transcribeWavBlob]);
+  }, [connectLiveFromAmbientStandby, debugBus, getActiveAmbientWakePhrase, isAmbientGatingActive, transcribeWavBlob]);
 
   handleAmbientLiveStandbyClipRef.current = handleAmbientLiveStandbyClip;
 
@@ -2220,8 +2250,13 @@ export function useVoiceMode({
 
     const run = (async () => {
       const turnId = `slot-${slotId}`;
+      const slotMeta = ambientSlotMetaRef.current.get(slotId);
       const isStandbyCheck =
-        isAmbientDictateActive() && !ambientTurnLatchedRef.current && !isAmbientFollowUpActive();
+        isAmbientDictateActive() &&
+        !ambientTurnLatchedRef.current &&
+        !isAmbientFollowUpActive() &&
+        !slotMeta?.inFollowUp;
+      const sentPrompt = isStandbyCheck ? buildWakeTranscribePrompt(getActiveAmbientWakePhrase()) : undefined;
       const transcribeStartPerf = perfNow();
       if (isStandbyCheck) {
         debugBus.emit({
@@ -2234,20 +2269,38 @@ export function useVoiceMode({
         });
       }
       try {
-        const text = await transcribeWavBlob(clip, controller.signal);
+        const text = await transcribeWavBlob(clip, controller.signal, { wakePrompt: isStandbyCheck });
         if (gen !== draftGenRef.current || !activeSessionRef.current || pausedAwayRef.current || controller.signal.aborted) {
           return;
         }
         const donePerf = perfNow();
+        const transcribeMs = Math.max(0, Math.round(donePerf - transcribeStartPerf));
         debugBus.emit({
           kind: "latency",
           code: "transcribe_done",
           label: "Transcribe done",
           turnId,
-          latencyMs: Math.max(0, Math.round(donePerf - transcribeStartPerf)),
+          latencyMs: transcribeMs,
           perfMs: donePerf,
         });
         if (isAmbientDictateActive()) {
+          if (sentPrompt && isTranscribePromptEcho(text, sentPrompt)) {
+            ambientDroppedInTurnRef.current = true;
+            dictateSpeechStoppedPerfRef.current = null;
+            debugBus.emit({
+              kind: "verdict",
+              code: "echo",
+              label: "Prompt echo ignored",
+              text,
+              turnId,
+              latencyMs: transcribeMs,
+              redactable: true,
+              counters: { droppedTurns: 1 },
+            });
+            ambientRawSlotTextsRef.current.set(slotId, { text: "", playChunkEarcon: false });
+            flushAmbientDictateSlots();
+            return;
+          }
           ambientRawSlotTextsRef.current.set(slotId, {
             text,
             playChunkEarcon: Boolean(opts?.playChunkEarcon),
@@ -2265,7 +2318,8 @@ export function useVoiceMode({
           gen !== draftGenRef.current ||
           !activeSessionRef.current ||
           controller.signal.aborted ||
-          (err instanceof DOMException && err.name === "AbortError")
+          (err instanceof DOMException && err.name === "AbortError") ||
+          (err instanceof Error && err.name === "AbortError")
         ) {
           return;
         }
@@ -2273,6 +2327,13 @@ export function useVoiceMode({
         const inStandbyCheck =
           isAmbientDictateActive() && !ambientTurnLatchedRef.current && !isAmbientFollowUpActive();
         if (inStandbyCheck) {
+          debugBus.emit({
+            kind: "standby",
+            code: "standby_error",
+            label: "Standby transcribe error",
+            detail: errorObj.message.slice(0, 80),
+            turnId,
+          });
           ambientDroppedInTurnRef.current = true;
           ambientRawSlotTextsRef.current.set(slotId, { text: "", playChunkEarcon: false });
           flushAmbientDictateSlots();
@@ -2302,7 +2363,7 @@ export function useVoiceMode({
 
     segmentPromisesRef.current.set(slotId, run);
     return run;
-  }, [debugBus, flushAmbientDictateSlots, isAmbientDictateActive, isAmbientFollowUpActive, syncDraftUi, transcribeWavBlob]);
+  }, [debugBus, flushAmbientDictateSlots, getActiveAmbientWakePhrase, isAmbientDictateActive, isAmbientFollowUpActive, syncDraftUi, transcribeWavBlob]);
 
   const commitStreamingOrBatchSegment = useCallback((opts: {
     takeOptions: TakeSegmentOptions;

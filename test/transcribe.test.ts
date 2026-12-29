@@ -3,17 +3,21 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type * as TranscribeModule from "../lib/transcribe";
 import type * as DictationModule from "../lib/dictation";
+import type * as VoiceModule from "../lib/voice";
 
 const {
   DICTATION_MAX_BYTES,
   DEFAULT_TRANSCRIBE_MODEL,
   MAX_TRANSCRIBE_PROMPT_CHARS,
   TranscribeError,
+  buildWakeTranscribePrompt,
   dictationFileName,
+  isTranscribePromptEcho,
   sanitizeTranscribePrompt,
   transcribeClip,
 }: typeof TranscribeModule = await import("../lib/transcribe" + ".ts");
 const { insertTranscript, pickRecorderMimeType, formatElapsed, composerActionMode }: typeof DictationModule = await import("../lib/dictation" + ".ts");
+const { matchWakeWord }: typeof VoiceModule = await import("../lib/voice" + ".ts");
 
 type Captured = { url: string; init: RequestInit };
 
@@ -65,7 +69,7 @@ test("honors a configured model", async () => {
   assert.equal(form.get("prompt"), null);
 });
 
-test("sanitizeTranscribePrompt strips control chars, collapses whitespace, caps at 80 chars, and returns undefined when empty", () => {
+test("sanitizeTranscribePrompt strips control/zero-width/bidi chars, collapses whitespace, caps at 80 code points without splitting surrogates, and returns undefined when empty", () => {
   assert.equal(MAX_TRANSCRIBE_PROMPT_CHARS, 80);
   assert.equal(sanitizeTranscribePrompt(undefined), undefined);
   assert.equal(sanitizeTranscribePrompt(null), undefined);
@@ -73,13 +77,36 @@ test("sanitizeTranscribePrompt strips control chars, collapses whitespace, caps 
   assert.equal(sanitizeTranscribePrompt(""), undefined);
   assert.equal(sanitizeTranscribePrompt("   \n\t\r  "), undefined);
   assert.equal(sanitizeTranscribePrompt("\u0000\u0007\u001b\u007f"), undefined);
+  assert.equal(sanitizeTranscribePrompt("\u200B\u200F\u202A\u202E\u2066\u2069\uFEFF"), undefined);
   assert.equal(sanitizeTranscribePrompt("  Flint  "), "Flint");
-  assert.equal(sanitizeTranscribePrompt("Hey\u0000  Flint\n\tnow\u001b!"), "Hey Flint now!");
+  assert.equal(sanitizeTranscribePrompt("Hey\u0000  Flint\u200B\u202E\n\tnow\u001b\uFEFF!"), "Hey Flint now!");
   const longPrompt = `Flint ${"a".repeat(120)}`;
   const sanitized = sanitizeTranscribePrompt(longPrompt);
   assert.ok(sanitized);
-  assert.equal(sanitized.length, 80);
+  assert.equal(Array.from(sanitized).length, 80);
   assert.equal(sanitized, `Flint ${"a".repeat(74)}`);
+  // Surrogate pair at the 80th code point must stay intact (never produce a lone surrogate)
+  const withEmojiAtBoundary = `${"a".repeat(79)}🔥extra`;
+  const cappedEmoji = sanitizeTranscribePrompt(withEmojiAtBoundary);
+  assert.equal(cappedEmoji, `${"a".repeat(79)}🔥`);
+  assert.equal(Array.from(cappedEmoji!).length, 80);
+  assert.equal(cappedEmoji!.isWellFormed(), true);
+});
+
+test("buildWakeTranscribePrompt builds a non-wake-matching sentence and isTranscribePromptEcho catches verbatim echoes", () => {
+  assert.equal(buildWakeTranscribePrompt(null), undefined);
+  assert.equal(buildWakeTranscribePrompt("   "), undefined);
+  const flintPrompt = buildWakeTranscribePrompt("Flint");
+  assert.equal(flintPrompt, "Possible name mentioned: Flint.");
+  // Verbatim echo of the hint sentence must NEVER trigger matchWakeWord
+  assert.equal(matchWakeWord(flintPrompt!, "Flint").matched, false);
+  // Explicit echo guard catches verbatim echoes (including punctuation/case variations)
+  assert.equal(isTranscribePromptEcho("Possible name mentioned: Flint.", flintPrompt), true);
+  assert.equal(isTranscribePromptEcho("  possible name mentioned: flint  ", flintPrompt), true);
+  assert.equal(isTranscribePromptEcho("Possible name mentioned: Dr. Who.", buildWakeTranscribePrompt("Dr. Who")), true);
+  assert.equal(isTranscribePromptEcho("Okay, Flint.", flintPrompt), false);
+  assert.equal(isTranscribePromptEcho("Flint check the build", flintPrompt), false);
+  assert.equal(isTranscribePromptEcho("Possible name mentioned: Flint.", undefined), false);
 });
 
 test("transcribeClip appends sanitized prompt to FormData when provided and omits when empty", async () => {

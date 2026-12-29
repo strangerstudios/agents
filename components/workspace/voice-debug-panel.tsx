@@ -606,7 +606,7 @@ function VoiceDebugPanelInner({
                   className="flex shrink-0 min-w-0 flex-col gap-0.5 rounded-md border px-2 py-1.5"
                   style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-elevated)" }}
                 >
-                  <div className="flex min-w-0 items-center gap-1.5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
                     <span
                       className="shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wide"
                       style={{ background: badge.bg, color: badge.color }}
@@ -694,7 +694,7 @@ function VoiceDebugPanelInner({
               <div className="py-1" style={{ color: "var(--fg-text-dim)" }}>No events recorded.</div>
             ) : (
               reverseEvents.map((ev) => (
-                <div key={ev.id} className="flex min-w-0 items-baseline gap-1.5 py-0.5 leading-tight">
+                <div key={ev.id} className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5 py-0.5 leading-tight">
                   <span className="shrink-0 tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
                     {formatClockTime(ev.ts)}
                   </span>

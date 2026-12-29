@@ -2982,13 +2982,15 @@ test("M2 Hook #2: streaming 503/429 silently falls back to batch WAV with Batch 
   const submitted: string[] = [];
   let transcribeCalls = 0;
 
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     if (url.endsWith("/api/voice/realtime/session")) {
       return new Response(JSON.stringify({ error: "Not configured" }), { status: 503 });
     }
     if (url.endsWith("/api/transcribe")) {
       transcribeCalls += 1;
+      const form = init?.body as FormData | undefined;
+      assert.equal(form?.get("prompt") ?? null, null, "streaming fallback must not send wake prompt");
       return new Response(JSON.stringify({ text: "Seamless batch fallback works." }), {
         status: 200,
         headers: { "Content-Type": "application/json" },

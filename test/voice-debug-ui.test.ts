@@ -603,6 +603,13 @@ test("VoiceDebugPanel renders empty state, pausedAway banner, Standby pill, verd
     const verdictsList = verdictsSection.querySelector("ul");
     assert.ok(verdictsList, "expected Turn Verdicts list");
     assert.equal(verdictsList.classList.contains("overflow-y-auto"), true, "Verdict list should scroll cleanly");
+    const firstVerdictRow = verdictsList.querySelector("li > div");
+    assert.ok(firstVerdictRow, "expected verdict card header row");
+    assert.equal(firstVerdictRow.classList.contains("flex-wrap"), true, "Verdict row must wrap on narrow panes");
+
+    const firstEventLogRow = m.container.querySelector("details > div > div");
+    assert.ok(firstEventLogRow, "expected event log row");
+    assert.equal(firstEventLogRow.classList.contains("flex-wrap"), true, "Event log row must wrap on narrow panes");
 
     const readoutEl = [...m.container.querySelectorAll("span")].find((s) =>
       (s.textContent || "").includes("floor "),
