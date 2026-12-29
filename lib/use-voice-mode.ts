@@ -93,6 +93,7 @@ export type ComposerVoice = {
   ambientWakePhrase: string | null;
   ambientStandby: boolean;
   ambientFollowUpRemainingSec: number;
+  ambientPendingUpdatesCount: number;
   error: string | null;
   voiceThreadId: string | null;
   pausedAway: boolean;
@@ -363,10 +364,14 @@ export function useVoiceMode({
   const ambientBareWakeInTurnRef = useRef(false);
   const ambientDroppedInTurnRef = useRef(false);
   const turnWasUserInitiatedRef = useRef(false);
+  const utteranceSpeechStartedAtRef = useRef<number | null>(null);
+  const ambientSlotMetaRef = useRef<Map<number, { reservedAtMs: number; inFollowUp: boolean }>>(new Map());
   const ambientRawSlotTextsRef = useRef<Map<number, { text: string; playChunkEarcon: boolean }>>(new Map());
   const ambientLiveStandbyActiveRef = useRef(false);
-  const ambientLiveStandbyAbortRef = useRef<AbortController | null>(null);
+  const ambientLiveStandbyControllersRef = useRef<Set<AbortController>>(new Set());
   const ambientLiveConnectingRef = useRef(false);
+  const ambientLivePendingPostConnectTextsRef = useRef<string[]>([]);
+  const prevAmbientPendingUpdatesRef = useRef(0);
   const beginAmbientLiveStandbyRef = useRef<(opts?: { preserveError?: boolean }) => void>(() => {});
 
   // Live streaming WebRTC transcription refs (M2 — plugs into M1 ordered draft slots)
@@ -470,7 +475,8 @@ export function useVoiceMode({
     const tick = () => {
       const remaining = ambientFollowUpUntilRef.current - Date.now();
       if (remaining <= 0) {
-        ambientFollowUpUntilRef.current = 0;
+        // Keep ambientFollowUpUntilRef.current intact on natural expiry so in-flight Dictate slots
+        // reserved before expiry still pass M1's reservedAtMs <= ambientFollowUpUntilRef check.
         setAmbientFollowUpUntil(0);
         setAmbientFollowUpRemainingSec(0);
         return;
@@ -765,7 +771,9 @@ export function useVoiceMode({
     segmentControllersRef.current.clear();
     segmentPromisesRef.current.clear();
     segmentErrorsRef.current.clear();
+    ambientSlotMetaRef.current.clear();
     ambientRawSlotTextsRef.current.clear();
+    utteranceSpeechStartedAtRef.current = null;
     ambientTurnLatchedRef.current = false;
     ambientBareWakeInTurnRef.current = false;
     ambientDroppedInTurnRef.current = false;
@@ -892,10 +900,15 @@ export function useVoiceMode({
     suppressAutoWakeUntilIdleRef.current = false;
   }, [clearSpeechQueue, closeStreamingGate, resetDraft, stopRecorder]);
 
-  const stopAmbientLiveStandby = useCallback(() => {
+  const stopAmbientLiveStandby = useCallback((opts?: { abortInFlight?: boolean }) => {
     ambientLiveStandbyActiveRef.current = false;
-    ambientLiveStandbyAbortRef.current?.abort();
-    ambientLiveStandbyAbortRef.current = null;
+    if (opts?.abortInFlight !== false) {
+      for (const controller of ambientLiveStandbyControllersRef.current) {
+        controller.abort();
+      }
+      ambientLiveStandbyControllersRef.current.clear();
+      ambientLivePendingPostConnectTextsRef.current = [];
+    }
     stopRecorder("discard");
     workletCaptureRef.current?.setPaused(true);
   }, [stopRecorder]);
@@ -927,6 +940,8 @@ export function useVoiceMode({
     return attached;
   }, []);
 
+  const handleAmbientLiveStandbyClipRef = useRef<(clip: Blob) => Promise<void>>(async () => {});
+
   const connectLiveFromAmbientStandby = useCallback(async (opts?: { initialUserText?: string }): Promise<boolean> => {
     if (
       !activeSessionRef.current ||
@@ -943,8 +958,13 @@ export function useVoiceMode({
     const stream = streamRef.current;
     if (!threadId || !stream) return false;
 
+    const hasInitialCommand = Boolean(opts?.initialUserText?.trim());
     ambientLiveConnectingRef.current = true;
-    stopAmbientLiveStandby();
+    ambientLivePendingPostConnectTextsRef.current = [];
+    // M2: on bare wake ("Hey Flint"), keep local capture hot during the 1-2s Live connect so follow-up speech is buffered and forwarded instead of dropped.
+    if (hasInitialCommand) {
+      stopAmbientLiveStandby({ abortInFlight: false });
+    }
     openAmbientFollowUpWindow();
     let ok = false;
     try {
@@ -954,12 +974,39 @@ export function useVoiceMode({
         audioCtx: audioCtxRef.current,
         muted: false,
         initialUserText: opts?.initialUserText,
+        preserveWatermarks: true,
       });
     } finally {
       ambientLiveConnectingRef.current = false;
     }
+
+    if (ok) {
+      // Flush any in-progress worklet audio captured during a bare-wake connect before pausing local standby capture.
+      let trailingClip: Blob | null = null;
+      if (!hasInitialCommand && workletCaptureRef.current) {
+        const cap = workletCaptureRef.current.capture;
+        if (cap.isCapturing || heardSpeechRef.current) {
+          trailingClip = cap.takeSegment({
+            trimSilence: true,
+            keepIfSilent: false,
+            includeRingFallback: false,
+            keepCapturing: false,
+          });
+        }
+      }
+      stopAmbientLiveStandby({ abortInFlight: false });
+      const buffered = ambientLivePendingPostConnectTextsRef.current.splice(0).join(" ").trim();
+      if (buffered && liveVoiceRef.current.isConnected() && !pausedAwayRef.current && !mutedRef.current) {
+        liveVoiceRef.current.sendUserText(buffered);
+      }
+      if (trailingClip && trailingClip.size > 0 && liveVoiceRef.current.isConnected() && !pausedAwayRef.current && !mutedRef.current) {
+        void handleAmbientLiveStandbyClipRef.current(trailingClip);
+      }
+      return true;
+    }
+
+    ambientLivePendingPostConnectTextsRef.current = [];
     if (
-      !ok &&
       activeSessionRef.current &&
       !pausedAwayRef.current &&
       !mutedRef.current &&
@@ -968,39 +1015,57 @@ export function useVoiceMode({
       clearAmbientFollowUpWindow();
       beginAmbientLiveStandbyRef.current({ preserveError: true });
     }
-    return ok;
+    return false;
   }, [clearAmbientFollowUpWindow, isAmbientLiveActive, openAmbientFollowUpWindow, stopAmbientLiveStandby]);
 
   const handleAmbientLiveStandbyClip = useCallback(async (clip: Blob) => {
-    if (
-      !activeSessionRef.current ||
-      pausedAwayRef.current ||
-      mutedRef.current ||
-      !ambientLiveStandbyActiveRef.current ||
-      ambientLiveConnectingRef.current ||
-      liveVoiceRef.current.isConnected() ||
-      clip.size === 0
-    ) {
+    const canProcess =
+      activeSessionRef.current &&
+      !pausedAwayRef.current &&
+      !mutedRef.current &&
+      clip.size > 0 &&
+      (ambientLiveStandbyActiveRef.current || ambientLiveConnectingRef.current || liveVoiceRef.current.isConnected());
+    if (!canProcess) {
       return;
     }
 
     const controller = new AbortController();
-    ambientLiveStandbyAbortRef.current = controller;
+    ambientLiveStandbyControllersRef.current.add(controller);
     try {
       const text = await transcribeWavBlob(clip, controller.signal);
       if (
         controller.signal.aborted ||
         !activeSessionRef.current ||
         pausedAwayRef.current ||
-        mutedRef.current ||
-        !ambientLiveStandbyActiveRef.current ||
-        ambientLiveConnectingRef.current ||
-        liveVoiceRef.current.isConnected()
+        mutedRef.current
       ) {
         return;
       }
+      const trimmed = text.trim();
+      if (!trimmed) return;
+
       const wakePhrase = getActiveAmbientWakePhrase();
-      const wake = wakePhrase ? matchWakeWord(text, wakePhrase) : { matched: false, bareWake: false, strippedText: "" };
+      const wake = wakePhrase ? matchWakeWord(trimmed, wakePhrase) : { matched: false, bareWake: false, strippedText: "" };
+
+      // M2: If a clip finishes while wake-connect is in flight, buffer it to forward immediately on connect!
+      if (ambientLiveConnectingRef.current) {
+        const clean = wake.matched ? wake.strippedText : trimmed;
+        if (clean) {
+          ambientLivePendingPostConnectTextsRef.current.push(clean);
+        }
+        return;
+      }
+
+      // M2: If Live connected while this buffered clip was transcribing, forward its text straight into the Live session!
+      if (liveVoiceRef.current.isConnected()) {
+        const clean = wake.matched ? wake.strippedText : trimmed;
+        if (clean) {
+          liveVoiceRef.current.sendUserText(clean);
+        }
+        return;
+      }
+
+      if (!ambientLiveStandbyActiveRef.current) return;
       if (!wake.matched) {
         // Silently discard unaddressed room chatter in Ambient Live Standby.
         return;
@@ -1011,11 +1076,11 @@ export function useVoiceMode({
     } catch {
       // Ignore transient/aborted standby transcription errors silently without breaking standby.
     } finally {
-      if (ambientLiveStandbyAbortRef.current === controller) {
-        ambientLiveStandbyAbortRef.current = null;
-      }
+      ambientLiveStandbyControllersRef.current.delete(controller);
     }
   }, [connectLiveFromAmbientStandby, getActiveAmbientWakePhrase, transcribeWavBlob]);
+
+  handleAmbientLiveStandbyClipRef.current = handleAmbientLiveStandbyClip;
 
   const beginAmbientLiveStandby = useCallback((opts?: { preserveError?: boolean }) => {
     if (
@@ -1076,7 +1141,6 @@ export function useVoiceMode({
           pausedAwayRef.current ||
           mutedRef.current ||
           !ambientLiveStandbyActiveRef.current ||
-          ambientLiveConnectingRef.current ||
           liveVoiceRef.current.isConnected()
         ) {
           return;
@@ -1084,7 +1148,8 @@ export function useVoiceMode({
         const nowTick = Date.now();
         const analyserRms = analyser && buf ? computeRms(analyser, buf) : 0;
         const rms = Math.max(analyserRms, capture.getLatestRms());
-        const vadConfig = resolveVadConfig(prefsRef.current);
+        // M2: Never split Live standby clips on short chunk pauses — wait for full end-of-utterance silenceCommitMs.
+        const vadConfig = resolveVadConfig(prefsRef.current, { chunkPauseMs: null });
         const res = stepVad(localVadState, rms, nowTick, vadConfig);
         localVadState = res.next;
         speechCandidateRef.current = res.next.speechStartedAt !== null;
@@ -1092,20 +1157,18 @@ export function useVoiceMode({
         if (res.next.speechStartedAt === null && !res.next.speechDetected && capture.isCapturing) {
           capture.discardUtterance({ clearRing: false });
         }
-        const hasFreshSpeechAfterChunk =
-          !res.next.speechDetected || res.next.lastSpeechAt !== res.next.lastChunkedSpeechAt;
-        if (res.next.speechStartedAt !== null && !capture.isCapturing && hasFreshSpeechAfterChunk) {
+        if (res.next.speechStartedAt !== null && !capture.isCapturing) {
           capture.beginUtterance({ preRollMs: DEFAULT_PRE_ROLL_MS });
         }
         if (res.next.speechDetected && !heardSpeechRef.current) {
           setHeardSpeechState(true);
         }
 
-        if (res.shouldChunk || res.shouldCommit) {
+        if (res.shouldCommit) {
           const clip = capture.takeSegment({
             trimSilence: true,
             keepIfSilent: false,
-            includeRingFallback: res.shouldCommit,
+            includeRingFallback: true,
             keepCapturing: false,
           });
           localVadState = createVadState(nowTick);
@@ -1217,6 +1280,11 @@ export function useVoiceMode({
         const res = stepVad(localVadState, rms, Date.now(), vadConfig);
         localVadState = res.next;
         speechCandidateRef.current = res.next.speechStartedAt !== null;
+        if (res.next.speechStartedAt !== null && utteranceSpeechStartedAtRef.current === null) {
+          utteranceSpeechStartedAtRef.current = res.next.speechStartedAt;
+        } else if (res.next.speechStartedAt === null && !res.next.speechDetected) {
+          utteranceSpeechStartedAtRef.current = null;
+        }
         if (res.next.speechDetected && !heardSpeechRef.current) setHeardSpeechState(true);
         if (res.shouldCommit && recorder.state === "recording") {
           handle.stopVad();
@@ -1239,6 +1307,7 @@ export function useVoiceMode({
     if (isAmbientLiveActive()) {
       await ensureWorkletCaptureAttached(true);
       if (activeSessionRef.current && !pausedAwayRef.current && isAmbientLiveActive()) {
+        liveVoiceRef.current.seedWatermarks();
         beginAmbientLiveStandby();
       }
       return;
@@ -1877,6 +1946,8 @@ export function useVoiceMode({
       const entry = rawMap.get(slot.id);
       if (!entry) break;
       rawMap.delete(slot.id);
+      const meta = ambientSlotMetaRef.current.get(slot.id);
+      ambientSlotMetaRef.current.delete(slot.id);
       changed = true;
 
       let resolvedText = entry.text;
@@ -1885,25 +1956,37 @@ export function useVoiceMode({
       if (
         isAmbientDictateActive() &&
         !mutedRef.current &&
-        !ambientTurnLatchedRef.current &&
-        !isAmbientFollowUpActive()
+        !ambientTurnLatchedRef.current
       ) {
-        const wakePhrase = getActiveAmbientWakePhrase();
-        const wake = wakePhrase ? matchWakeWord(entry.text, wakePhrase) : { matched: false, bareWake: false, strippedText: "" };
-        if (!wake.matched) {
-          resolvedText = "";
-          playChunk = false;
-          ambientDroppedInTurnRef.current = true;
-        } else if (wake.bareWake) {
-          resolvedText = "";
-          playChunk = false;
-          ambientBareWakeInTurnRef.current = true;
-          openAmbientFollowUpWindow({ playEarcon: true });
+        // M1: Check follow-up window against slot reservation time, and latch the turn when accepted via follow-up so later chunks survive window expiry.
+        const wasInFollowUp = Boolean(
+          meta?.inFollowUp ||
+          (meta && ambientFollowUpUntilRef.current > 0 && meta.reservedAtMs <= ambientFollowUpUntilRef.current) ||
+          isAmbientFollowUpActive(),
+        );
+        if (wasInFollowUp) {
+          if (entry.text) {
+            ambientTurnLatchedRef.current = true;
+            setAmbientTurnLatched(true);
+          }
         } else {
-          ambientTurnLatchedRef.current = true;
-          setAmbientTurnLatched(true);
-          resolvedText = wake.strippedText;
-          playChunk = Boolean(wake.strippedText && entry.playChunkEarcon);
+          const wakePhrase = getActiveAmbientWakePhrase();
+          const wake = wakePhrase ? matchWakeWord(entry.text, wakePhrase) : { matched: false, bareWake: false, strippedText: "" };
+          if (!wake.matched) {
+            resolvedText = "";
+            playChunk = false;
+            ambientDroppedInTurnRef.current = true;
+          } else if (wake.bareWake) {
+            resolvedText = "";
+            playChunk = false;
+            ambientBareWakeInTurnRef.current = true;
+            openAmbientFollowUpWindow({ playEarcon: true });
+          } else {
+            ambientTurnLatchedRef.current = true;
+            setAmbientTurnLatched(true);
+            resolvedText = wake.strippedText;
+            playChunk = Boolean(wake.strippedText && entry.playChunkEarcon);
+          }
         }
       }
 
@@ -1919,7 +2002,7 @@ export function useVoiceMode({
 
   const transcribeSegmentInBackground = useCallback((
     clip: Blob,
-    opts?: { playChunkEarcon?: boolean; attachAbortRef?: boolean },
+    opts?: { playChunkEarcon?: boolean; attachAbortRef?: boolean; speechStartedAtMs?: number },
   ): Promise<void> => {
     if (!activeSessionRef.current || pausedAwayRef.current || clip.size === 0) {
       return Promise.resolve();
@@ -1928,6 +2011,14 @@ export function useVoiceMode({
     const gen = draftGenRef.current;
     const { next, slotId } = reserveDraftSlot(draftStateRef.current);
     draftStateRef.current = next;
+    const nowMs = Date.now();
+    const candidateStart = opts?.speechStartedAtMs ?? utteranceSpeechStartedAtRef.current;
+    const reservedAtMs = candidateStart !== null && candidateStart !== undefined ? Math.min(nowMs, candidateStart) : nowMs;
+    utteranceSpeechStartedAtRef.current = null;
+    ambientSlotMetaRef.current.set(slotId, {
+      reservedAtMs,
+      inFollowUp: ambientFollowUpUntilRef.current > 0 && reservedAtMs <= ambientFollowUpUntilRef.current,
+    });
     syncDraftUi();
 
     const controller = new AbortController();
@@ -2316,6 +2407,11 @@ export function useVoiceMode({
   ]);
 
   handleMaxSegmentFlushRef.current = () => {
+    // m1: Never flush Live Standby audio into Dictate draft slots; discard stale standby buffer instead.
+    if (prefsRef.current.mode === "live") {
+      workletCaptureRef.current?.capture.discardUtterance({ clearRing: false });
+      return;
+    }
     if (
       !activeSessionRef.current ||
       pausedAwayRef.current ||
@@ -2441,6 +2537,11 @@ export function useVoiceMode({
         localVadState = res.next;
         lastVoicedAtRef.current = res.next.lastSpeechAt;
         speechCandidateRef.current = res.next.speechStartedAt !== null;
+        if (res.next.speechStartedAt !== null && utteranceSpeechStartedAtRef.current === null) {
+          utteranceSpeechStartedAtRef.current = res.next.speechStartedAt;
+        } else if (res.next.speechStartedAt === null && !res.next.speechDetected) {
+          utteranceSpeechStartedAtRef.current = null;
+        }
 
         // Discard false-start transient spikes (<260ms) once stepVad drops the candidate.
         if (res.next.speechStartedAt === null && !res.next.speechDetected && capture.isCapturing) {
@@ -2609,6 +2710,11 @@ export function useVoiceMode({
         const res = stepVad(localVadState, rms, Date.now(), vadConfig);
         localVadState = res.next;
         speechCandidateRef.current = res.next.speechStartedAt !== null;
+        if (res.next.speechStartedAt !== null && utteranceSpeechStartedAtRef.current === null) {
+          utteranceSpeechStartedAtRef.current = res.next.speechStartedAt;
+        } else if (res.next.speechStartedAt === null && !res.next.speechDetected) {
+          utteranceSpeechStartedAtRef.current = null;
+        }
         if (res.next.speechDetected && !heardSpeechRef.current) setHeardSpeechState(true);
         if (res.shouldCommit && recorder.state === "recording") {
           handle.stopVad();
@@ -3134,6 +3240,7 @@ export function useVoiceMode({
           setVoiceState("listening");
           return;
         }
+        liveVoiceRef.current.seedWatermarks();
         beginAmbientLiveStandby();
         return;
       }
@@ -3620,6 +3727,23 @@ export function useVoiceMode({
     (prefs.mode === "dictate"
       ? state === "listening" && !draftPaused
       : !liveVoice.connected || state === "listening");
+  const ambientPendingUpdatesCount =
+    prefs.mode === "live" && ambientStandby && !liveVoice.connected ? liveVoice.pendingUpdatesCount : 0;
+
+  // M3: Play a soft notification chime once when waiting updates transition 0 -> >0 during Ambient Live Standby.
+  useEffect(() => {
+    const prev = prevAmbientPendingUpdatesRef.current;
+    prevAmbientPendingUpdatesRef.current = ambientPendingUpdatesCount;
+    if (
+      prev === 0 &&
+      ambientPendingUpdatesCount > 0 &&
+      activeSessionRef.current &&
+      !pausedAwayRef.current &&
+      !mutedRef.current
+    ) {
+      playVoiceEarcon(audioCtxRef.current, "chunk", { enabled: prefsRef.current.earcons });
+    }
+  }, [ambientPendingUpdatesCount]);
 
   return {
     available,
@@ -3644,6 +3768,7 @@ export function useVoiceMode({
     ambientWakePhrase,
     ambientStandby,
     ambientFollowUpRemainingSec,
+    ambientPendingUpdatesCount,
     error,
     voiceThreadId,
     pausedAway,

@@ -310,10 +310,30 @@ function VoiceOrbDockActive({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [wakeWordDraft, setWakeWordDraft] = useState(() => voice.prefs.ambientWakeWord ?? "");
   const [wakeWordFocused, setWakeWordFocused] = useState(false);
+  const wakeWordDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const draftScrollRef = useRef<HTMLDivElement | null>(null);
   const popoverVisible = settingsOpen;
   const displayedWakeWord = wakeWordFocused ? wakeWordDraft : (voice.prefs.ambientWakeWord ?? "");
+
+  useEffect(() => () => {
+    if (wakeWordDebounceRef.current !== null) {
+      clearTimeout(wakeWordDebounceRef.current);
+      wakeWordDebounceRef.current = null;
+    }
+  }, []);
+
+  const commitWakeWord = (raw: string) => {
+    if (wakeWordDebounceRef.current !== null) {
+      clearTimeout(wakeWordDebounceRef.current);
+      wakeWordDebounceRef.current = null;
+    }
+    const trimmed = raw.trim().slice(0, AMBIENT_WAKE_WORD_MAX_CHARS);
+    setWakeWordDraft(trimmed);
+    if (trimmed !== (voice.prefs.ambientWakeWord ?? "")) {
+      voice.updatePrefs({ ambientWakeWord: trimmed });
+    }
+  };
 
   useEffect(() => {
     const el = draftScrollRef.current;
@@ -797,8 +817,7 @@ function VoiceOrbDockActive({
                       className="text-[10px] font-medium underline-offset-2 transition hover:underline"
                       onClick={() => {
                         setWakeWordFocused(false);
-                        setWakeWordDraft("");
-                        voice.updatePrefs({ ambientWakeWord: "" });
+                        commitWakeWord("");
                       }}
                       style={{ color: "var(--fg-accent)" }}
                       type="button"
@@ -813,21 +832,33 @@ function VoiceOrbDockActive({
                   id="fg-ambient-wake-word"
                   maxLength={AMBIENT_WAKE_WORD_MAX_CHARS}
                   onBlur={() => {
-                    const trimmed = wakeWordDraft.trim().slice(0, AMBIENT_WAKE_WORD_MAX_CHARS);
                     setWakeWordFocused(false);
-                    setWakeWordDraft(trimmed);
-                    if (trimmed !== (voice.prefs.ambientWakeWord ?? "")) {
-                      voice.updatePrefs({ ambientWakeWord: trimmed });
-                    }
+                    commitWakeWord(wakeWordDraft);
                   }}
                   onChange={(e) => {
                     const raw = e.target.value.slice(0, AMBIENT_WAKE_WORD_MAX_CHARS);
                     setWakeWordDraft(raw);
-                    voice.updatePrefs({ ambientWakeWord: raw.trim() });
+                    // m5: Debounce commits while typing so backspacing across 3 chars doesn't trigger surprise Live reconnects.
+                    if (wakeWordDebounceRef.current !== null) {
+                      clearTimeout(wakeWordDebounceRef.current);
+                    }
+                    wakeWordDebounceRef.current = setTimeout(() => {
+                      wakeWordDebounceRef.current = null;
+                      const trimmed = raw.trim().slice(0, AMBIENT_WAKE_WORD_MAX_CHARS);
+                      if (trimmed !== (voice.prefs.ambientWakeWord ?? "")) {
+                        voice.updatePrefs({ ambientWakeWord: trimmed });
+                      }
+                    }, 500);
                   }}
                   onFocus={() => {
                     setWakeWordDraft(voice.prefs.ambientWakeWord ?? "");
                     setWakeWordFocused(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitWakeWord(wakeWordDraft);
+                    }
                   }}
                   placeholder={defaultAgentWord ? `Auto (${defaultAgentWord})` : "Enter a wake word..."}
                   style={{
@@ -1157,6 +1188,21 @@ function VoiceOrbDockActive({
                     }
                   >
                     {ambientStandby ? `Standing by — say "${wakeDisplayName}"` : `Listening · ${ambientFollowUpRemainingSec}s`}
+                  </span>
+                )}
+                {ambientStandby && isLive && (voice.ambientPendingUpdatesCount ?? 0) > 0 && (
+                  <span
+                    aria-label={`${voice.ambientPendingUpdatesCount} ${voice.ambientPendingUpdatesCount === 1 ? "update" : "updates"} waiting`}
+                    className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none"
+                    style={{
+                      background: "var(--fg-accent-subtle, var(--fg-elevated))",
+                      borderColor: "var(--fg-accent)",
+                      color: "var(--fg-accent)",
+                    }}
+                    title="Wake to hear waiting workspace updates"
+                  >
+                    {voice.ambientPendingUpdatesCount}{" "}
+                    {voice.ambientPendingUpdatesCount === 1 ? "update" : "updates"} waiting
                   </span>
                 )}
               </div>

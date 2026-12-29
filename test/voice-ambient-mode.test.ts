@@ -292,6 +292,28 @@ test("Ambient pure helpers: isAmbientAgentNameSupported, resolveAmbientWakePhras
     strippedText: "check tests",
   });
 
+  // m7: Optional leading filler words ("um", "uh", "oh", "so") before single-word wake
+  assert.deepEqual(voice.matchWakeWord("Um, Flint, check logs", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "check logs",
+  });
+  assert.deepEqual(voice.matchWakeWord("Uh Flint, what's the status?", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "what's the status?",
+  });
+  assert.deepEqual(voice.matchWakeWord("Oh, Flint! Pull up the plan", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "Pull up the plan",
+  });
+  assert.deepEqual(voice.matchWakeWord("So Flint, ready?", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "ready?",
+  });
+
   // Bare wake words
   for (const bare of ["Flint", "Hey Flint?", "Okay Flint.", "Alright, Flynt!", "Oh wait. Hey Flint!"]) {
     assert.deepEqual(voice.matchWakeWord(bare, "Flint"), {
@@ -1254,6 +1276,422 @@ test("Ambient precedence (muted, manual, pausedAway), custom wake word on short 
     await flushTicks(2);
     assert.equal(latestVoice.prefs.ambientWakeWord, "");
     assert.equal(latestVoice.ambientWakePhrase, "Flint");
+  } finally {
+    win.localStorage.clear();
+    await act(async () => { latestVoice.stop(); root.unmount(); });
+    container.remove();
+  }
+});
+
+// ─── 8. Advisor R1 M1: Dictate follow-up mid-turn cutoff (reservedAtMs + latch on follow-up) ───
+
+test("Advisor R1 M1: Dictate multi-chunk turn started inside follow-up window keeps ALL chunks even after window expires mid-sentence", async () => {
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "dictate",
+    ambientMode: true,
+    cadence: "normal",
+    earcons: false,
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+
+  const submitted: string[] = [];
+  let resolveChunk1!: (s: string) => void;
+  const transcribeQueue: Array<() => Promise<string>> = [
+    () => new Promise<string>((r) => { resolveChunk1 = r; }),
+    async () => "and restart redis if needed",
+  ];
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith("/api/transcribe")) {
+      const next = transcribeQueue.shift();
+      return Response.json({ text: next ? await next() : "" });
+    }
+    return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200 });
+  }) as typeof fetch;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        ambientFollowUpMs: 550,
+        onSubmitMessage: (t) => { submitted.push(t); },
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+
+    // Wake into 550ms follow-up window
+    await act(async () => { latestVoice.wakeAmbient(); });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientStandby, false);
+
+    // Start speaking inside window (t ~ 0..340ms < 550ms) and pauseRamble to reserve Chunk 1 while inside window!
+    fakeMicByteValue = 215;
+    await act(async () => { await new Promise((r) => setTimeout(r, 340)); });
+    fakeMicByteValue = 128;
+    await act(async () => { latestVoice.pauseRamble(); });
+    await act(async () => { latestVoice.resumeRamble(); });
+
+    // Wait past the 550ms follow-up window expiry (total ~640ms > 550ms) BEFORE Chunk 1 finishes and BEFORE Chunk 2 commits!
+    await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientFollowUpRemainingSec, 0, "follow-up window must have expired mid-turn");
+
+    // Commit Chunk 2 AFTER window expiry (no wake word on either chunk!), then resolve Chunk 1!
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(3);
+    await act(async () => { resolveChunk1("check the staging server logs"); });
+    await flushTicks(6);
+
+    assert.deepEqual(
+      submitted,
+      ["check the staging server logs and restart redis if needed"],
+      "M1: both chunks must be preserved and submitted intact when turn started inside follow-up window",
+    );
+  } finally {
+    fakeMicByteValue = 128;
+    win.localStorage.clear();
+    await act(async () => { latestVoice.stop(); root.unmount(); });
+    container.remove();
+  }
+});
+
+// ─── 9. Advisor R1 M2: Live standby keeps "Hey Flint [pause] command" intact & buffers speech during bare-wake connect ───
+
+test("Advisor R1 M2: Live standby does not split on chunkPauseMs and forwards speech arriving while bare-wake Live connect is in flight", async () => {
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "live",
+    ambientMode: true,
+    cadence: "normal",
+    earcons: false,
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+  activeRecorders.length = 0;
+
+  // Verify VAD config for Live standby disables mid-turn chunking (so "Hey Flint [1.2s pause] check logs" stays 1 clip)
+  const standbyVadCfg = voice.resolveVadConfig({ cadence: "normal" }, { chunkPauseMs: null });
+  let vad = voice.createVadState(0);
+  vad = voice.stepVad(vad, 0.2, 0, standbyVadCfg).next;
+  vad = voice.stepVad(vad, 0.2, 350, standbyVadCfg).next; // speechDetected = true
+  // 1.3s pause (> normal chunkPauseMs 1200ms, < silenceCommitMs 2200ms) must NOT chunk or commit!
+  const midPause = voice.stepVad(vad, 0.002, 1650, standbyVadCfg);
+  assert.equal(midPause.shouldChunk, false, "Live standby must not split on short chunk pause");
+  assert.equal(midPause.shouldCommit, false, "Live standby must wait for full silenceCommitMs");
+  // User resumes speaking ("check logs") and then pauses for full 2.2s -> commits as one intact clip!
+  vad = voice.stepVad(midPause.next, 0.2, 1800, standbyVadCfg).next;
+  const endSilence = voice.stepVad(vad, 0.002, 4050, standbyVadCfg);
+  assert.equal(endSilence.shouldCommit, true);
+
+  // Now verify mounted bare-wake connect buffering: Clip 1 = "Hey Flint" starts slow Live connect; Clip 2 = "what's on my calendar?" arrives while connect is in flight -> forwarded via input_text + response.create once connected!
+  let resolveLiveConnect!: () => void;
+  let activeClient!: { sent: Array<Record<string, unknown>>; emitEvent: (ev: Record<string, unknown>) => void };
+  const transcribeQueue = ["Hey Flint", "what's on my calendar?"];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/transcribe")) {
+      return Response.json({ text: transcribeQueue.shift() ?? "" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
+      return Response.json({ sdp: "v=0\r\n", callId: "rtc_m2_buf", model: "gpt-realtime-2.1-mini", voice: "marin" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "DELETE") {
+      return Response.json({ ok: true });
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  }) as typeof fetch;
+
+  const liveConnectWebRtc: Parameters<typeof useVoiceMode>[0]["liveConnectWebRtc"] = async (opts) => {
+    await new Promise<void>((r) => { resolveLiveConnect = r; });
+    const ans = await opts.sdpExchange("v=0\r\n", new AbortController().signal);
+    const sent: Array<Record<string, unknown>> = [];
+    activeClient = { sent, emitEvent: (ev) => opts.onEvent?.(ev) };
+    return {
+      send: (ev) => { sent.push(ev); return true; },
+      setTrack: async () => {},
+      close: () => {},
+      getState: () => "connected",
+      callId: ans.callId ?? null,
+      maxDurationMs: 900_000,
+    };
+  };
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        liveConnectWebRtc,
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+
+    // Clip 1 ("Hey Flint") triggers bare-wake Live connect (still in flight)
+    const rec1 = activeRecorders[activeRecorders.length - 1];
+    assert.ok(rec1 && rec1.state === "recording");
+    await act(async () => { rec1.stop(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.state, "connecting");
+
+    // While Live connect is still in flight, Clip 2 ("what's on my calendar?") commits!
+    const rec2 = activeRecorders[activeRecorders.length - 1];
+    assert.ok(rec2 && rec2.state === "recording", "bare-wake connect must keep local capture active to buffer follow-up speech");
+    await act(async () => { rec2.stop(); });
+    await flushTicks(4);
+
+    // Now finish Live WebRTC connect -> buffered text is immediately injected via conversation.item.create + response.create!
+    await act(async () => { resolveLiveConnect(); });
+    await flushTicks(6);
+
+    assert.equal(latestVoice.liveConnected, true);
+    const createItem = activeClient.sent.find((e) => e.type === "conversation.item.create");
+    assert.deepEqual(createItem, {
+      type: "conversation.item.create",
+      item: {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "what's on my calendar?" }],
+      },
+    });
+    assert.equal(activeClient.sent.filter((e) => e.type === "response.create").length, 1);
+  } finally {
+    win.localStorage.clear();
+    await act(async () => { latestVoice.stop(); root.unmount(); });
+    container.remove();
+  }
+});
+
+// ─── 10. Advisor R1 M3 + m2 + m6: Live standby pending updates preserved & delivered on wake, m2 active-reply stop + brain reply refresh, m6 mid-connect pausedAway gate ───
+
+test("Advisor R1 M3, m2, m6: updates arriving during Live Standby are counted, chimed once, and injected on wake; stop works over long replies; pausedAway mid-connect gates immediately", async () => {
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "live",
+    ambientMode: true,
+    cadence: "normal",
+    earcons: true,
+  }));
+  fakeMicTrack.enabled = true;
+  earconStartCount = 0;
+
+  let activeClient!: {
+    sent: Array<Record<string, unknown>>;
+    trackHistory: Array<MediaStreamTrack | null>;
+    emitEvent: (ev: Record<string, unknown>) => void;
+  };
+  let holdConnect = false;
+  let releaseConnect!: () => void;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
+      return Response.json({ sdp: "v=0\r\n", callId: "rtc_m3", model: "gpt-realtime-2.1-mini", voice: "marin" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "DELETE") {
+      return Response.json({ ok: true });
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  }) as typeof fetch;
+
+  const liveConnectWebRtc: Parameters<typeof useVoiceMode>[0]["liveConnectWebRtc"] = async (opts) => {
+    if (holdConnect) {
+      await new Promise<void>((r) => { releaseConnect = r; });
+    }
+    const ans = await opts.sdpExchange("v=0\r\n", new AbortController().signal);
+    const sent: Array<Record<string, unknown>> = [];
+    const trackHistory: Array<MediaStreamTrack | null> = [];
+    activeClient = { sent, trackHistory, emitEvent: (ev) => opts.onEvent?.(ev) };
+    return {
+      send: (ev) => { sent.push(ev); return true; },
+      setTrack: async (t) => { trackHistory.push(t); },
+      close: () => {},
+      getState: () => "connected",
+      callId: ans.callId ?? null,
+      maxDurationMs: 900_000,
+    };
+  };
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  const renderM3 = async (opts: {
+    threadId?: string;
+    assistantMessages: VoiceAssistantMessage[];
+    isChatActive?: boolean;
+  }) => {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        threadId: opts.threadId ?? "t_m3",
+        agentName: "Flint",
+        assistantMessages: opts.assistantMessages,
+        isChatActive: opts.isChatActive ?? false,
+        ambientFollowUpMs: 90,
+        renderDock: true,
+        liveConnectWebRtc,
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+  };
+
+  try {
+    // Existing pre-start history should NOT count as a waiting update!
+    await renderM3({ assistantMessages: [{ id: "old_1", text: "Earlier conversation." }] });
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.ambientStandby, true);
+    assert.equal(latestVoice.ambientPendingUpdatesCount, 0);
+
+    // Worker/orchestrator update arrives while in Live Standby -> counted, dock shows badge, soft earcon plays once!
+    const earconsBeforeUpdate = earconStartCount;
+    await renderM3({
+      assistantMessages: [
+        { id: "old_1", text: "Earlier conversation." },
+        { id: "w_1", text: "Worker finished deploying staging." },
+      ],
+    });
+    await flushTicks(3);
+    assert.equal(latestVoice.ambientPendingUpdatesCount, 1);
+    assert.ok(container.textContent?.includes("1 update waiting"), "Dock must show waiting update badge");
+    assert.equal(earconStartCount, earconsBeforeUpdate + 1, "soft notification earcon must play once on 0 -> >0");
+
+    // Second update arrives -> count increments to 2, NO duplicate earcon!
+    await renderM3({
+      assistantMessages: [
+        { id: "old_1", text: "Earlier conversation." },
+        { id: "w_1", text: "Worker finished deploying staging." },
+        { id: "w_2", text: "PR checks are green." },
+      ],
+    });
+    await flushTicks(3);
+    assert.equal(latestVoice.ambientPendingUpdatesCount, 2);
+    assert.ok(container.textContent?.includes("2 updates waiting"));
+    assert.equal(earconStartCount, earconsBeforeUpdate + 1, "subsequent waiting updates must not chime again");
+
+    // Wake Live -> preserveWatermarks keeps watermarks and injects waiting updates immediately on connect!
+    await act(async () => { latestVoice.wakeAmbient(); });
+    await flushTicks(6);
+    assert.equal(latestVoice.liveConnected, true);
+    assert.equal(latestVoice.ambientPendingUpdatesCount, 0);
+    const bgItem = activeClient.sent.find(
+      (e) =>
+        e.type === "conversation.item.create" &&
+        JSON.stringify(e).includes("Worker finished deploying staging."),
+    );
+    assert.ok(bgItem, "M3: updates arriving during Live Standby must NOT be erased on wake and must be injected");
+
+    // Finish background response & let follow-up expire, then test m2: "stop" over an active long reply works even after 20s window expired!
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.done", response: { id: "r_bg" } });
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientStandby, true, "follow-up expired before long reply");
+
+    activeClient.sent.length = 0;
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.created", response: { id: "r_long" } });
+      activeClient.emitEvent({ type: "response.output_item.added", item: { type: "message", id: "item_long" } });
+      activeClient.emitEvent({ type: "output_audio_buffer.started", item_id: "item_long" });
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "item_stop" });
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "item_stop",
+        transcript: "stop",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    assert.equal(activeClient.sent.some((e) => e.type === "response.cancel"), true, "m2: 'stop' over active reply must work even when follow-up expired");
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.done", response: { id: "r_long" } });
+      activeClient.emitEvent({ type: "response.done", response: { id: "r_after_stop" } });
+    });
+
+    // m2 (second half): voice-initiated send_to_brain background reply refreshes follow-up window when it finishes speaking!
+    await act(async () => {
+      activeClient.emitEvent({
+        type: "response.function_call_arguments.done",
+        call_id: "call_brain_m2",
+        name: "send_to_brain",
+        arguments: JSON.stringify({ request: "Check the database status" }),
+      });
+    });
+    await flushTicks(4);
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.done", response: { id: "r_tool_out" } });
+    });
+    // Wait past 90ms follow-up window so it expires while brain is working
+    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // Brain reply lands -> background_update with userInitiated: true -> finishes speaking -> refreshes follow-up window!
+    await renderM3({
+      assistantMessages: [
+        { id: "old_1", text: "Earlier conversation." },
+        { id: "w_1", text: "Worker finished deploying staging." },
+        { id: "w_2", text: "PR checks are green." },
+        { id: "brain_1", text: "Database is healthy with 0 slow queries." },
+      ],
+    });
+    await flushTicks(3);
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.created", response: { id: "r_brain_reply" } });
+      activeClient.emitEvent({ type: "output_audio_buffer.started", item_id: "item_br" });
+      activeClient.emitEvent({ type: "response.done", response: { id: "r_brain_reply" } });
+      activeClient.emitEvent({ type: "output_audio_buffer.stopped" });
+    });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientStandby, false, "m2: voice-initiated send_to_brain reply must refresh ambient follow-up window");
+
+    // m6: Navigating away (pausedAway) mid-connect must immediately gate the track once connect resolves!
+    await act(async () => { latestVoice.stop(); });
+    await flushTicks(2);
+    holdConnect = true;
+    await act(async () => { latestVoice.updatePrefs({ ambientMode: false }); });
+    await flushTicks(2);
+    let startPromise!: Promise<void>;
+    await act(async () => {
+      startPromise = latestVoice.start();
+    });
+    await flushTicks(3);
+    // Navigate away while connect() is still in flight
+    await renderM3({ threadId: "t_other_away", assistantMessages: [] });
+    await flushTicks(2);
+    await act(async () => {
+      releaseConnect();
+      await startPromise;
+    });
+    await flushTicks(4);
+    assert.equal(latestVoice.pausedAway, true);
+    assert.equal(
+      activeClient.trackHistory.includes(null),
+      true,
+      "m6: navigating away mid-connect must immediately call setTrack(null) to gate outbound audio",
+    );
   } finally {
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
