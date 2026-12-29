@@ -34,24 +34,7 @@ import {
   maxMediaBundleBytes,
   writeBundleFile,
 } from "@/lib/published-artifacts-storage";
-
-function serialize(row: DbPublishedArtifact) {
-  return {
-    shortCode: row.short_code,
-    url: `/artifacts/${row.short_code}`,
-    title: row.title,
-    rootPath: row.root_path,
-    fileCount: row.file_count,
-    totalBytes: row.total_bytes,
-    visibility: row.visibility,
-    sourceArtifactId: row.source_artifact_id,
-    sourceThreadId: row.source_thread_id,
-    createdBy: row.created_by,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    viewCount: row.view_count,
-  };
-}
+import { serializePublishedArtifact } from "@/lib/published-artifact-json";
 
 export async function GET(
   request: Request,
@@ -73,7 +56,7 @@ export async function GET(
 
   const url = new URL(request.url);
   const includeFiles = url.searchParams.get("files") === "1";
-  const body: Record<string, unknown> = serialize(row);
+  const body: Record<string, unknown> = serializePublishedArtifact(row);
   if (includeFiles) body.files = listBundleFiles(code);
   return Response.json(body);
 }
@@ -162,7 +145,7 @@ async function patchBundle(
       totalBytes: result.totalBytes,
       visibility: nextVisibility,
     });
-    return Response.json(serialize(updated!));
+    return Response.json(serializePublishedArtifact(updated!));
   }
 
   // ─── JSON: metadata-only edits, per-file swaps, or republish ────────
@@ -209,7 +192,7 @@ async function patchBundle(
       totalBytes: result.totalBytes,
       ...(nextVisibility ? { visibility: nextVisibility } : {}),
     });
-    return Response.json(serialize(updated!));
+    return Response.json(serializePublishedArtifact(updated!));
   }
 
   // (b) Per-file swap: { paths: { "foo.html": "new content" } }
@@ -256,7 +239,7 @@ async function patchBundle(
       totalBytes,
       visibility: nextVisibility,
     });
-    return Response.json(serialize(updated!));
+    return Response.json(serializePublishedArtifact(updated!));
   }
 
   // (c) Metadata-only edit (title / rootPath / visibility).
@@ -293,7 +276,7 @@ async function patchBundle(
     ...patch,
     totalBytes,
   });
-  return Response.json(serialize(updated!));
+  return Response.json(serializePublishedArtifact(updated!));
 }
 
 export async function DELETE(

@@ -25,7 +25,7 @@ const CACHE_MS = 5000;
 const cache = new Map<string, { at: number; dirs: Promise<string[]> }>();
 
 /** SQLite "YYYY-MM-DD HH:MM:SS" (UTC) or ISO → ms; 0 when missing or unparseable (sorts last, matches nothing). */
-function stampMs(stamp: string | null | undefined): number {
+export function stampMs(stamp: string | null | undefined): number {
   if (!stamp) return 0;
   const iso = /[zZ]|[+-]\d\d:?\d\d$/.test(stamp) ? stamp : `${stamp.replace(" ", "T")}Z`;
   const ms = Date.parse(iso);

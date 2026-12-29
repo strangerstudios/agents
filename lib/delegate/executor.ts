@@ -20,7 +20,7 @@
  */
 import { generateText, stepCountIs } from "ai";
 import { getLanguageModel } from "@/lib/providers";
-import { getModel, getAutoTierModel, type AutoTier } from "@/lib/models";
+import { getModel, getAutoTierModel, shouldSendTemperature, type AutoTier } from "@/lib/models";
 import { getToolsForGroups, type ToolResolveContext } from "@/lib/tools";
 import { applyFilters } from "@/lib/plugins/hooks";
 import {
@@ -200,7 +200,7 @@ export async function runDelegate(
         }
         return {};
       },
-      ...(shouldSendTemperature(modelId) && { temperature: 0.4 }),
+      ...(shouldSendTemperature(modelId, getModel(modelId).provider) && { temperature: 0.4 }),
       maxOutputTokens: limits.maxTokens,
     });
 
@@ -261,11 +261,4 @@ function resolveWorkerTools(
   delete tools.delegate;
   readOnlyMemory(tools);
   return tools;
-}
-
-/** Mirror the chat route's rule: anthropic + Moonshot fixed-sampling models don't take temperature. */
-function shouldSendTemperature(modelId: string): boolean {
-  if (getModel(modelId).provider === "anthropic") return false;
-  const id = modelId.toLowerCase();
-  return !id.includes("kimi-k2.7-code") && !/kimi-k3(?!\d)/.test(id);
 }

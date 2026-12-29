@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { register } from "node:module";
 import type { ClaudeSubQuota } from "../lib/admin-usage.ts";
 
-register("../scripts/test-ts-loader.mjs", import.meta.url);
+register("./fixtures/tsx-loader.mjs", import.meta.url);
 const tmp = mkdtempSync(join(tmpdir(), "claude-quota-resilience-"));
 process.env.DATA_DIR = tmp;
 process.env.STRANGER_AGENTS_FEATURES = "sessions.claude_account,dashboard.usage_spend";

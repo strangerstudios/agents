@@ -13,7 +13,6 @@ import {
   listPublishedArtifacts,
   getPublishedArtifactBySource,
   updatePublishedArtifact,
-  type DbPublishedArtifact,
   type PublishedVisibility,
 } from "@/lib/db";
 import { getApiSession, type ApiSession } from "@/lib/api-auth";
@@ -28,26 +27,9 @@ import {
   isSafeRelativePath,
   MAX_BUNDLE_BYTES,
 } from "@/lib/published-artifacts-storage";
+import { serializePublishedArtifact } from "@/lib/published-artifact-json";
 import { sanitizeArtifact } from "@/lib/artifact-sanitize";
 import { autoLinkFromRequest } from "@/lib/published-links";
-
-function serialize(row: DbPublishedArtifact) {
-  return {
-    shortCode: row.short_code,
-    url: `/artifacts/${row.short_code}`,
-    title: row.title,
-    rootPath: row.root_path,
-    fileCount: row.file_count,
-    totalBytes: row.total_bytes,
-    visibility: row.visibility,
-    sourceArtifactId: row.source_artifact_id,
-    sourceThreadId: row.source_thread_id,
-    createdBy: row.created_by,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    viewCount: row.view_count,
-  };
-}
 
 export async function GET(request: Request) {
   const session = await getApiSession(request, { scope: PUBLISH_ARTIFACTS_SCOPE });
@@ -61,7 +43,7 @@ export async function GET(request: Request) {
     if (scoped && row && row.created_by !== session.userId) {
       return Response.json([]);
     }
-    return Response.json(row ? [serialize(row)] : []);
+    return Response.json(row ? [serializePublishedArtifact(row)] : []);
   }
   const q = url.searchParams.get("q") ?? undefined;
   const visibilityParam = url.searchParams.get("visibility");
@@ -86,7 +68,7 @@ export async function GET(request: Request) {
     offset,
     ...(scoped ? { createdBy: session.userId } : {}),
   });
-  return Response.json(rows.map(serialize));
+  return Response.json(rows.map(serializePublishedArtifact));
 }
 
 type FileInput = { path: string; content: Buffer | string };
@@ -264,7 +246,7 @@ async function createBundle(request: Request, session: ApiSession): Promise<Resp
             { status: 409 },
           );
         }
-        return Response.json(serialize(existing), { status: 200 });
+        return Response.json(serializePublishedArtifact(existing), { status: 200 });
       }
     }
 
@@ -294,7 +276,7 @@ async function createBundle(request: Request, session: ApiSession): Promise<Resp
           { status: 409 },
         );
       }
-      return Response.json(serialize(existing), { status: 200 });
+      return Response.json(serializePublishedArtifact(existing), { status: 200 });
     }
     const sanitized = sanitizeArtifact(a.content ?? "", a.path, a.content_type);
     return await persistNewBundle({
@@ -365,7 +347,7 @@ async function persistNewBundle(input: {
       fileCount: result.fileCount,
       totalBytes: result.totalBytes,
     });
-    return Response.json(serialize(updated!), { status: 201 });
+    return Response.json(serializePublishedArtifact(updated!), { status: 201 });
   } catch (err) {
     // Roll back the DB row so the index doesn't show a phantom bundle.
     const { deletePublishedArtifact } = await import("@/lib/db");

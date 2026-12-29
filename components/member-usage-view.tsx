@@ -2,59 +2,13 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
-  MemberAppUsageSummary,
   MemberClaudeQuota,
   MemberSharedQuotaCard,
   MemberUsageSnapshot,
   PaceLevel,
   RelativePoolSeries,
 } from "@/lib/member-usage";
-
-function compactTokens(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return "0";
-  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(Math.round(n));
-}
-
-function formatReset(iso: string | null | undefined): { text: string; title: string } {
-  if (!iso) return { text: "resets —", title: "" };
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return { text: "resets —", title: "" };
-  const exact = new Date(ts).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-  const sec = Math.floor((ts - Date.now()) / 1000);
-  if (sec <= 0) return { text: "resets soon", title: exact };
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  if (d > 0) return { text: `resets in ${d}d ${h}h`, title: exact };
-  if (h > 0) return { text: `resets in ${h}h ${m}m`, title: exact };
-  return { text: `resets in ${Math.max(1, m)}m`, title: exact };
-}
-
-function meterColor(pct: number | null | undefined, fallback = "#10b981"): string {
-  if (pct === null || pct === undefined) return fallback;
-  if (pct > 85) return "#ef4444";
-  if (pct >= 60) return "#f59e0b";
-  return "#10b981";
-}
-
-function shortDayLabel(isoDay: string, compact: boolean): string {
-  const dt = new Date(`${isoDay}T12:00:00Z`);
-  if (Number.isNaN(dt.getTime())) return isoDay.slice(5);
-  return compact
-    ? dt.toLocaleDateString([], { weekday: "short", timeZone: "UTC" })
-    : dt.toLocaleDateString([], { month: "short", day: "numeric", timeZone: "UTC" });
-}
-
-function relativeAge(iso: string | null | undefined): string {
-  if (!iso) return "";
-  const diffMin = Math.floor((Date.now() - Date.parse(iso)) / 60000);
-  if (!Number.isFinite(diffMin) || diffMin < 1) return "just now";
-  if (diffMin < 60) return `${diffMin}m ago`;
-  return `${Math.floor(diffMin / 60)}h ago`;
-}
+import { AppUsageTable, compactTokens, formatReset, meterColor, relativeAge, shortDayLabel, totalUsageTokens } from "@/components/usage-shared";
 
 const PACE_STYLE: Record<PaceLevel, { label: string; color: string }> = {
   quiet: { label: "Quiet", color: "#10b981" },
@@ -311,7 +265,6 @@ function MyActivityTab({
   myActivity: MemberUsageSnapshot["myActivity"];
   onPeriodChange: (period: 1 | 7 | 30) => void;
 }) {
-  const totalOf = (r: MemberAppUsageSummary) => r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens;
   const maxDailyTokens = Math.max(1, ...myActivity.daily.tokens);
   const hasDailyBars = myActivity.periodDays > 1 && myActivity.daily.tokens.some((t) => t > 0);
 
@@ -320,7 +273,7 @@ function MyActivityTab({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="text-2xl font-semibold" style={{ color: "var(--fg-text)" }}>
-            {totalOf(myActivity.totals).toLocaleString()}
+            {totalUsageTokens(myActivity.totals).toLocaleString()}
           </div>
           <div className="mt-1 text-xs" style={{ color: "var(--fg-text-muted)" }}>
             {myActivity.totals.calls.toLocaleString()} in-app measured responses
@@ -369,50 +322,7 @@ function MyActivityTab({
         </div>
       )}
 
-      <div className="overflow-x-auto rounded-lg border" style={{ borderColor: "var(--fg-elevated-border)" }}>
-        <table className="min-w-[680px] w-full border-collapse text-xs">
-          <thead style={{ background: "var(--fg-elevated)", color: "var(--fg-text-dim)" }}>
-            <tr>
-              <th className="px-3 py-2 text-left font-medium">Model</th>
-              <th className="px-3 py-2 text-right font-medium">Calls</th>
-              <th className="px-3 py-2 text-right font-medium">Input</th>
-              <th className="px-3 py-2 text-right font-medium">Output</th>
-              <th className="px-3 py-2 text-right font-medium">Cache In</th>
-              <th className="px-3 py-2 text-right font-medium">Cache Write</th>
-              <th className="px-3 py-2 text-right font-medium">Total</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr className="border-t font-semibold" style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-panel)", color: "var(--fg-text)" }}>
-              <td className="px-3 py-2">Total</td>
-              <td className="px-3 py-2 text-right font-mono">{myActivity.totals.calls.toLocaleString()}</td>
-              <td className="px-3 py-2 text-right font-mono">{myActivity.totals.inputTokens.toLocaleString()}</td>
-              <td className="px-3 py-2 text-right font-mono">{myActivity.totals.outputTokens.toLocaleString()}</td>
-              <td className="px-3 py-2 text-right font-mono">{myActivity.totals.cacheReadTokens.toLocaleString()}</td>
-              <td className="px-3 py-2 text-right font-mono">{myActivity.totals.cacheWriteTokens.toLocaleString()}</td>
-              <td className="px-3 py-2 text-right font-mono">{totalOf(myActivity.totals).toLocaleString()}</td>
-            </tr>
-            {myActivity.byModel.map((row) => (
-              <tr key={row.model} className="border-t" style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" }}>
-                <td className="px-3 py-2 font-medium" style={{ color: "var(--fg-text)" }}>{row.model}</td>
-                <td className="px-3 py-2 text-right font-mono">{row.calls.toLocaleString()}</td>
-                <td className="px-3 py-2 text-right font-mono">{row.inputTokens.toLocaleString()}</td>
-                <td className="px-3 py-2 text-right font-mono">{row.outputTokens.toLocaleString()}</td>
-                <td className="px-3 py-2 text-right font-mono">{row.cacheReadTokens.toLocaleString()}</td>
-                <td className="px-3 py-2 text-right font-mono">{row.cacheWriteTokens.toLocaleString()}</td>
-                <td className="px-3 py-2 text-right font-mono">{totalOf(row).toLocaleString()}</td>
-              </tr>
-            ))}
-            {myActivity.byModel.length === 0 && (
-              <tr>
-                <td className="px-3 py-4 text-center" colSpan={7} style={{ color: "var(--fg-text-dim)" }}>
-                  No in-app model usage recorded in this period.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+      <AppUsageTable totals={myActivity.totals} rows={myActivity.byModel} />
     </div>
   );
 }

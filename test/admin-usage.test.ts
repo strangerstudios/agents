@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { register } from "node:module";
 
-register("../scripts/test-ts-loader.mjs", import.meta.url);
+register("./fixtures/tsx-loader.mjs", import.meta.url);
 
 const tmp = mkdtempSync(join(tmpdir(), "admin-usage-test-"));
 process.env.DATA_DIR = join(tmp, "data");

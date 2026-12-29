@@ -8,7 +8,7 @@
 import { existsSync } from "node:fs";
 import { getDb, getPublishedArtifact } from "@/lib/db";
 import { listLinkedPublished } from "@/lib/published-links";
-import { workspaceRelative } from "@/lib/project-focus";
+import { stampMs, workspaceRelative } from "@/lib/project-focus";
 import { sessionActivityFiles } from "@/lib/sessions/edited-files";
 import {
   extractMentionedArtifactCodes,
@@ -28,13 +28,6 @@ const MESSAGE_SCAN_LIMIT = 30;
 const CACHE_MS = 3000;
 
 const cache = new Map<string, { at: number; result: Promise<SmartFilesPayload> }>();
-
-function stampMs(stamp: string | null | undefined): number {
-  if (!stamp) return 0;
-  const iso = /[zZ]|[+-]\d\d:?\d\d$/.test(stamp) ? stamp : `${stamp.replace(" ", "T")}Z`;
-  const ms = Date.parse(iso);
-  return Number.isFinite(ms) ? ms : 0;
-}
 
 async function computeSmartFiles(
   ws: DbWorkspace,

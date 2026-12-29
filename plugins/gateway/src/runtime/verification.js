@@ -3,6 +3,7 @@ import { generateText } from "ai";
 import { getLanguageModel } from "../providers/language-model.js";
 import { AUTO_CLASSIFIER_MODEL_ID } from "../providers/catalog.js";
 import { loadPromptSources } from "./prompt-loader.js";
+import { withTimeout } from "./with-timeout.js";
 
 // Claims verification pass.
 //
@@ -232,15 +233,6 @@ Review the draft against the rules. Claims grounded in the evidence above are fi
 
 function emptyVerdict(error = null) {
   return { claims_checked: 0, issues: [], needs_regen: false, ...(error ? { error } : {}) };
-}
-
-function withTimeout(promise, timeoutMs, message) {
-  let timeoutId;
-  const timeout = new Promise((_, reject) => {
-    timeoutId = setTimeout(() => reject(new Error(message)), timeoutMs);
-  });
-  promise.catch(() => {});
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timeoutId));
 }
 
 export function parseVerifierVerdict(raw) {

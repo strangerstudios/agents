@@ -15,7 +15,7 @@ import { getFolders } from "@/lib/context";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildSystemPrompt, type SystemSection } from "@/lib/system-prompt";
-import { getModel, getChatModels, fetchAutohubModels, getAutoTierModel, getDefaultReasoningLevel, type ReasoningLevel } from "@/lib/models";
+import { getModel, getChatModels, fetchAutohubModels, getAutoTierModel, getDefaultReasoningLevel, shouldSendTemperature, type ReasoningLevel } from "@/lib/models";
 import { appConfig } from "@/config/app";
 import { buildReasoningProviderOptions } from "@/lib/reasoning-options";
 import { isFeatureEnabled } from "@/lib/features";
@@ -134,13 +134,6 @@ function formatError(error: unknown): Record<string, unknown> {
   }
 
   return { value: error };
-}
-
-function shouldSendTemperature(modelId: string, provider: string): boolean {
-  if (provider === "anthropic") return false;
-  const id = modelId.toLowerCase();
-  // Moonshot K3 / K2.7 Code reject custom temperature on OpenRouter.
-  return !id.includes("kimi-k2.7-code") && !/kimi-k3(?!\d)/.test(id);
 }
 
 // Read an image thumbnail as a Uint8Array for vision (AI SDK requires buffer, not data: URLs)

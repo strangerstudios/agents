@@ -6,6 +6,7 @@ import { generateText } from "ai";
 import { getLanguageModel } from "../providers/language-model.js";
 import { AUTO_CLASSIFIER_MODEL_ID } from "../providers/catalog.js";
 import { loadPromptSources } from "./prompt-loader.js";
+import { withTimeout } from "./with-timeout.js";
 
 // Pluggable post-draft review pass pipeline (issue #273).
 //
@@ -19,15 +20,6 @@ import { loadPromptSources } from "./prompt-loader.js";
 
 const VERDICT_MAX_OUTPUT_TOKENS = 800;
 const MEMORY_SNIPPET_LIMIT = 4000;
-
-function withTimeout(promise, timeoutMs, message) {
-  let timeoutId;
-  const timeout = new Promise((_, reject) => {
-    timeoutId = setTimeout(() => reject(new Error(message)), timeoutMs);
-  });
-  promise.catch(() => {});
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timeoutId));
-}
 
 function emptyVerdict(error = null) {
   return { issues: [], needs_regen: false, note: "", ...(error ? { error } : {}) };

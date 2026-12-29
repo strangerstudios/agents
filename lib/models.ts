@@ -330,3 +330,11 @@ export async function fetchAutohubModels(baseUrl: string, apiKey?: string): Prom
     return getAvailableModels();
   }
 }
+
+/** False for Anthropic and Moonshot fixed-sampling models, which reject a custom temperature. */
+export function shouldSendTemperature(modelId: string, provider: string): boolean {
+  if (provider === "anthropic") return false;
+  const id = modelId.toLowerCase();
+  // Moonshot K3 / K2.7 Code reject custom temperature on OpenRouter.
+  return !id.includes("kimi-k2.7-code") && !/kimi-k3(?!\d)/.test(id);
+}

@@ -1,6 +1,9 @@
-import { createHash } from "node:crypto";
 import { isOutsideAllowedDomains, parseAllowedDomains } from "@/lib/access-policy";
 import { isFeatureEnabled } from "@/lib/features";
+import {
+  GOOGLE_OAUTH_ENDPOINTS, createGoogleConnection, fakeOAuthEndpoints, loopbackFakeBase, parseAccessGroups,
+  type GoogleOAuthEndpoints,
+} from "@/lib/google-connection";
 import { addFilter } from "@/lib/plugins/hooks";
 import type { PluginSessionRequest, PluginUserSecretForm, StrangerAgentsPlugin } from "@/lib/plugins/types";
 
@@ -16,13 +19,10 @@ import type { PluginSessionRequest, PluginUserSecretForm, StrangerAgentsPlugin }
 
 type Values = Record<string, string>;
 
-export type GoogleEndpoints = { auth: string; token: string; revoke: string; userinfo: string; docs: string; drive: string; driveUpload: string };
+export type GoogleEndpoints = GoogleOAuthEndpoints & { docs: string; drive: string; driveUpload: string };
 
 const GOOGLE: GoogleEndpoints = {
-  auth: "https://accounts.google.com/o/oauth2/v2/auth",
-  token: "https://oauth2.googleapis.com/token",
-  revoke: "https://oauth2.googleapis.com/revoke",
-  userinfo: "https://openidconnect.googleapis.com/v1/userinfo",
+  ...GOOGLE_OAUTH_ENDPOINTS,
   docs: "https://docs.googleapis.com/v1",
   drive: "https://www.googleapis.com/drive/v3",
   driveUpload: "https://www.googleapis.com/upload/drive/v3",
@@ -30,26 +30,15 @@ const GOOGLE: GoogleEndpoints = {
 
 /** A stand-in Google for local testing: loopback only, so it can never point real tokens elsewhere. */
 export function endpointsFor(fakeBase: string | undefined): GoogleEndpoints {
-  if (!fakeBase) return GOOGLE;
-  let u: URL;
-  try { u = new URL(fakeBase); } catch { return GOOGLE; }
-  if (u.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(u.hostname)) {
-    console.warn("[google] GOOGLE_CONNECTION_FAKE_BASE must be a loopback http URL; using Google");
-    return GOOGLE;
-  }
-  const b = fakeBase.replace(/\/+$/, "");
+  const b = loopbackFakeBase(fakeBase, "google", "GOOGLE_CONNECTION_FAKE_BASE");
+  if (!b) return GOOGLE;
   return {
-    auth: `${b}/o/oauth2/v2/auth`,
-    token: `${b}/token`,
-    revoke: `${b}/revoke`,
-    userinfo: `${b}/v1/userinfo`,
+    ...fakeOAuthEndpoints(b),
     docs: `${b}/docs/v1`,
     drive: `${b}/drive/v3`,
     driveUpload: `${b}/upload/drive/v3`,
   };
 }
-
-const IDENTITY_SCOPES = ["openid", "email"];
 
 /**
  * What a connection can be granted, narrowest scopes per group. Docs: `documents` lets a session
@@ -62,25 +51,12 @@ export const ACCESS: Record<string, { label: string; scopes: string[] }> = {
   "drive-readonly": { label: "Drive (read-only)", scopes: ["https://www.googleapis.com/auth/drive.readonly"] },
 };
 
+// Full Drive access covers the read-only group.
+const withoutSubsumed = (ids: string[]) => (ids.includes("drive") ? ids.filter((id) => id !== "drive-readonly") : ids);
+
 /** Parse GOOGLE_CONNECTION_ACCESS (defaults to `["docs"]`; `drive` supersedes `drive-readonly`). */
 export function parseGoogleAccess(raw: string | undefined): string[] {
-  const trimmed = raw?.trim();
-  if (!trimmed) return ["docs"];
-  const picked: string[] = [];
-  for (const part of trimmed.split(/[,\s]+/)) {
-    const key = part.trim().toLowerCase();
-    if (!key) continue;
-    if (Object.hasOwn(ACCESS, key) && !picked.includes(key)) picked.push(key);
-  }
-  if (picked.includes("drive")) {
-    const idx = picked.indexOf("drive-readonly");
-    if (idx !== -1) picked.splice(idx, 1);
-  }
-  if (!picked.length) {
-    console.warn(`[google] GOOGLE_CONNECTION_ACCESS="${trimmed}" had no valid entries; defaulting to docs`);
-    return ["docs"];
-  }
-  return picked;
+  return withoutSubsumed(parseAccessGroups(raw, { groups: ACCESS, defaults: ["docs"], plugin: "google", envName: "GOOGLE_CONNECTION_ACCESS" }));
 }
 
 export type GoogleConfig = { clientId: string; clientSecret: string; endpoints: GoogleEndpoints; access: string[]; allowedDomains: string[] };
@@ -100,105 +76,26 @@ export function googleConfig(env: NodeJS.ProcessEnv = process.env): GoogleConfig
   };
 }
 
-function grantedScopes(values: Values | null): string[] {
-  return (values?.scopes ?? "").split(/\s+/).filter(Boolean);
-}
-
-function accessGranted(values: Values | null): string[] {
-  const have = new Set(grantedScopes(values));
-  const ids = Object.entries(ACCESS).filter(([, a]) => a.scopes.every((s) => have.has(s))).map(([id]) => id);
-  return ids.includes("drive") ? ids.filter((id) => id !== "drive-readonly") : ids;
-}
-
-async function postForm(url: string, body: Record<string, string>, fetchImpl: typeof fetch): Promise<Response> {
-  return fetchImpl(url, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-    body: new URLSearchParams(body).toString(),
-    redirect: "manual",
-    signal: AbortSignal.timeout(15_000),
-  });
-}
-
-// Access tokens live in memory only, keyed by a hash of the refresh token they came from.
-const accessCache = new Map<string, { token: string; until: number }>();
-const cacheKey = (refreshToken: string) => createHash("sha256").update(refreshToken).digest("hex");
-
-export class GoogleAuthError extends Error {}
-
-async function accessToken(cfg: GoogleConfig, values: Values, fetchImpl: typeof fetch): Promise<string> {
-  const key = cacheKey(values.refreshToken ?? "");
-  const hit = accessCache.get(key);
-  if (hit && hit.until > Date.now()) return hit.token;
-  if (!values.refreshToken) throw new GoogleAuthError("Nothing saved for Google; connect it in Settings.");
-  let res: Response;
-  try {
-    res = await postForm(cfg.endpoints.token, { grant_type: "refresh_token", refresh_token: values.refreshToken, client_id: cfg.clientId, client_secret: cfg.clientSecret }, fetchImpl);
-  } catch {
-    throw new GoogleAuthError("Couldn't reach Google. Try again.");
-  }
-  const body = (await res.json().catch(() => null)) as { access_token?: unknown; expires_in?: unknown; error?: unknown } | null;
-  if (!res.ok || typeof body?.access_token !== "string") {
-    accessCache.delete(key);
-    if (body?.error === "invalid_grant") throw new GoogleAuthError("Google access was revoked or has expired. If this happened ~7 days after connecting, your Google Cloud app is likely still in Testing mode — switch it to Production and connect with Google again in Settings.");
-    throw new GoogleAuthError(`Google answered ${res.status} when refreshing access.`);
-  }
-  const ttl = typeof body.expires_in === "number" ? body.expires_in : 3600;
-  accessCache.set(key, { token: body.access_token, until: Date.now() + Math.max(60, ttl - 120) * 1000 });
-  return body.access_token;
-}
-
-async function userEmail(cfg: GoogleConfig, token: string, fetchImpl: typeof fetch): Promise<string> {
-  const res = await fetchImpl(cfg.endpoints.userinfo, { headers: { authorization: `Bearer ${token}`, accept: "application/json" }, redirect: "manual", signal: AbortSignal.timeout(15_000) });
-  const me = (await res.json().catch(() => null)) as { email?: unknown; email_verified?: unknown } | null;
-  if (!res.ok || typeof me?.email !== "string") throw new GoogleAuthError(`Google answered ${res.status} when asked which account this is.`);
-  // The domain allowlist trusts this address, so it must be one Google verified.
-  if (me.email_verified !== true && me.email_verified !== "true") throw new GoogleAuthError("Google hasn't verified this account's email address, so it can't be connected.");
-  return me.email;
-}
+const connection = createGoogleConnection({
+  groups: ACCESS,
+  messages: {
+    notConnected: "Nothing saved for Google; connect it in Settings.",
+    expired: "Google access was revoked or has expired. If this happened ~7 days after connecting, your Google Cloud app is likely still in Testing mode — switch it to Production and connect with Google again in Settings.",
+    refreshFailed: (status) => `Google answered ${status} when refreshing access.`,
+  },
+});
+const { accessToken, userEmail, revokeToken } = connection;
+const accessGranted = (values: Values | null) => withoutSubsumed(connection.accessGranted(values));
 
 export function authorizeUrl(cfg: GoogleConfig, p: { state: string; codeChallenge: string; redirectUri: string; values: Values | null }): string {
-  const scopes = [...IDENTITY_SCOPES, ...cfg.access.flatMap((id) => ACCESS[id].scopes)];
-  const q = new URLSearchParams({
-    client_id: cfg.clientId,
-    redirect_uri: p.redirectUri,
-    response_type: "code",
-    scope: scopes.join(" "),
-    // A refresh token for sessions, and consent shown again so one comes back on reconnect.
-    access_type: "offline",
-    prompt: "consent",
-    // Reconnecting adds to what was granted (YouTube later) instead of replacing it.
-    include_granted_scopes: "true",
-    state: p.state,
-    code_challenge: p.codeChallenge,
-    code_challenge_method: "S256",
-  });
-  if (p.values?.email) q.set("login_hint", p.values.email);
-  return `${cfg.endpoints.auth}?${q}`;
+  return connection.authorizeUrl(cfg, { ...p, loginHint: p.values?.email });
 }
 
 /** The callback's code to { refreshToken, scopes, email }. Refuses a grant without Docs. */
 export async function exchangeCode(cfg: GoogleConfig, p: { code: string; codeVerifier: string; redirectUri: string; values: Values | null }, fetchImpl: typeof fetch = fetch): Promise<Values> {
-  let res: Response;
-  try {
-    res = await postForm(cfg.endpoints.token, {
-      grant_type: "authorization_code", code: p.code, code_verifier: p.codeVerifier, redirect_uri: p.redirectUri,
-      client_id: cfg.clientId, client_secret: cfg.clientSecret,
-    }, fetchImpl);
-  } catch {
-    throw new Error("Couldn't reach Google to finish connecting. Try again.");
-  }
-  const body = (await res.json().catch(() => null)) as { access_token?: unknown; refresh_token?: unknown; scope?: unknown; expires_in?: unknown } | null;
-  if (!res.ok || typeof body?.access_token !== "string") throw new Error(`Google refused the sign-in (${res.status}). Try Connect again.`);
-  const refreshToken = typeof body.refresh_token === "string" ? body.refresh_token : null;
-  // Every refusal from here on revokes what Google just issued, so nothing is left live at Google.
-  // Revoking the refresh token ends the whole grant; without one, the access token is all there is.
-  const refuse = async (message: string): Promise<never> => {
-    await revokeToken(cfg.endpoints, refreshToken ?? (body.access_token as string), fetchImpl).catch(() => {});
-    throw new Error(message);
-  };
-  if (!refreshToken) return refuse("Google didn't grant offline access. Remove this app at myaccount.google.com/permissions, then connect again.");
-  const values: Values = { refreshToken, scopes: typeof body.scope === "string" ? body.scope : "", email: "" };
+  const grant = await connection.redeemCode(cfg, p, fetchImpl);
+  const { refuse } = grant;
+  const values: Values = { refreshToken: grant.refreshToken, scopes: grant.scopes, email: "" };
   const granted = accessGranted(values).filter((id) => cfg.access.includes(id) || (id === "drive" && cfg.access.includes("drive-readonly")));
   if (!granted.length) {
     if (cfg.access.length === 1 && cfg.access[0] === "docs") {
@@ -208,32 +105,14 @@ export async function exchangeCode(cfg: GoogleConfig, p: { code: string; codeVer
     return refuse(`${wanted} access wasn't granted. Connect again and allow the requested Google permissions.`);
   }
   try {
-    values.email = await userEmail(cfg, body.access_token, fetchImpl);
+    values.email = await userEmail(cfg, grant.accessToken, fetchImpl);
   } catch (err) {
     return refuse(err instanceof Error ? err.message : "Couldn't tell which Google account this is. Try Connect again.");
   }
   if (isOutsideAllowedDomains(values.email, cfg.allowedDomains)) return refuse(`Connect a Google account from ${cfg.allowedDomains.join(" or ")}.`);
-  accessCache.set(cacheKey(refreshToken), { token: body.access_token, until: Date.now() + 30 * 60_000 });
-  // A new token for the same account replaces the old one without revoking it (a revoke ends the
-  // whole grant, new token included). Only a different account's old grant is revoked.
-  if (p.values?.refreshToken && p.values.refreshToken !== refreshToken) {
-    accessCache.delete(cacheKey(p.values.refreshToken));
-    if (p.values.email && p.values.email !== values.email) await revokeToken(cfg.endpoints, p.values.refreshToken, fetchImpl).catch(() => {});
-  }
+  const differentAccount = !!p.values?.email && p.values.email !== values.email;
+  await connection.adoptGrant(cfg, grant, { previous: p.values, differentAccount }, fetchImpl);
   return values;
-}
-
-/** Revoke a token's grant at Google. Needs no client id, so it works after the client is gone. */
-async function revokeToken(endpoints: GoogleEndpoints, token: string, fetchImpl: typeof fetch): Promise<void> {
-  accessCache.delete(cacheKey(token));
-  let res: Response;
-  try {
-    res = await postForm(endpoints.revoke, { token }, fetchImpl);
-  } catch {
-    throw new Error("Couldn't reach Google to revoke access; it was removed here. Also remove it at myaccount.google.com/permissions.");
-  }
-  // 400 invalid_token: already revoked or expired, which is the goal.
-  if (!res.ok && res.status !== 400) throw new Error(`Google answered ${res.status} to the revoke; it was removed here. Also remove it at myaccount.google.com/permissions.`);
 }
 
 export async function testGoogle(cfg: GoogleConfig, values: Values, fetchImpl: typeof fetch = fetch): Promise<{ account: string }> {
