@@ -36,6 +36,7 @@ import {
   createReplyTrackerFromBaseline,
   createVadState,
   createVoiceDraftState,
+  DEFAULT_BARGE_IN_VAD_CONFIG,
   DEFAULT_VOICE_PREFS,
   extractPlainChatAssistantMessages,
   formatBlockedCaption,
@@ -68,10 +69,18 @@ import {
   type VoicePrefs,
   type VoiceReplyTracker,
 } from "@/lib/voice";
+import {
+  createVoiceDebugBus,
+  perfNow,
+  type VoiceDebugBus,
+  type VoiceDebugPeerStatus,
+} from "@/lib/voice-debug";
 
 export type VoiceState = "idle" | "connecting" | "listening" | "thinking" | "speaking" | "blocked";
 
 export type ComposerVoice = {
+  /** Browser supports Web Audio / mic capture (independent of per-thread session state). */
+  supported: boolean;
   available: boolean;
   active: boolean;
   state: VoiceState;
@@ -102,6 +111,7 @@ export type ComposerVoice = {
   updatePrefs: (patch: Partial<VoicePrefs>) => void;
   inputAnalyserRef: RefObject<AnalyserNode | null>;
   outputAnalyserRef: RefObject<AnalyserNode | null>;
+  debugBus: VoiceDebugBus;
   start: () => Promise<void>;
   stop: () => void;
   toggleMute: () => void;
@@ -347,6 +357,8 @@ export function useVoiceMode({
   const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const inputAnalyserRef = useRef<AnalyserNode | null>(null);
   const outputAnalyserRef = useRef<AnalyserNode | null>(null);
+  const [debugBus] = useState<VoiceDebugBus>(() => createVoiceDebugBus());
+  const dictateSpeechStoppedPerfRef = useRef<number | null>(null);
   const workletCaptureRef = useRef<AttachedWorkletCapture | null>(null);
   const activeWorkletListenerRef = useRef<ActiveWorkletListener | null>(null);
   const activeRecorderRef = useRef<ActiveRecorderHandle | null>(null);
@@ -653,6 +665,7 @@ export function useVoiceMode({
     inputAnalyserRef,
     outputAnalyserRef,
     gestureHoldRef: gestureRef,
+    debugBus,
     connectWebRtc: liveConnectWebRtc,
     gatedHangupMs: liveGatedHangupMs,
     idleHangupMs: liveIdleHangupMs,
@@ -979,6 +992,12 @@ export function useVoiceMode({
     if (hasInitialCommand) {
       stopAmbientLiveStandby({ abortInFlight: false });
     }
+    debugBus.emit({
+      kind: "standby",
+      code: "wake_reconnect",
+      label: "Reconnecting Live from standby",
+      detail: hasInitialCommand ? "with command" : "bare wake",
+    });
     openAmbientFollowUpWindow();
     let ok = false;
     try {
@@ -1011,6 +1030,12 @@ export function useVoiceMode({
       stopAmbientLiveStandby({ abortInFlight: false });
       const buffered = ambientLivePendingPostConnectTextsRef.current.splice(0).join(" ").trim();
       if (buffered && liveVoiceRef.current.isConnected() && !pausedAwayRef.current && !mutedRef.current) {
+        debugBus.emit({
+          kind: "standby",
+          code: "wake_buffered_forward",
+          label: "Forwarded buffered wake speech",
+          text: buffered,
+        });
         liveVoiceRef.current.sendUserText(buffered);
       }
       if (trailingClip && trailingClip.size > 0 && liveVoiceRef.current.isConnected() && !pausedAwayRef.current && !mutedRef.current) {
@@ -1030,7 +1055,7 @@ export function useVoiceMode({
       beginAmbientLiveStandbyRef.current({ preserveError: true });
     }
     return false;
-  }, [clearAmbientFollowUpWindow, isAmbientLiveActive, openAmbientFollowUpWindow, stopAmbientLiveStandby]);
+  }, [clearAmbientFollowUpWindow, debugBus, isAmbientLiveActive, openAmbientFollowUpWindow, stopAmbientLiveStandby]);
 
   const handleAmbientLiveStandbyClip = useCallback(async (clip: Blob) => {
     const canProcess =
@@ -1044,8 +1069,18 @@ export function useVoiceMode({
     }
 
     const clipSeq = ++ambientStandbyClipSeqRef.current;
+    const turnId = `standby-${clipSeq}`;
     const controller = new AbortController();
     ambientLiveStandbyControllersRef.current.add(controller);
+    const transcribeStartPerf = perfNow();
+    debugBus.emit({
+      kind: "standby",
+      code: "standby_transcribe",
+      label: "Standby transcribe",
+      turnId,
+      perfMs: transcribeStartPerf,
+      counters: { standbyTranscribeCalls: 1 },
+    });
     try {
       const text = await transcribeWavBlob(clip, controller.signal);
       if (
@@ -1056,6 +1091,16 @@ export function useVoiceMode({
       ) {
         return;
       }
+      const donePerf = perfNow();
+      const transcribeMs = Math.max(0, Math.round(donePerf - transcribeStartPerf));
+      debugBus.emit({
+        kind: "latency",
+        code: "transcribe_done",
+        label: "Standby transcribe done",
+        turnId,
+        latencyMs: transcribeMs,
+        perfMs: donePerf,
+      });
       const trimmed = text.trim();
       if (!trimmed) return;
 
@@ -1067,6 +1112,13 @@ export function useVoiceMode({
         if (clipSeq <= ambientLiveWakeMinSeqRef.current) return;
         const clean = wake.matched ? wake.strippedText : trimmed;
         if (clean) {
+          debugBus.emit({
+            kind: "standby",
+            code: "wake_buffered_forward",
+            label: "Buffered post-wake clip",
+            text: clean,
+            turnId,
+          });
           ambientLivePendingPostConnectTextsRef.current.push(clean);
         }
         return;
@@ -1077,6 +1129,13 @@ export function useVoiceMode({
         if (clipSeq <= ambientLiveWakeMinSeqRef.current) return;
         const clean = wake.matched ? wake.strippedText : trimmed;
         if (clean) {
+          debugBus.emit({
+            kind: "standby",
+            code: "wake_buffered_forward",
+            label: "Forwarded post-wake clip",
+            text: clean,
+            turnId,
+          });
           liveVoiceRef.current.sendUserText(clean);
         }
         return;
@@ -1085,8 +1144,30 @@ export function useVoiceMode({
       if (!ambientLiveStandbyActiveRef.current) return;
       if (!wake.matched) {
         // Silently discard unaddressed room chatter in Ambient Live Standby.
+        debugBus.emit({
+          kind: "verdict",
+          code: "no_wake_word",
+          label: "No wake word",
+          text: trimmed,
+          turnId,
+          latencyMs: transcribeMs,
+          redactable: true,
+          counters: { droppedTurns: 1 },
+        });
         return;
       }
+      debugBus.emit({
+        kind: "verdict",
+        code: wake.bareWake ? "bare_wake" : "wake_match",
+        label: wake.bareWake ? "Bare wake word" : "Wake word matched",
+        text: trimmed,
+        turnId,
+        latencyMs: transcribeMs,
+        counters: {
+          wakeMatches: 1,
+          ...(wake.bareWake ? {} : { acceptedTurns: 1 }),
+        },
+      });
       void connectLiveFromAmbientStandby({
         initialUserText: wake.bareWake ? undefined : wake.strippedText,
         wakeClipSeq: clipSeq,
@@ -1096,7 +1177,7 @@ export function useVoiceMode({
     } finally {
       ambientLiveStandbyControllersRef.current.delete(controller);
     }
-  }, [connectLiveFromAmbientStandby, getActiveAmbientWakePhrase, transcribeWavBlob]);
+  }, [connectLiveFromAmbientStandby, debugBus, getActiveAmbientWakePhrase, transcribeWavBlob]);
 
   handleAmbientLiveStandbyClipRef.current = handleAmbientLiveStandbyClip;
 
@@ -1168,6 +1249,11 @@ export function useVoiceMode({
         const rms = Math.max(analyserRms, capture.getLatestRms());
         // M2: Never split Live standby clips on short chunk pauses — wait for full end-of-utterance silenceCommitMs.
         const vadConfig = resolveVadConfig(prefsRef.current, { chunkPauseMs: null });
+        debugBus.setGauges({
+          micRms: analyserRms,
+          vadEffectiveRms: rms,
+          vadThreshold: vadConfig.speechThreshold,
+        });
         const res = stepVad(localVadState, rms, nowTick, vadConfig);
         localVadState = res.next;
         speechCandidateRef.current = res.next.speechStartedAt !== null;
@@ -1183,6 +1269,14 @@ export function useVoiceMode({
         }
 
         if (res.shouldCommit) {
+          const stoppedPerf = perfNow();
+          dictateSpeechStoppedPerfRef.current = stoppedPerf;
+          debugBus.emit({
+            kind: "latency",
+            code: "speech_stopped",
+            label: "Speech stopped",
+            perfMs: stoppedPerf,
+          });
           const clip = capture.takeSegment({
             trimSilence: true,
             keepIfSilent: false,
@@ -1295,6 +1389,11 @@ export function useVoiceMode({
         }
         const rms = computeRms(analyser, buf);
         const vadConfig = resolveVadConfig(prefsRef.current, { enforceMaxTurnInManual: true });
+        debugBus.setGauges({
+          micRms: rms,
+          vadEffectiveRms: rms,
+          vadThreshold: vadConfig.speechThreshold,
+        });
         const res = stepVad(localVadState, rms, Date.now(), vadConfig);
         localVadState = res.next;
         speechCandidateRef.current = res.next.speechStartedAt !== null;
@@ -1305,6 +1404,14 @@ export function useVoiceMode({
         }
         if (res.next.speechDetected && !heardSpeechRef.current) setHeardSpeechState(true);
         if (res.shouldCommit && recorder.state === "recording") {
+          const stoppedPerf = perfNow();
+          dictateSpeechStoppedPerfRef.current = stoppedPerf;
+          debugBus.emit({
+            kind: "latency",
+            code: "speech_stopped",
+            label: "Speech stopped",
+            perfMs: stoppedPerf,
+          });
           handle.stopVad();
           handle.stopMode = "submit";
           recorder.stop();
@@ -1316,7 +1423,7 @@ export function useVoiceMode({
         }
       }, VAD_POLL_MS);
     }
-  }, [handleAmbientLiveStandbyClip, isAmbientLiveActive, setHeardSpeechState, setVoiceState, stopRecorder]);
+  }, [debugBus, handleAmbientLiveStandbyClip, isAmbientLiveActive, setHeardSpeechState, setVoiceState, stopRecorder]);
 
   beginAmbientLiveStandbyRef.current = beginAmbientLiveStandby;
 
@@ -1796,6 +1903,17 @@ export function useVoiceMode({
     if (gen !== ttsGenRef.current || !activeSessionRef.current) return;
     const ctx = audioCtxRef.current;
     const outAnalyser = outputAnalyserRef.current;
+    if (dictateSpeechStoppedPerfRef.current !== null) {
+      const nowPerf = perfNow();
+      debugBus.emit({
+        kind: "latency",
+        code: "tts_first_audio",
+        label: "TTS first audio",
+        latencyMs: Math.max(0, Math.round(nowPerf - dictateSpeechStoppedPerfRef.current)),
+        perfMs: nowPerf,
+      });
+      dictateSpeechStoppedPerfRef.current = null;
+    }
 
     if (decoded.buffer && ctx && ctx.state !== "closed" && outAnalyser) {
       if (ctx.state === "suspended") {
@@ -1836,7 +1954,7 @@ export function useVoiceMode({
       audio.onerror = finish;
       void audio.play().catch(finish);
     });
-  }, []);
+  }, [debugBus]);
 
   const pumpTtsQueue = useCallback(() => {
     if (!activeSessionRef.current) return;
@@ -1994,16 +2112,43 @@ export function useVoiceMode({
             resolvedText = "";
             playChunk = false;
             ambientDroppedInTurnRef.current = true;
+            if (entry.text.trim()) {
+              debugBus.emit({
+                kind: "verdict",
+                code: "no_wake_word",
+                label: "No wake word",
+                text: entry.text,
+                turnId: `slot-${slot.id}`,
+                redactable: true,
+                counters: { droppedTurns: 1 },
+              });
+            }
           } else if (wake.bareWake) {
             resolvedText = "";
             playChunk = false;
             ambientBareWakeInTurnRef.current = true;
+            debugBus.emit({
+              kind: "verdict",
+              code: "bare_wake",
+              label: "Bare wake word",
+              text: entry.text,
+              turnId: `slot-${slot.id}`,
+              counters: { wakeMatches: 1 },
+            });
             openAmbientFollowUpWindow({ playEarcon: true });
           } else {
             ambientTurnLatchedRef.current = true;
             setAmbientTurnLatched(true);
             resolvedText = wake.strippedText;
             playChunk = Boolean(wake.strippedText && entry.playChunkEarcon);
+            debugBus.emit({
+              kind: "verdict",
+              code: "wake_match",
+              label: "Wake word matched",
+              text: entry.text,
+              turnId: `slot-${slot.id}`,
+              counters: { wakeMatches: 1 },
+            });
           }
         }
       }
@@ -2016,7 +2161,7 @@ export function useVoiceMode({
     if (changed) {
       syncDraftUi();
     }
-  }, [getActiveAmbientWakePhrase, isAmbientDictateActive, isAmbientFollowUpActive, openAmbientFollowUpWindow, syncDraftUi]);
+  }, [debugBus, getActiveAmbientWakePhrase, isAmbientDictateActive, isAmbientFollowUpActive, openAmbientFollowUpWindow, syncDraftUi]);
 
   const transcribeSegmentInBackground = useCallback((
     clip: Blob,
@@ -2046,11 +2191,34 @@ export function useVoiceMode({
     }
 
     const run = (async () => {
+      const turnId = `slot-${slotId}`;
+      const isStandbyCheck =
+        isAmbientDictateActive() && !ambientTurnLatchedRef.current && !isAmbientFollowUpActive();
+      const transcribeStartPerf = perfNow();
+      if (isStandbyCheck) {
+        debugBus.emit({
+          kind: "standby",
+          code: "standby_transcribe",
+          label: "Standby transcribe",
+          turnId,
+          perfMs: transcribeStartPerf,
+          counters: { standbyTranscribeCalls: 1 },
+        });
+      }
       try {
         const text = await transcribeWavBlob(clip, controller.signal);
         if (gen !== draftGenRef.current || !activeSessionRef.current || pausedAwayRef.current || controller.signal.aborted) {
           return;
         }
+        const donePerf = perfNow();
+        debugBus.emit({
+          kind: "latency",
+          code: "transcribe_done",
+          label: "Transcribe done",
+          turnId,
+          latencyMs: Math.max(0, Math.round(donePerf - transcribeStartPerf)),
+          perfMs: donePerf,
+        });
         if (isAmbientDictateActive()) {
           ambientRawSlotTextsRef.current.set(slotId, {
             text,
@@ -2106,7 +2274,7 @@ export function useVoiceMode({
 
     segmentPromisesRef.current.set(slotId, run);
     return run;
-  }, [flushAmbientDictateSlots, isAmbientDictateActive, isAmbientFollowUpActive, syncDraftUi, transcribeWavBlob]);
+  }, [debugBus, flushAmbientDictateSlots, isAmbientDictateActive, isAmbientFollowUpActive, syncDraftUi, transcribeWavBlob]);
 
   const commitStreamingOrBatchSegment = useCallback((opts: {
     takeOptions: TakeSegmentOptions;
@@ -2355,6 +2523,13 @@ export function useVoiceMode({
       }
 
       submittedText = text;
+      debugBus.emit({
+        kind: "verdict",
+        code: "accepted",
+        label: "Turn submitted",
+        text: submittedText,
+        counters: { acceptedTurns: 1 },
+      });
       resetDraft();
       playVoiceEarcon(audioCtxRef.current, "sent", { enabled: prefsRef.current.earcons });
       setCaption(`You: ${text}`);
@@ -2415,6 +2590,7 @@ export function useVoiceMode({
     armForNudge,
     armForReply,
     clearSpeechQueue,
+    debugBus,
     isAmbientDictateActive,
     isAmbientFollowUpActive,
     resetDraft,
@@ -2551,6 +2727,11 @@ export function useVoiceMode({
         const analyserRms = analyser && buf ? computeRms(analyser, buf) : 0;
         const rms = Math.max(analyserRms, capture.getLatestRms());
         const vadConfig = resolveVadConfig(prefsRef.current);
+        debugBus.setGauges({
+          micRms: analyserRms,
+          vadEffectiveRms: rms,
+          vadThreshold: vadConfig.speechThreshold,
+        });
         const res = stepVad(localVadState, rms, nowTick, vadConfig);
         localVadState = res.next;
         lastVoicedAtRef.current = res.next.lastSpeechAt;
@@ -2604,6 +2785,14 @@ export function useVoiceMode({
         }
 
         if (res.shouldCommit) {
+          const stoppedPerf = perfNow();
+          dictateSpeechStoppedPerfRef.current = stoppedPerf;
+          debugBus.emit({
+            kind: "latency",
+            code: "speech_stopped",
+            label: "Speech stopped",
+            perfMs: stoppedPerf,
+          });
           listener.stopVad();
           if (activeWorkletListenerRef.current === listener) {
             activeWorkletListenerRef.current = null;
@@ -2725,6 +2914,11 @@ export function useVoiceMode({
         }
         const rms = computeRms(analyser, buf);
         const vadConfig = resolveVadConfig(prefsRef.current, { enforceMaxTurnInManual: true });
+        debugBus.setGauges({
+          micRms: rms,
+          vadEffectiveRms: rms,
+          vadThreshold: vadConfig.speechThreshold,
+        });
         const res = stepVad(localVadState, rms, Date.now(), vadConfig);
         localVadState = res.next;
         speechCandidateRef.current = res.next.speechStartedAt !== null;
@@ -2735,6 +2929,14 @@ export function useVoiceMode({
         }
         if (res.next.speechDetected && !heardSpeechRef.current) setHeardSpeechState(true);
         if (res.shouldCommit && recorder.state === "recording") {
+          const stoppedPerf = perfNow();
+          dictateSpeechStoppedPerfRef.current = stoppedPerf;
+          debugBus.emit({
+            kind: "latency",
+            code: "speech_stopped",
+            label: "Speech stopped",
+            perfMs: stoppedPerf,
+          });
           handle.stopVad();
           handle.stopMode = "submit";
           recorder.stop();
@@ -2755,6 +2957,7 @@ export function useVoiceMode({
     closeStreamingGate,
     commitCurrentTurn,
     commitStreamingOrBatchSegment,
+    debugBus,
     enqueueStreamingClear,
     ensureStreamingConnected,
     openStreamingGate,
@@ -3608,10 +3811,26 @@ export function useVoiceMode({
       state !== "speaking" ||
       muted ||
       pausedAway ||
-      !prefs.voiceBargeIn ||
-      (prefs.ambientMode && ambientSupported) ||
       !activeSessionRef.current
     ) {
+      return;
+    }
+    if (!prefs.voiceBargeIn) {
+      debugBus.emit({
+        kind: "barge",
+        code: "barge_suppressed",
+        label: "Barge-in suppressed",
+        detail: "disabled",
+      });
+      return;
+    }
+    if (prefs.ambientMode && ambientSupported) {
+      debugBus.emit({
+        kind: "barge",
+        code: "barge_suppressed",
+        label: "Barge-in suppressed",
+        detail: "ambient",
+      });
       return;
     }
     const analyser = inputAnalyserRef.current;
@@ -3620,6 +3839,10 @@ export function useVoiceMode({
     const buf = new Uint8Array(analyser.fftSize);
     let bargeState = createBargeInVadState(Date.now());
     const gesture = gestureRef.current;
+    debugBus.setGauges({
+      bargeWatchActive: true,
+      bargeThreshold: DEFAULT_BARGE_IN_VAD_CONFIG.speechThreshold,
+    });
     const timer = setInterval(() => {
       if (
         !activeSessionRef.current ||
@@ -3645,11 +3868,23 @@ export function useVoiceMode({
       const analyserRms = computeRms(analyser, buf);
       const workletRms = workletCaptureRef.current?.capture.getLatestRms() ?? 0;
       const rms = Math.max(analyserRms, workletRms);
+      debugBus.setGauges({
+        micRms: analyserRms,
+        vadEffectiveRms: rms,
+        bargeWatchActive: true,
+        bargeThreshold: DEFAULT_BARGE_IN_VAD_CONFIG.speechThreshold,
+      });
       const now = Date.now();
       const res = stepBargeInVad(bargeState, rms, now);
       bargeState = res.next;
       if (res.shouldBargeIn) {
         clearInterval(timer);
+        debugBus.emit({
+          kind: "barge",
+          code: "barge_triggered",
+          label: "Barge-in triggered",
+          detail: "dictate",
+        });
         const elapsedMs = res.next.loudStartedAt !== null ? now - res.next.loudStartedAt : 350;
         const preRollMs = Math.min(DEFAULT_PRE_ROLL_MS, Math.max(150, elapsedMs + 150));
         bargeInRef.current({
@@ -3660,8 +3895,11 @@ export function useVoiceMode({
       }
     }, VAD_POLL_MS);
 
-    return () => clearInterval(timer);
-  }, [state, muted, pausedAway, prefs.mode, prefs.voiceBargeIn, prefs.ambientMode, ambientSupported, isAmbientEnabled]);
+    return () => {
+      clearInterval(timer);
+      debugBus.setGauges({ bargeWatchActive: false });
+    };
+  }, [state, muted, pausedAway, prefs.mode, prefs.voiceBargeIn, prefs.ambientMode, ambientSupported, isAmbientEnabled, debugBus]);
 
   // Resume AudioContext automatically when returning to the browser tab.
   useEffect(() => {
@@ -3718,7 +3956,13 @@ export function useVoiceMode({
     clearAmbientFollowUpWindow();
     ambientTurnLatchedRef.current = false;
     setAmbientTurnLatched(false);
-  }, [clearAmbientFollowUpWindow, isAmbientGatingActive]);
+    debugBus.emit({
+      kind: "lifecycle",
+      code: "idle_sleep",
+      label: "Ambient standby sleep",
+      detail: "manual",
+    });
+  }, [clearAmbientFollowUpWindow, debugBus, isAmbientGatingActive]);
 
   const reconnectLive = useCallback(async () => {
     if (!activeSessionRef.current || prefsRef.current.mode !== "live" || pausedAwayRef.current) return;
@@ -3763,7 +4007,60 @@ export function useVoiceMode({
     }
   }, [ambientPendingUpdatesCount]);
 
+  // Sync discrete voice status fields into the debug bus only when values actually change.
+  const debugVadThreshold = resolveVadConfig(prefs).speechThreshold;
+  const debugPeerStatus: VoiceDebugPeerStatus =
+    state === "idle"
+      ? "off"
+      : prefs.mode === "live"
+        ? liveVoice.connected
+          ? "connected"
+          : state === "connecting"
+            ? "connecting"
+            : ambientStandby
+              ? "standby"
+              : "off"
+        : ambientStandby
+          ? "standby"
+          : "off";
+  const debugAudioGate =
+    state !== "idle" && !muted && !pausedAway && !draftPaused ? "open" : "closed";
+
+  useEffect(() => {
+    debugBus.updateStatus({
+      mode: prefs.mode,
+      state,
+      peerStatus: debugPeerStatus,
+      audioGate: debugAudioGate,
+      ambientMode: prefs.ambientMode,
+      ambientWakePhrase,
+      ambientFollowUpUntil,
+      ambientPendingUpdates: ambientPendingUpdatesCount,
+      liveModel: liveVoice.liveModel,
+      liveVoice: liveVoice.liveVoice,
+      pausedAway,
+      voiceThreadId,
+      vadThreshold: debugVadThreshold,
+    });
+  }, [
+    debugBus,
+    prefs.mode,
+    state,
+    debugPeerStatus,
+    debugAudioGate,
+    prefs.ambientMode,
+    ambientWakePhrase,
+    ambientFollowUpUntil,
+    ambientPendingUpdatesCount,
+    liveVoice.liveModel,
+    liveVoice.liveVoice,
+    pausedAway,
+    voiceThreadId,
+    debugVadThreshold,
+  ]);
+
   return {
+    supported,
     available,
     active: state !== "idle",
     state,
@@ -3794,6 +4091,7 @@ export function useVoiceMode({
     updatePrefs,
     inputAnalyserRef,
     outputAnalyserRef,
+    debugBus,
     start,
     stop,
     toggleMute,

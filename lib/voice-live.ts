@@ -148,6 +148,67 @@ export type JunkReasonOptions = {
   vocabTerms?: ReadonlySet<string>;
 };
 
+export type JunkVerdictCode =
+  | "ok"
+  | "short"
+  | "echo"
+  | "filler"
+  | "non_english"
+  | "low_confidence"
+  | "lone_word_over_speech";
+
+export type JunkVerdict = {
+  code: JunkVerdictCode;
+  reason: string;
+  avgLogprob: number | null;
+};
+
+/**
+ * Structured verdict for the strict live input transcript gate.
+ * Returns `code: "ok"` and `reason: ""` when the transcript passes.
+ */
+export function junkVerdict(
+  text: string,
+  logprobsOrAvg: ReadonlyArray<RealtimeLogprobEntry> | number | null | undefined = null,
+  opts: JunkReasonOptions = {},
+): JunkVerdict {
+  const avg = avgLogprob(logprobsOrAvg);
+  const t = String(text || "").trim();
+  const letters = t.replace(/[^\p{L}\p{N}]/gu, "");
+  if (letters.length === 0 || (letters.length <= 2 && !SHORT_OK.has(letters.toLowerCase()))) {
+    return { code: "short", reason: "short", avgLogprob: avg };
+  }
+  if (!dropPromptEcho(t, opts.vocabTerms)) {
+    return { code: "echo", reason: "echo", avgLogprob: avg };
+  }
+
+  const w = gateWords(t);
+  if (w.length > 0 && w.every((x) => FILLER_NOISES.has(x))) {
+    return { code: "filler", reason: "filler", avgLogprob: avg };
+  }
+
+  const nonAscii = letters.replace(/[\x00-\x7f]/g, "").length;
+  if (nonAscii / letters.length > 0.2) {
+    return { code: "non_english", reason: "non-english", avgLogprob: avg };
+  }
+
+  const minLogprob = opts.minLogprob ?? DEFAULT_LIVE_MIN_LOGPROB;
+  if (avg !== null && avg < minLogprob) {
+    return { code: "low_confidence", reason: `low-confidence ${avg.toFixed(2)}`, avgLogprob: avg };
+  }
+
+  const overSpeech = Boolean(opts.assistantSpeaking ?? opts.overSpeech);
+  if (overSpeech && w.length === 1) {
+    const cleanWord = w[0].replace(/'/g, "");
+    const agentFirst = String(opts.agentName || "").trim().toLowerCase().split(/\s+/)[0] || "";
+    if (!BASE_INTERRUPT_WORDS.has(cleanWord) && (!agentFirst || cleanWord !== agentFirst)) {
+      return { code: "lone_word_over_speech", reason: "lone word over speech", avgLogprob: avg };
+    }
+  }
+
+  return { code: "ok", reason: "", avgLogprob: avg };
+}
+
 /**
  * Determine why a live input transcript is noise/junk rather than real speech.
  * Returns empty string `""` when the transcript passes the strict input gate.
@@ -157,35 +218,7 @@ export function junkReason(
   logprobsOrAvg: ReadonlyArray<RealtimeLogprobEntry> | number | null | undefined = null,
   opts: JunkReasonOptions = {},
 ): string {
-  const t = String(text || "").trim();
-  const letters = t.replace(/[^\p{L}\p{N}]/gu, "");
-  if (letters.length === 0 || (letters.length <= 2 && !SHORT_OK.has(letters.toLowerCase()))) {
-    return "short";
-  }
-  if (!dropPromptEcho(t, opts.vocabTerms)) return "echo";
-
-  const w = gateWords(t);
-  if (w.length > 0 && w.every((x) => FILLER_NOISES.has(x))) return "filler";
-
-  const nonAscii = letters.replace(/[\x00-\x7f]/g, "").length;
-  if (nonAscii / letters.length > 0.2) return "non-english";
-
-  const minLogprob = opts.minLogprob ?? DEFAULT_LIVE_MIN_LOGPROB;
-  const avg = avgLogprob(logprobsOrAvg);
-  if (avg !== null && avg < minLogprob) {
-    return `low-confidence ${avg.toFixed(2)}`;
-  }
-
-  const overSpeech = Boolean(opts.assistantSpeaking ?? opts.overSpeech);
-  if (overSpeech && w.length === 1) {
-    const cleanWord = w[0].replace(/'/g, "");
-    const agentFirst = String(opts.agentName || "").trim().toLowerCase().split(/\s+/)[0] || "";
-    if (!BASE_INTERRUPT_WORDS.has(cleanWord) && (!agentFirst || cleanWord !== agentFirst)) {
-      return "lone word over speech";
-    }
-  }
-
-  return "";
+  return junkVerdict(text, logprobsOrAvg, opts).reason;
 }
 
 /** True when the transcript is only acknowledgement/backchannel words ("cool", "okay, thanks", "mm-hmm"). */
@@ -258,14 +291,35 @@ export function isStrictVoiceConfirmation(text: string): boolean {
   return STRICT_VOICE_CONFIRM_RE.test(cleaned);
 }
 
+export type TurnIgnoreVerdict = {
+  ignore: boolean;
+  code: "ok" | "filler_ignored";
+  reason: string;
+};
+
+/** Structured verdict for whether a user turn is filler-only with no open question/offer. */
+export function turnIgnoreVerdict(
+  text: string,
+  opts: { lastAssistantText?: string; agentName?: string; ambientMode?: boolean; wakeMatched?: boolean } = {},
+): TurnIgnoreVerdict {
+  // In ambient mode, a matched wake word or bare agent address ("Okay Flint", "Hey Flint?") must never be dropped as filler.
+  if (opts.ambientMode && opts.wakeMatched) {
+    return { ignore: false, code: "ok", reason: "" };
+  }
+  const ignored =
+    isFillerText(text, opts.ambientMode ? undefined : opts.agentName) &&
+    !invitesReply(opts.lastAssistantText ?? "");
+  return ignored
+    ? { ignore: true, code: "filler_ignored", reason: "filler without open question" }
+    : { ignore: false, code: "ok", reason: "" };
+}
+
 /** A user turn that should get no spoken reply: filler only, and the assistant wasn't waiting on an answer. */
 export function shouldIgnoreTurn(
   text: string,
   opts: { lastAssistantText?: string; agentName?: string; ambientMode?: boolean; wakeMatched?: boolean } = {},
 ): boolean {
-  // In ambient mode, a matched wake word or bare agent address ("Okay Flint", "Hey Flint?") must never be dropped as filler.
-  if (opts.ambientMode && opts.wakeMatched) return false;
-  return isFillerText(text, opts.ambientMode ? undefined : opts.agentName) && !invitesReply(opts.lastAssistantText ?? "");
+  return turnIgnoreVerdict(text, opts).ignore;
 }
 
 function contentWords(text: string): Set<string> {

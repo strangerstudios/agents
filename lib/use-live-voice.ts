@@ -31,15 +31,18 @@ import {
   computeBargeFloor,
   hasAffirmative,
   isStrictVoiceConfirmation,
-  junkReason,
+  junkVerdict,
   LIVE_BARGE_CONFIRM_MS,
+  LIVE_BARGE_FLOOR_MULTIPLIER,
+  LIVE_BARGE_MIN_RMS,
   LIVE_BARGE_SAMPLE_MS,
   LiveResponseQueue,
-  shouldIgnoreTurn,
   StatusDeduper,
+  turnIgnoreVerdict,
   type RealtimeLogprobEntry,
   type RmsFrame,
 } from "./voice-live";
+import { perfNow, type VoiceDebugBus } from "./voice-debug";
 import {
   LiveToolDispatcher,
   type PendingVoiceDecision,
@@ -116,6 +119,7 @@ export type UseLiveVoiceOptions = {
   inputAnalyserRef: RefObject<AnalyserNode | null>;
   outputAnalyserRef: RefObject<AnalyserNode | null>;
   gestureHoldRef?: RefObject<GestureHoldState>;
+  debugBus?: VoiceDebugBus;
   /** Optional dependency overrides for tests. */
   fetchImpl?: typeof fetch;
   connectWebRtc?: (opts: ConnectRealtimeWebRtcOptions) => Promise<RealtimeWebRtcClient>;
@@ -230,6 +234,10 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   const rmsSampleBufRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
   const rmsSamplerTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const bargeWatchRef = useRef<{ startedAtMs: number; floor: number; timer: ReturnType<typeof setInterval> } | null>(null);
+  // Client-observed latency marks (performance.now())
+  const lastSpeechStoppedPerfRef = useRef<number | null>(null);
+  const lastTurnAcceptedPerfRef = useRef<number | null>(null);
+  const lastTurnIdRef = useRef<string | undefined>(undefined);
 
   // Timers
   const gatedHangupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -261,7 +269,11 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   const stopBargeWatch = useCallback(() => {
     const watch = bargeWatchRef.current;
     bargeWatchRef.current = null;
-    if (watch) clearInterval(watch.timer);
+    if (watch) {
+      clearInterval(watch.timer);
+      optsRef.current.debugBus?.setGauges({ bargeWatchActive: false });
+      optsRef.current.debugBus?.updateStatus({ bargeWatchActive: false });
+    }
   }, []);
 
   const stopMicRmsSampler = useCallback(() => {
@@ -280,6 +292,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       rmsSampleBufRef.current = new Uint8Array(analyser.fftSize);
     }
     const rms = sampleAnalyserRms(analyser, rmsSampleBufRef.current);
+    optsRef.current.debugBus?.setGauges({ micRms: rms });
     const frame: RmsFrame = { t: nowMs, rms };
     const frames = rmsFramesRef.current;
     frames.push(frame);
@@ -377,10 +390,27 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     const activeCallId = callIdRef.current;
     callIdRef.current = null;
 
+    const wasConnected = connectedRef.current;
     const client = clientRef.current;
     clientRef.current = null;
     connectedRef.current = false;
     setConnected(false);
+
+    if (wasConnected) {
+      optsRef.current.debugBus?.emit({
+        kind: "lifecycle",
+        code: "peer_disconnected",
+        label: "Live peer disconnected",
+      });
+    }
+    optsRef.current.debugBus?.updateStatus({
+      idleSleepAt: null,
+      bargeWatchActive: false,
+    });
+    optsRef.current.debugBus?.setGauges({ bargeWatchActive: false });
+    lastSpeechStoppedPerfRef.current = null;
+    lastTurnAcceptedPerfRef.current = null;
+    lastTurnIdRef.current = undefined;
 
     if (client) {
       client.close();
@@ -449,13 +479,23 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
   const resetIdleTimer = useCallback(() => {
     clearTimer(idleHangupTimerRef);
-    if (!connectedRef.current) return;
+    if (!connectedRef.current) {
+      optsRef.current.debugBus?.updateStatus({ idleSleepAt: null });
+      return;
+    }
     const ambientGating = isAmbientGatingActive();
     const timeoutMs = ambientGating ? ambientIdleHangupMs : idleHangupMs;
+    optsRef.current.debugBus?.updateStatus({ idleSleepAt: Date.now() + timeoutMs });
     idleHangupTimerRef.current = setTimeout(() => {
       idleHangupTimerRef.current = null;
       if (!connectedRef.current) return;
       const shouldSleepToAmbient = isAmbientGatingActive() && Boolean(optsRef.current.onAmbientIdleSleep);
+      optsRef.current.debugBus?.emit({
+        kind: "lifecycle",
+        code: "idle_sleep",
+        label: shouldSleepToAmbient ? "Idle sleep to standby" : "Idle hangup",
+        detail: formatIdleHangupDuration(timeoutMs),
+      });
       setSuspended(true);
       disconnect({ keepalive: true, preserveSuspended: true });
       if (shouldSleepToAmbient) {
@@ -478,6 +518,11 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     const client = clientRef.current;
     const queue = responseQueueRef.current;
     if (!client || !connectedRef.current) return;
+    optsRef.current.debugBus?.emit({
+      kind: "barge",
+      code: "barge_triggered",
+      label: "Barge-in triggered",
+    });
     const events = buildBargeInEvents({
       responseActive: Boolean(queue?.isActive),
       itemId: activeAssistantItemIdRef.current,
@@ -512,6 +557,17 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     // If no local mic analyser is available, fall back gracefully to transcript-based barge-in.
     if (!optsRef.current.inputAnalyserRef.current) return;
     const floor = computeBargeFloor(rmsFramesRef.current, startedAtMs);
+    const threshold = Math.max(floor * LIVE_BARGE_FLOOR_MULTIPLIER, LIVE_BARGE_MIN_RMS);
+    optsRef.current.debugBus?.setGauges({
+      bargeWatchActive: true,
+      bargeFloor: floor,
+      bargeThreshold: threshold,
+    });
+    optsRef.current.debugBus?.updateStatus({
+      bargeWatchActive: true,
+      bargeFloor: floor,
+      bargeThreshold: threshold,
+    });
     const timer = setInterval(() => {
       if (
         !connectedRef.current ||
@@ -650,9 +706,25 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         optsRef.current.onHeardSpeechChange(true);
         const isSpeaking = playbackStartedAtRef.current !== null || queue.isActive;
         wasSpeakingAtSpeechStartRef.current = isSpeaking;
-        if (isSpeaking && optsRef.current.voiceBargeIn !== false && !isAmbientLoudnessBargeSuppressed()) {
-          // Confirm sustained local mic RMS above pre-speech noise floor before cutting off playback.
-          startBargeWatch(startedAt);
+        if (isSpeaking) {
+          if (optsRef.current.voiceBargeIn === false) {
+            optsRef.current.debugBus?.emit({
+              kind: "barge",
+              code: "barge_suppressed",
+              label: "Barge-in suppressed",
+              detail: "disabled",
+            });
+          } else if (isAmbientLoudnessBargeSuppressed()) {
+            optsRef.current.debugBus?.emit({
+              kind: "barge",
+              code: "barge_suppressed",
+              label: "Barge-in suppressed",
+              detail: "ambient",
+            });
+          } else {
+            // Confirm sustained local mic RMS above pre-speech noise floor before cutting off playback.
+            startBargeWatch(startedAt);
+          }
         }
         break;
       }
@@ -661,6 +733,14 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         userSpeakingRef.current = false;
         stopBargeWatch();
         optsRef.current.onHeardSpeechChange(false);
+        const nowPerf = perfNow();
+        lastSpeechStoppedPerfRef.current = nowPerf;
+        optsRef.current.debugBus?.emit({
+          kind: "latency",
+          code: "speech_stopped",
+          label: "Speech stopped",
+          perfMs: nowPerf,
+        });
         break;
       }
 
@@ -704,13 +784,37 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           latestSpeechStartedAtRef.current;
         if (itemId) speechStartedByItemRef.current.delete(itemId);
 
+        const nowPerf = perfNow();
+        const transcribeLatencyMs =
+          lastSpeechStoppedPerfRef.current !== null
+            ? Math.max(0, Math.round(nowPerf - lastSpeechStoppedPerfRef.current))
+            : undefined;
+        optsRef.current.debugBus?.emit({
+          kind: "latency",
+          code: "transcription_completed",
+          label: "Transcription completed",
+          turnId: itemId || undefined,
+          latencyMs: transcribeLatencyMs,
+          perfMs: nowPerf,
+        });
+
         const ambientGating = isAmbientGatingActive();
         const ambientWakePhrase = optsRef.current.ambientMode ? getActiveAmbientWakePhrase() : null;
-        const reason = junkReason(transcript, logprobs, {
+        const jv = junkVerdict(transcript, logprobs, {
           assistantSpeaking: overSpeech,
           agentName: optsRef.current.ambientMode && ambientWakePhrase ? ambientWakePhrase : optsRef.current.agentName,
         });
-        if (reason) {
+        if (jv.code !== "ok") {
+          optsRef.current.debugBus?.emit({
+            kind: "verdict",
+            code: jv.code,
+            label: jv.reason,
+            text: transcript,
+            logprob: jv.avgLogprob,
+            turnId: itemId || undefined,
+            latencyMs: transcribeLatencyMs,
+            counters: { droppedTurns: 1 },
+          });
           if (itemId) {
             client.send({ type: "conversation.item.delete", item_id: itemId });
           }
@@ -739,6 +843,17 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
         // Ambient mode gate: check wake-word / follow-up window BEFORE shouldIgnoreTurn so bare "Hey Flint" isn't dropped.
         if (ambientGating && !inFollowUp && !wake?.matched && !canConfirmByVoice) {
+          optsRef.current.debugBus?.emit({
+            kind: "verdict",
+            code: "no_wake_word",
+            label: "No wake word",
+            text: transcript,
+            logprob: jv.avgLogprob,
+            turnId: itemId || undefined,
+            latencyMs: transcribeLatencyMs,
+            redactable: true,
+            counters: { droppedTurns: 1 },
+          });
           if (itemId) {
             client.send({ type: "conversation.item.delete", item_id: itemId });
           }
@@ -752,6 +867,21 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
         if (pending) {
           if (canConfirmByVoice) {
+            lastTurnAcceptedPerfRef.current = nowPerf;
+            lastTurnIdRef.current = itemId || undefined;
+            optsRef.current.debugBus?.emit({
+              kind: "verdict",
+              code: "accepted",
+              label: "Decision voice confirmation",
+              text: transcript,
+              logprob: jv.avgLogprob,
+              turnId: itemId || undefined,
+              latencyMs: transcribeLatencyMs,
+              counters: {
+                acceptedTurns: 1,
+                ...(wake?.matched ? { wakeMatches: 1 } : {}),
+              },
+            });
             resetIdleTimer();
             if (ambientGating) optsRef.current.onAmbientWake?.();
             proposalReadbackStateRef.current = "idle";
@@ -779,6 +909,18 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
         // Bare wake word in Ambient mode ("Hey Flint?", "Okay Flint."): open 20s follow-up window, chime, and let Live respond.
         if (ambientGating && wake?.bareWake) {
+          lastTurnAcceptedPerfRef.current = nowPerf;
+          lastTurnIdRef.current = itemId || undefined;
+          optsRef.current.debugBus?.emit({
+            kind: "verdict",
+            code: "bare_wake",
+            label: "Bare wake word",
+            text: transcript,
+            logprob: jv.avgLogprob,
+            turnId: itemId || undefined,
+            latencyMs: transcribeLatencyMs,
+            counters: { wakeMatches: 1, acceptedTurns: 1 },
+          });
           optsRef.current.onAmbientWake?.();
           playVoiceEarcon(audioCtxRef.current, "ready", { enabled: optsRef.current.earconsEnabled });
           resetIdleTimer();
@@ -787,6 +929,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
             if (optsRef.current.voiceBargeIn !== false) {
               triggerBargeIn();
             } else {
+              optsRef.current.debugBus?.emit({
+                kind: "barge",
+                code: "barge_suppressed",
+                label: "Barge-in suppressed",
+                detail: "disabled",
+              });
               if (playbackStartedAtRef.current !== null) {
                 pendingTurnAfterPlaybackRef.current = true;
                 return;
@@ -806,14 +954,24 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           return;
         }
 
-        if (
-          shouldIgnoreTurn(transcript, {
-            lastAssistantText: lastAssistantTextRef.current,
-            agentName: optsRef.current.agentName,
-            ambientMode: ambientGating,
-            wakeMatched: Boolean(wake?.matched),
-          })
-        ) {
+        const ignoreVerdict = turnIgnoreVerdict(transcript, {
+          lastAssistantText: lastAssistantTextRef.current,
+          agentName: optsRef.current.agentName,
+          ambientMode: ambientGating,
+          wakeMatched: Boolean(wake?.matched),
+        });
+        if (ignoreVerdict.ignore) {
+          optsRef.current.debugBus?.emit({
+            kind: "verdict",
+            code: ignoreVerdict.code,
+            label: "Filler ignored",
+            detail: ignoreVerdict.reason,
+            text: transcript,
+            logprob: jv.avgLogprob,
+            turnId: itemId || undefined,
+            latencyMs: transcribeLatencyMs,
+            counters: { droppedTurns: 1 },
+          });
           if (itemId && !hasAffirmative(transcript)) {
             client.send({ type: "conversation.item.delete", item_id: itemId });
           }
@@ -824,6 +982,21 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         }
 
         // Only real, accepted turns reset the idle timer (and refresh the ambient follow-up window).
+        lastTurnAcceptedPerfRef.current = nowPerf;
+        lastTurnIdRef.current = itemId || undefined;
+        optsRef.current.debugBus?.emit({
+          kind: "verdict",
+          code: "accepted",
+          label: wake?.matched ? "Wake + accepted" : "Turn accepted",
+          text: transcript,
+          logprob: jv.avgLogprob,
+          turnId: itemId || undefined,
+          latencyMs: transcribeLatencyMs,
+          counters: {
+            acceptedTurns: 1,
+            ...(wake?.matched ? { wakeMatches: 1 } : {}),
+          },
+        });
         resetIdleTimer();
         if (ambientGating) {
           optsRef.current.onAmbientWake?.();
@@ -835,6 +1008,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           if (optsRef.current.voiceBargeIn !== false) {
             triggerBargeIn();
           } else {
+            optsRef.current.debugBus?.emit({
+              kind: "barge",
+              code: "barge_suppressed",
+              label: "Barge-in suppressed",
+              detail: "disabled",
+            });
             if (playbackStartedAtRef.current !== null) {
               pendingTurnAfterPlaybackRef.current = true;
               return;
@@ -859,6 +1038,16 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         resetIdleTimer();
         queue.onResponseCreated();
         ensureMicRmsSampler();
+        const nowPerf = perfNow();
+        const refPerf = lastSpeechStoppedPerfRef.current ?? lastTurnAcceptedPerfRef.current;
+        optsRef.current.debugBus?.emit({
+          kind: "latency",
+          code: "response_created",
+          label: "Response created",
+          turnId: lastTurnIdRef.current,
+          latencyMs: refPerf !== null ? Math.max(0, Math.round(nowPerf - refPerf)) : undefined,
+          perfMs: nowPerf,
+        });
         const resp = ev.response as { id?: unknown; metadata?: { kind?: unknown } } | undefined;
         if (typeof resp?.id === "string" && resp.metadata?.kind) {
           asideResponseIdsRef.current.add(resp.id);
@@ -883,6 +1072,20 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         resetIdleTimer();
         ensureMicRmsSampler();
         playbackStartedAtRef.current = Date.now();
+        const refPerf = lastSpeechStoppedPerfRef.current ?? lastTurnAcceptedPerfRef.current;
+        if (refPerf !== null) {
+          const nowPerf = perfNow();
+          optsRef.current.debugBus?.emit({
+            kind: "latency",
+            code: "first_audio",
+            label: "First audio",
+            turnId: lastTurnIdRef.current,
+            latencyMs: Math.max(0, Math.round(nowPerf - refPerf)),
+            perfMs: nowPerf,
+          });
+          lastSpeechStoppedPerfRef.current = null;
+          lastTurnAcceptedPerfRef.current = null;
+        }
         if (typeof ev.item_id === "string") {
           activeAssistantItemIdRef.current = ev.item_id;
         }
@@ -1001,6 +1204,16 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
         const dispatcher = ensureDispatcher();
         void dispatcher.dispatchToolCall(callId, name, rawArgs).then((result) => {
+          optsRef.current.debugBus?.emit({
+            kind: "tool",
+            code: result.ok ? "tool_ok" : "tool_error",
+            label: name,
+            detail: result.ok
+              ? (typeof result.status === "string" ? result.status : "ok")
+              : (typeof result.error === "string" ? result.error : "error"),
+            turnId: callId,
+            counters: { toolCalls: 1 },
+          });
           if (!connectedRef.current || clientRef.current !== client) return;
           client.send({
             type: "conversation.item.create",
@@ -1311,6 +1524,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       setConnected(true);
       if (negotiatedModel) setLiveModel(negotiatedModel);
       if (negotiatedVoice) setLiveVoice(negotiatedVoice);
+      optsRef.current.debugBus?.emit({
+        kind: "lifecycle",
+        code: "peer_connected",
+        label: "Live peer connected",
+        detail: [negotiatedModel, negotiatedVoice].filter(Boolean).join(" / ") || undefined,
+      });
       if (!connectOpts.preserveWatermarks || !watermarksSeededRef.current) {
         seedWatermarks();
       } else {
@@ -1419,6 +1638,14 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     pendingManualSpeechStartMsRef.current = speechStartMs;
     manualBufferWindowStartMsRef.current = Date.now();
     pendingManualCommitRef.current = true;
+    const nowPerf = perfNow();
+    lastSpeechStoppedPerfRef.current = nowPerf;
+    optsRef.current.debugBus?.emit({
+      kind: "latency",
+      code: "speech_stopped",
+      label: "Manual send committed",
+      perfMs: nowPerf,
+    });
     resetIdleTimer();
     playVoiceEarcon(audioCtxRef.current, "sent", { enabled: optsRef.current.earconsEnabled });
     optsRef.current.onStateChange("thinking");

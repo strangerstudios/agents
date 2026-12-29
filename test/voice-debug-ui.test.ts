@@ -1,0 +1,559 @@
+// Mounted React + jsdom behavioral tests for:
+// 1. Live & Dictate/Standby debug bus verdict instrumentation (useVoiceMode + useLiveVoice)
+// 2. WorkspaceViewMenu `⋯` overflow popover (hidden when empty, Escape preventDefault + focus return,
+//    outside pointerdown close, ARIA roles in stacked vs single-view, active dot & badge rollup)
+// 3. VoiceDebugPanel UI (empty state, pausedAway banner, Standby pill without "0 cost", verdict badges,
+//    and Copy diagnostic JSON default redaction + opt-in unredacted export)
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { register } from "node:module";
+import { JSDOM } from "jsdom";
+import type { ComposerVoice } from "../lib/use-voice-mode";
+import type { WorkspaceLayout } from "../lib/workspace-layout";
+
+register("./fixtures/tsx-loader.mjs", import.meta.url);
+
+const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+  url: "http://127.0.0.1:3018/",
+});
+const win = dom.window;
+
+const fakeMicByteValue = 128;
+class FakeAnalyserNode {
+  fftSize = 512;
+  smoothingTimeConstant = 0.6;
+  getByteTimeDomainData(buf: Uint8Array) { buf.fill(fakeMicByteValue); }
+  connect() {}
+  disconnect() {}
+}
+
+class FakeAudioContext {
+  destination = { __isAudioDestination: true };
+  state: "running" | "suspended" | "closed" = "running";
+  createAnalyser() { return new FakeAnalyserNode(); }
+  createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+  createBufferSource() {
+    return { buffer: null, onended: null, connect() {}, disconnect() {}, start() {}, stop() {} };
+  }
+  async decodeAudioData() { return { duration: 0.2 } as unknown as AudioBuffer; }
+  async resume() { this.state = "running"; }
+  async close() { this.state = "closed"; }
+}
+
+class FakeMediaRecorder {
+  static isTypeSupported() { return true; }
+  state: "inactive" | "recording" = "inactive";
+  mimeType = "audio/webm";
+  ondataavailable: ((e: { data: Blob }) => void) | null = null;
+  onstop: (() => void) | null = null;
+  start() { this.state = "recording"; }
+  stop() {
+    if (this.state === "inactive") return;
+    this.state = "inactive";
+    this.ondataavailable?.({ data: new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }) });
+    this.onstop?.();
+  }
+}
+
+const fakeMicTrack = { readyState: "live", enabled: true, stop() {} };
+const fakeStream = {
+  getAudioTracks: () => [fakeMicTrack],
+  getTracks: () => [fakeMicTrack],
+};
+
+let copiedClipboardText = "";
+Object.defineProperty(win.navigator, "mediaDevices", {
+  value: { getUserMedia: async () => fakeStream },
+  configurable: true,
+});
+Object.defineProperty(win.navigator, "clipboard", {
+  value: {
+    writeText: async (text: string) => {
+      copiedClipboardText = text;
+    },
+  },
+  configurable: true,
+});
+
+// Provide PointerEvent polyfill in jsdom if absent.
+const PointerEventCtor = (win as unknown as { PointerEvent?: typeof Event }).PointerEvent ?? win.MouseEvent;
+
+Object.assign(globalThis, {
+  window: win,
+  document: win.document,
+  HTMLElement: win.HTMLElement,
+  HTMLInputElement: win.HTMLInputElement,
+  HTMLButtonElement: win.HTMLButtonElement,
+  HTMLCanvasElement: win.HTMLCanvasElement,
+  KeyboardEvent: win.KeyboardEvent,
+  MouseEvent: win.MouseEvent,
+  PointerEvent: PointerEventCtor,
+  Event: win.Event,
+  DOMException: win.DOMException,
+  AudioContext: FakeAudioContext,
+  MediaRecorder: FakeMediaRecorder,
+  requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 16),
+  cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
+  IS_REACT_ACT_ENVIRONMENT: true,
+});
+Object.defineProperty(globalThis, "navigator", { value: win.navigator, configurable: true });
+
+const React = await import("react");
+const { act } = React;
+const { createRoot } = await import("react-dom/client");
+
+const { setFeatures } = await import("../lib/features-client" + ".ts");
+const { VOICE_PREFS_STORAGE_KEY } = await import("../lib/voice" + ".ts");
+const { createVoiceDebugBus } = await import("../lib/voice-debug" + ".ts");
+const { useVoiceMode } = await import("../lib/use-voice-mode" + ".ts");
+const { WorkspaceViewMenu } = await import("../components/workspace/workspace-panel" + ".tsx");
+const { VoiceDebugPanel } = await import("../components/workspace/voice-debug-panel" + ".tsx");
+
+setFeatures([
+  { id: "chat.voice", label: "Voice mode", stage: "beta", default: false, enabled: true, override: true },
+]);
+
+const originalFetch = globalThis.fetch;
+after(() => {
+  globalThis.fetch = originalFetch;
+});
+
+async function flushTicks(count = 5) {
+  for (let i = 0; i < count; i++) {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+  }
+}
+
+function mountContainer() {
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container);
+  return {
+    container,
+    root,
+    unmount: async () => {
+      await act(async () => { root.unmount(); });
+      container.remove();
+    },
+  };
+}
+
+// ─── 1. Mounted hook verdict instrumentation (Live + Dictate/Standby) ───
+
+test("useVoiceMode + useLiveVoice emit structured verdicts for Live low_confidence, ambient no_wake_word, accepted, and barge_suppressed", async () => {
+  win.localStorage.setItem(
+    VOICE_PREFS_STORAGE_KEY,
+    JSON.stringify({ mode: "live", ambientMode: true, ambientWakeWord: "Flint", voiceBargeIn: true }),
+  );
+  globalThis.fetch = (async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch;
+
+  let onLiveEvent: ((ev: Record<string, unknown>) => void) | null = null;
+  let latestVoice!: ComposerVoice;
+
+  function Harness({ onVoice }: { onVoice: (v: ComposerVoice) => void }) {
+    const v = useVoiceMode({
+      enabled: true,
+      activeThreadId: "t_live_dbg",
+      agentName: "Flint",
+      assistantMessages: [],
+      transcriptReady: true,
+      isChatActive: false,
+      onSubmitMessage: () => {},
+      liveConnectWebRtc: async (opts: { onEvent: (ev: Record<string, unknown>) => void }) => {
+        onLiveEvent = opts.onEvent;
+        return {
+          callId: "call_dbg_1",
+          send: () => true,
+          setTrack: async () => {},
+          close: () => {},
+        };
+      },
+    });
+    onVoice(v);
+    return null;
+  }
+
+  const m = mountContainer();
+  try {
+    await act(async () => { m.root.render(React.createElement(Harness, { onVoice: (v: ComposerVoice) => { latestVoice = v; } })); });
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+
+    // Wake Live from Ambient Standby so peer connects.
+    await act(async () => { latestVoice.wakeAmbient(); });
+    await flushTicks(6);
+    assert.ok(onLiveEvent, "expected Live WebRTC to connect");
+
+    // Expire follow-up window by sleeping ambient so wake gating is active while Live stays connected.
+    await act(async () => { latestVoice.sleepAmbient(); });
+    await flushTicks(3);
+
+    // 1. Live junk drop: low_confidence with exact logprob
+    await act(async () => {
+      onLiveEvent!({ type: "input_audio_buffer.speech_stopped" });
+      onLiveEvent!({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "item_low",
+        transcript: "muffled gaming chatter",
+        logprobs: [{ logprob: -0.9 }, { logprob: -1.0 }],
+      });
+    });
+
+    // 2. Live ambient no_wake_word drop (redactable: true)
+    await act(async () => {
+      onLiveEvent!({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "item_nowake",
+        transcript: "guys rotate to the left flank",
+        logprobs: [{ logprob: -0.15 }],
+      });
+    });
+
+    // 3. Live accepted turn (with wake word)
+    await act(async () => {
+      onLiveEvent!({ type: "input_audio_buffer.speech_stopped" });
+      onLiveEvent!({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "item_ok",
+        transcript: "Flint check the test status",
+        logprobs: [{ logprob: -0.12 }],
+      });
+    });
+
+    // 4. Live barge_suppressed (ambient loudness suppression while assistant is speaking)
+    await act(async () => {
+      onLiveEvent!({ type: "response.created", response: { id: "resp_1" } });
+      onLiveEvent!({ type: "output_audio_buffer.started", item_id: "asst_1", response_id: "resp_1" });
+      onLiveEvent!({ type: "input_audio_buffer.speech_started", item_id: "item_barge" });
+    });
+
+    await flushTicks(4);
+    const snap = latestVoice.debugBus.getSnapshot();
+    const lowEv = snap.events.find((e) => e.code === "low_confidence");
+    const noWakeEv = snap.events.find((e) => e.code === "no_wake_word");
+    const acceptedEv = snap.events.find((e) => e.code === "accepted");
+    const bargeSuppEv = snap.events.find((e) => e.code === "barge_suppressed");
+    const firstAudioEv = snap.events.find((e) => e.code === "first_audio");
+
+    assert.ok(lowEv, "expected low_confidence verdict");
+    assert.equal(lowEv.logprob, -0.95);
+    assert.ok(noWakeEv, "expected no_wake_word verdict");
+    assert.equal(noWakeEv.redactable, true);
+    assert.ok(acceptedEv, "expected accepted verdict");
+    assert.equal(acceptedEv.text, "Flint check the test status");
+    assert.ok(bargeSuppEv, "expected barge_suppressed event");
+    assert.equal(bargeSuppEv.detail, "ambient");
+    assert.ok(firstAudioEv, "expected client-observed first_audio latency event");
+    assert.equal(snap.acceptedTurns, 1);
+    assert.equal(snap.droppedTurns, 2);
+    assert.equal(snap.wakeMatches, 1);
+
+    await act(async () => { latestVoice.stop(); });
+  } finally {
+    await m.unmount();
+  }
+});
+
+test("useVoiceMode emits Dictate/Standby no_wake_word verdict and increments standbyTranscribeCalls", async () => {
+  win.localStorage.setItem(
+    VOICE_PREFS_STORAGE_KEY,
+    JSON.stringify({ mode: "dictate", ambientMode: true, ambientWakeWord: "Flint", dictateEngine: "batch" }),
+  );
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/api/transcribe")) {
+      return new Response(JSON.stringify({ text: "just talking to my squad in discord" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  let latestVoice!: ComposerVoice;
+  const submitted: string[] = [];
+
+  function Harness({ onVoice }: { onVoice: (v: ComposerVoice) => void }) {
+    const v = useVoiceMode({
+      enabled: true,
+      activeThreadId: "t_dict_dbg",
+      agentName: "Flint",
+      assistantMessages: [],
+      transcriptReady: true,
+      isChatActive: false,
+      onSubmitMessage: (t: string) => { submitted.push(t); },
+    });
+    onVoice(v);
+    return null;
+  }
+
+  const m = mountContainer();
+  try {
+    await act(async () => { m.root.render(React.createElement(Harness, { onVoice: (v: ComposerVoice) => { latestVoice = v; } })); });
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+
+    assert.equal(latestVoice.debugBus.getSnapshot().peerStatus, "standby");
+
+    // Trigger clip submission via sendNow while in Dictate ambient standby.
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(8);
+
+    const snap = latestVoice.debugBus.getSnapshot();
+    assert.equal(submitted.length, 0, "no_wake_word chatter must not be submitted");
+    assert.equal(snap.standbyTranscribeCalls, 1);
+    assert.equal(snap.droppedTurns, 1);
+    const noWake = snap.events.find((e) => e.code === "no_wake_word");
+    assert.ok(noWake, "expected Dictate standby no_wake_word verdict");
+    assert.equal(noWake.redactable, true);
+
+    await act(async () => { latestVoice.stop(); });
+  } finally {
+    await m.unmount();
+  }
+});
+
+// ─── 2. WorkspaceViewMenu `⋯` Overflow Menu ───
+
+test("WorkspaceViewMenu hides `⋯` when no overflow views exist", async () => {
+  const m = mountContainer();
+  try {
+    const views = [
+      { id: "changed", label: "Changed", render: () => null },
+      { id: "files", label: "Files", render: () => null },
+    ];
+    const layout: WorkspaceLayout = { open: ["changed"], collapsed: [], maximized: null };
+    await act(async () => {
+      m.root.render(
+        React.createElement(WorkspaceViewMenu, {
+          views,
+          layout,
+          stack: true,
+          onOpen: () => {},
+          onClose: () => {},
+        }),
+      );
+    });
+    assert.equal(m.container.querySelector('[aria-label="More views"]'), null);
+  } finally {
+    await m.unmount();
+  }
+});
+
+test("WorkspaceViewMenu `⋯` popover handles Escape preventDefault + focus return, outside pointerdown, ARIA roles, active dot & badge rollup", async () => {
+  const m = mountContainer();
+  try {
+    const opened: string[] = [];
+    const closed: string[] = [];
+    const baseViews = [
+      { id: "changed", label: "Changed", render: () => null },
+      { id: "voice-debug", label: "Voice Debug", hint: "Live audio and verdicts", tier: "overflow" as const, render: () => null },
+      { id: "plugin:metrics", label: "Metrics", hint: "Plugin metrics", tier: "overflow" as const, badge: 3, render: () => null },
+    ];
+    const layout: WorkspaceLayout = { open: ["changed", "voice-debug"], collapsed: [], maximized: null };
+
+    await act(async () => {
+      m.root.render(
+        React.createElement(WorkspaceViewMenu, {
+          views: baseViews,
+          layout,
+          stack: true,
+          onOpen: (id: string) => opened.push(id),
+          onClose: (id: string) => closed.push(id),
+        }),
+      );
+    });
+
+    const trigger = m.container.querySelector('button[aria-label="More views"]') as HTMLButtonElement | null;
+    assert.ok(trigger, "expected More views trigger");
+    assert.equal(trigger.getAttribute("aria-haspopup"), "menu");
+    assert.equal(trigger.getAttribute("aria-expanded"), "false");
+    // Rolled-up badge count from overflow views (3)
+    assert.equal(trigger.textContent?.trim(), "3");
+
+    // Open popover -> moves focus to first item
+    await act(async () => { trigger.click(); });
+    assert.equal(trigger.getAttribute("aria-expanded"), "true");
+    const menu = m.container.querySelector('[role="menu"]');
+    assert.ok(menu, "expected popover menu");
+    const items = [...menu.querySelectorAll('[role="menuitemcheckbox"]')] as HTMLButtonElement[];
+    assert.equal(items.length, 2);
+    assert.equal(win.document.activeElement, items[0], "focus should move to first item on open");
+    assert.equal(items[0].getAttribute("aria-checked"), "true");
+    assert.equal(items[1].getAttribute("aria-checked"), "false");
+
+    // Stacked mode click toggles open/close
+    await act(async () => { items[0].click(); });
+    assert.deepEqual(closed, ["voice-debug"]);
+    await act(async () => { items[1].click(); });
+    assert.deepEqual(opened, ["plugin:metrics"]);
+
+    // Escape calls preventDefault() + stopPropagation() BEFORE window listener, closes menu, restores focus to trigger
+    let windowSawUnpreventedEscape = false;
+    const onWinKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        windowSawUnpreventedEscape = true;
+      }
+    };
+    win.addEventListener("keydown", onWinKey);
+    const esc = new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    await act(async () => { items[0].dispatchEvent(esc); });
+    win.removeEventListener("keydown", onWinKey);
+
+    assert.equal(esc.defaultPrevented, true, "Escape must call preventDefault()");
+    assert.equal(windowSawUnpreventedEscape, false, "window handler must not see unprevented Escape");
+    assert.equal(m.container.querySelector('[role="menu"]'), null, "menu should close on Escape");
+    assert.equal(win.document.activeElement, trigger, "focus should return to `⋯` trigger on Escape");
+
+    // Re-open and verify outside pointerdown closes the menu
+    await act(async () => { trigger.click(); });
+    assert.ok(m.container.querySelector('[role="menu"]'));
+    await act(async () => {
+      win.document.body.dispatchEvent(new PointerEventCtor("pointerdown", { bubbles: true }));
+    });
+    assert.equal(m.container.querySelector('[role="menu"]'), null, "outside pointerdown should close menu");
+
+    // Active dot when overflow view is open and overflowBadge === 0
+    const noBadgeViews = [
+      { id: "changed", label: "Changed", render: () => null },
+      { id: "voice-debug", label: "Voice Debug", tier: "overflow" as const, render: () => null },
+    ];
+    await act(async () => {
+      m.root.render(
+        React.createElement(WorkspaceViewMenu, {
+          views: noBadgeViews,
+          layout: { open: ["changed", "voice-debug"], collapsed: [], maximized: null },
+          stack: false,
+          onOpen: (id: string) => opened.push(id),
+          onClose: (id: string) => closed.push(id),
+        }),
+      );
+    });
+    const dotTrigger = m.container.querySelector('button[aria-label="More views"]') as HTMLButtonElement;
+    assert.ok(dotTrigger.querySelector('span[aria-hidden]'), "expected subtle active dot when overflow view open");
+
+    // Single-view mode (`stack=false`) uses menuitemradio, calls onOpen, closes menu, never calls onClose
+    const beforeCloseCount = closed.length;
+    await act(async () => { dotTrigger.click(); });
+    const radios = [...m.container.querySelectorAll('[role="menuitemradio"]')] as HTMLButtonElement[];
+    assert.equal(radios.length, 1);
+    await act(async () => { radios[0].click(); });
+    assert.equal(closed.length, beforeCloseCount, "single-view mode must not call onClose");
+    assert.equal(opened[opened.length - 1], "voice-debug");
+    assert.equal(m.container.querySelector('[role="menu"]'), null, "single-view click must close menu");
+  } finally {
+    await m.unmount();
+  }
+});
+
+// ─── 3. VoiceDebugPanel UI ───
+
+test("VoiceDebugPanel renders empty state, pausedAway banner, Standby pill, verdict badges, and Copy JSON redaction", async () => {
+  const m = mountContainer();
+  try {
+    const bus = createVoiceDebugBus();
+    const inRef = { current: null };
+    const outRef = { current: null };
+
+    // 1. Empty state when off
+    await act(async () => {
+      m.root.render(
+        React.createElement(VoiceDebugPanel, {
+          bus,
+          inputAnalyserRef: inRef,
+          outputAnalyserRef: outRef,
+          visible: true,
+        }),
+      );
+    });
+    assert.match(
+      m.container.textContent || "",
+      /Voice Mode is off — start Voice in the composer to see live audio and turn decisions\./,
+    );
+
+    // 2. Standby + pausedAway + verdicts
+    await act(async () => {
+      bus.updateStatus({
+        mode: "live",
+        state: "listening",
+        peerStatus: "standby",
+        audioGate: "closed",
+        ambientMode: true,
+        ambientWakePhrase: "Flint",
+        pausedAway: true,
+        voiceThreadId: "t_other",
+      });
+      bus.incrementCounter("standbyTranscribeCalls", 3);
+      bus.emit({
+        kind: "verdict",
+        code: "no_wake_word",
+        label: "No wake word",
+        text: "private squad callout on ridge",
+        redactable: true,
+        counters: { droppedTurns: 1 },
+      });
+      bus.emit({
+        kind: "verdict",
+        code: "low_confidence",
+        label: "low-confidence -0.95",
+        text: "mumble",
+        logprob: -0.95,
+        counters: { droppedTurns: 1 },
+      });
+      bus.emit({
+        kind: "verdict",
+        code: "accepted",
+        label: "Wake + accepted",
+        text: "Flint check status",
+        latencyMs: 245,
+        counters: { acceptedTurns: 1, wakeMatches: 1 },
+      });
+      bus.emit({
+        kind: "barge",
+        code: "barge_suppressed",
+        label: "Barge-in suppressed",
+        detail: "ambient",
+      });
+    });
+
+    const text = m.container.textContent || "";
+    assert.match(text, /Voice is running in another chat/);
+    assert.match(text, /Standby · no Realtime/);
+    assert.equal(/0 cost/i.test(text), false, "must NEVER say '0 cost'");
+    assert.match(text, /Standby STT: 3/);
+    assert.match(text, /ACCEPTED/);
+    assert.match(text, /NO WAKE/);
+    assert.match(text, /LOW CONF/);
+    assert.match(text, /SUPPRESSED/);
+    assert.match(text, /lp -0\.95/);
+    assert.match(text, /245ms client-observed/);
+
+    // 3. Copy diagnostic JSON redacts no_wake_word by default
+    copiedClipboardText = "";
+    const copyBtn = [...m.container.querySelectorAll("button")].find((b) =>
+      (b.textContent || "").includes("Copy diagnostic JSON"),
+    );
+    assert.ok(copyBtn, "expected Copy diagnostic JSON button");
+    await act(async () => { copyBtn.click(); });
+    await flushTicks(2);
+    assert.ok(copiedClipboardText.length > 0);
+    assert.equal(copiedClipboardText.includes("private squad callout"), false, "default export must redact standby chatter");
+    assert.match(copiedClipboardText, /\[redacted 5 words\]/);
+
+    // 4. Opt-in checkbox includes unredacted standby chatter in export
+    const checkbox = m.container.querySelector('input[type="checkbox"]') as HTMLInputElement | null;
+    assert.ok(checkbox, "expected opt-in checkbox");
+    assert.equal(checkbox.checked, false, "checkbox must be unchecked by default");
+    await act(async () => { checkbox.click(); });
+    assert.equal(checkbox.checked, true);
+
+    copiedClipboardText = "";
+    await act(async () => { copyBtn.click(); });
+    await flushTicks(2);
+    assert.match(copiedClipboardText, /private squad callout on ridge/);
+  } finally {
+    await m.unmount();
+  }
+});

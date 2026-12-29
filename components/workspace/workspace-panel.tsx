@@ -7,15 +7,17 @@
  * a time and the toggles switch between them.
  */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { closeView as closeLayoutView, moveView, openView, readLayout, resizeViews, writeLayout, type WorkspaceLayout } from "@/lib/workspace-layout";
+import { closeView as closeLayoutView, moveView, openView, partitionWorkspaceViews, readLayout, resizeViews, writeLayout, type WorkspaceLayout, type WorkspaceViewTier } from "@/lib/workspace-layout";
 
-export { closeView, normalizeLayout, openView, type WorkspaceLayout } from "@/lib/workspace-layout";
+export { closeView, normalizeLayout, openView, partitionWorkspaceViews, type WorkspaceLayout, type WorkspaceViewTier } from "@/lib/workspace-layout";
 
 export type WorkspaceViewSpec = {
   id: string;
   label: string;
   /** Short hint for the View menu. */
   hint?: string;
+  /** Toolbar placement: pinned primary icon or inside the `⋯` overflow menu. Defaults to `"primary"`. */
+  tier?: WorkspaceViewTier;
   /** Optional attention count badge shown on the view's toolbar toggle. */
   badge?: number;
   /** Optional action buttons rendered in the card header before Maximize/Close. */
@@ -51,7 +53,22 @@ const VIEW_ICONS: Record<string, string> = {
   artifacts: "M6 3h9l4 4v14H6zM14 3v5h5",
   terminal: "M4 17l6-6-6-6M12 19h8",
   browser: "M12 3a9 9 0 100 18 9 9 0 000-18zM3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18",
+  "voice-debug": "M3 12h3l2.5-6 3 12 2.5-8 2 2h5",
 };
+
+const moreIcon = (
+  <svg aria-hidden className="h-3.5 w-3.5" fill="currentColor" viewBox="0 0 24 24">
+    <circle cx="5" cy="12" r="1.75" />
+    <circle cx="12" cy="12" r="1.75" />
+    <circle cx="19" cy="12" r="1.75" />
+  </svg>
+);
+
+const checkIcon = (
+  <svg aria-hidden className="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth={2.2} viewBox="0 0 24 24">
+    <path d="M5 13l4 4L19 7" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
 
 function ViewIcon({ view }: { view: WorkspaceViewSpec }) {
   const d = VIEW_ICONS[view.id];
@@ -64,9 +81,9 @@ function ViewIcon({ view }: { view: WorkspaceViewSpec }) {
 }
 
 /**
- * One toggle per available view in the panel header: filled when the view is
- * open. With `stack` on a click opens or closes that view; with it off a click
- * switches to it.
+ * One toggle per primary view in the panel header, plus a `⋯` overflow menu
+ * for secondary/plugin views when any exist. With `stack` on a click opens or
+ * closes that view; with it off a click switches to it.
  */
 export function WorkspaceViewMenu({
   views,
@@ -81,6 +98,45 @@ export function WorkspaceViewMenu({
   onOpen: (id: string) => void;
   onClose?: (id: string) => void;
 }) {
+  const { primary, overflow, hasOpenOverflow, overflowBadge } = partitionWorkspaceViews(views, layout.open);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const closeMenu = useCallback((returnFocus: boolean) => {
+    setMenuOpen(false);
+    if (returnFocus) {
+      triggerRef.current?.focus();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    itemRefs.current[0]?.focus();
+    const onDown = (e: PointerEvent) => {
+      if (!wrapRef.current?.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    // Claim Escape in capture phase before brew-chat-workspace's window Escape handler interrupts the turn.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenu(true);
+      }
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [closeMenu, menuOpen]);
+
+  const effectiveMenuOpen = menuOpen && overflow.length > 0;
+
   return (
     <div
       aria-label="Views"
@@ -88,7 +144,7 @@ export function WorkspaceViewMenu({
       role="toolbar"
       style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-input-bg, var(--fg-elevated))" }}
     >
-      {views.map((v) => {
+      {primary.map((v) => {
         const open = layout.open.includes(v.id);
         const action = !stack ? (open ? `${v.label} (showing)` : `Show ${v.label}`) : open ? `Hide ${v.label}` : `Show ${v.label}`;
         return (
@@ -114,6 +170,116 @@ export function WorkspaceViewMenu({
           </button>
         );
       })}
+      {overflow.length > 0 && (
+        <div className="relative flex" ref={wrapRef}>
+          <button
+            ref={triggerRef}
+            aria-expanded={effectiveMenuOpen}
+            aria-haspopup="menu"
+            aria-label="More views"
+            className="relative flex h-6 w-7 items-center justify-center rounded transition hover:opacity-80"
+            onClick={() => setMenuOpen((o) => !o)}
+            style={effectiveMenuOpen || hasOpenOverflow ? { background: "var(--fg-accent-subtle-bg)", color: "var(--fg-accent)" } : { color: "var(--fg-text-dim)" }}
+            title="More views"
+            type="button"
+          >
+            {moreIcon}
+            {overflowBadge > 0 ? (
+              <span
+                className="absolute -right-1 -top-1 flex h-3.5 min-w-[14px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none tabular-nums"
+                style={{ background: "var(--fg-state-attention)", color: "#FFFFFF" }}
+              >
+                {overflowBadge > 9 ? "9+" : overflowBadge}
+              </span>
+            ) : hasOpenOverflow ? (
+              <span
+                aria-hidden
+                className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full"
+                style={{ background: "var(--fg-accent)" }}
+              />
+            ) : null}
+          </button>
+          {effectiveMenuOpen && (
+            <div
+              aria-label="More views"
+              className="absolute right-0 top-full z-40 mt-1 min-w-[14rem] max-w-[18rem] rounded-lg border p-1 shadow-lg"
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  closeMenu(true);
+                  return;
+                }
+                const items = itemRefs.current.slice(0, overflow.length).filter((el): el is HTMLButtonElement => el !== null);
+                if (items.length === 0) return;
+                const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  items[(idx + 1) % items.length]?.focus();
+                } else if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  items[(idx - 1 + items.length) % items.length]?.focus();
+                } else if (e.key === "Home") {
+                  e.preventDefault();
+                  items[0]?.focus();
+                } else if (e.key === "End") {
+                  e.preventDefault();
+                  items[items.length - 1]?.focus();
+                }
+              }}
+              role="menu"
+              style={{ background: "var(--fg-elevated)", borderColor: "var(--fg-elevated-border, var(--fg-panel-border))" }}
+            >
+              {overflow.map((v, i) => {
+                const open = layout.open.includes(v.id);
+                return (
+                  <button
+                    key={v.id}
+                    ref={(el) => { itemRefs.current[i] = el; }}
+                    aria-checked={open}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition hover:opacity-80 focus:outline-none focus-visible:ring-1"
+                    onClick={() => {
+                      if (stack) {
+                        if (open && onClose) onClose(v.id);
+                        else if (!open) onOpen(v.id);
+                      } else {
+                        onOpen(v.id);
+                        closeMenu(true);
+                      }
+                    }}
+                    role={stack ? "menuitemcheckbox" : "menuitemradio"}
+                    style={{ color: open ? "var(--fg-accent)" : "var(--fg-text)" }}
+                    type="button"
+                  >
+                    <span className="flex h-4 w-4 shrink-0 items-center justify-center" style={{ color: open ? "var(--fg-accent)" : "var(--fg-text-muted)" }}>
+                      <ViewIcon view={v} />
+                    </span>
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate font-medium">{v.label}</span>
+                      {v.hint && (
+                        <span className="truncate text-[10px] leading-tight" style={{ color: "var(--fg-text-dim)" }}>
+                          {v.hint}
+                        </span>
+                      )}
+                    </span>
+                    {typeof v.badge === "number" && v.badge > 0 && (
+                      <span
+                        className="flex h-4 min-w-[16px] shrink-0 items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none tabular-nums"
+                        style={{ background: "var(--fg-state-attention)", color: "#FFFFFF" }}
+                      >
+                        {v.badge > 9 ? "9+" : v.badge}
+                      </span>
+                    )}
+                    <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center" style={{ color: "var(--fg-accent)" }}>
+                      {open ? checkIcon : null}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

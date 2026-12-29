@@ -15,8 +15,47 @@ const LAST_LAYOUT_KEY = "agents-ws-layout:last";
 const INDEX_KEY = "agents-ws-layout:index";
 /** Per-chat layouts kept in this browser; older ones are dropped. */
 const MAX_SAVED = 60;
-/** Views that start server sessions; a chat only opens them from its own saved layout, never the "last used" fallback. */
-const NO_INHERIT = new Set(["terminal"]);
+/** Views that start server sessions or are session-local diagnostics; never inherited from "last used". */
+const NO_INHERIT = new Set(["terminal", "voice-debug"]);
+
+export type WorkspaceViewTier = "primary" | "overflow";
+
+export type PartitionableWorkspaceView = {
+  id: string;
+  tier?: WorkspaceViewTier;
+  badge?: number;
+};
+
+export type WorkspaceViewPartition<T extends PartitionableWorkspaceView> = {
+  primary: T[];
+  overflow: T[];
+  hasOpenOverflow: boolean;
+  overflowBadge: number;
+};
+
+/** Split workspace views into pinned toolbar icons vs `⋯` overflow menu items, with open/badge rollups. */
+export function partitionWorkspaceViews<T extends PartitionableWorkspaceView>(
+  views: readonly T[],
+  openIds: readonly string[] = [],
+): WorkspaceViewPartition<T> {
+  const primary: T[] = [];
+  const overflow: T[] = [];
+  const openSet = new Set(openIds);
+  let hasOpenOverflow = false;
+  let overflowBadge = 0;
+  for (const v of views) {
+    if (v.tier === "overflow") {
+      overflow.push(v);
+      if (openSet.has(v.id)) hasOpenOverflow = true;
+      if (typeof v.badge === "number" && Number.isFinite(v.badge) && v.badge > 0) {
+        overflowBadge += v.badge;
+      }
+    } else {
+      primary.push(v);
+    }
+  }
+  return { primary, overflow, hasOpenOverflow, overflowBadge };
+}
 
 export function readLayout(key: string): WorkspaceLayout | null {
   try {

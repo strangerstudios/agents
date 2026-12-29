@@ -51,6 +51,7 @@ import { WorkspacePane, WorkspaceTerminal, WorkspacesView } from "./workspace-pa
 import { BrowserView } from "./workspace/browser-view";
 import { browserProfileFor } from "@/lib/browser/profile";
 import { WorkspacePanel, WorkspaceViewMenu, closeView, normalizeLayout, openView, useWorkspaceLayoutStore, type WorkspaceViewSpec } from "./workspace/workspace-panel";
+import { VoiceDebugPanel } from "./workspace/voice-debug-panel";
 import { DecisionsPanel, type DecisionFocusTarget } from "./orchestrator/decisions-panel";
 import { FOCUS_DECISION_EVENT } from "./orchestrator/decision-chip";
 import { WorkspaceChanges } from "./workspace-changes";
@@ -3547,6 +3548,7 @@ export function BrewChatWorkspace() {
       ? workspaceViewsVisible(wsLayoutStore, wsDefaultView, wsStack, ["files"])
       : wsView === "files"
   );
+  const wsVoiceDebugPaneOpen = wsPanelVisible && wsViewsOn && workspaceViewsVisible(wsLayoutStore, wsDefaultView, wsStack, ["voice-debug"]);
 
   // Open a workspace file from a chat message link via the same Files-pane path used by Changed files.
   const openWorkspaceFileActionRef = useRef<(relPath: string) => void>(() => {});
@@ -5384,11 +5386,29 @@ export function BrewChatWorkspace() {
       wsViewSpecs.push({ id: "browser", label: "Browser", hint: "A shared browser you and the agent both drive", render: () => <BrowserView agentName={activeAgent ? getAgentLabel(activeAgent.name) : undefined} profile={browserProfileFor(activeThread?.workspaceId)} /> });
     }
     if (wsViewsOn) {
+      // Plain chats without a workspace don't have the 3rd-column panel; gate Voice Debug strictly on
+      // feature flag + browser support (never voice.active or voiceModeAllowed) so normalizeLayout never drops an open panel.
+      if (featureEnabled("chat.voice") && voice.supported) {
+        wsViewSpecs.push({
+          id: "voice-debug",
+          label: "Voice Debug",
+          hint: "Live mic meter, turn verdicts, and voice diagnostics",
+          tier: "overflow",
+          render: () => (
+            <VoiceDebugPanel
+              bus={voice.debugBus}
+              inputAnalyserRef={voice.inputAnalyserRef}
+              outputAnalyserRef={voice.outputAnalyserRef}
+              visible={wsVoiceDebugPaneOpen}
+            />
+          ),
+        });
+      }
       for (const pv of applyFilters<PluginWorkspaceView[]>("workspace:views", [])) {
         if (!featureAllows(pv, featureEnabled) || (pv.adminOnly && !wsIsAdmin)) continue;
         const ViewComponent = getComponent(pv.component);
         if (!ViewComponent) continue;
-        wsViewSpecs.push({ id: `plugin:${pv.id}`, label: pv.label, hint: pv.hint, render: () => (
+        wsViewSpecs.push({ id: `plugin:${pv.id}`, label: pv.label, hint: pv.hint, tier: pv.tier ?? "overflow", render: () => (
           <ViewComponent refreshNonce={workspaceFilesNonce} threadId={activeThreadId} workspaceId={activeThread?.workspaceId ?? null} />
         ) });
       }

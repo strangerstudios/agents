@@ -1,0 +1,716 @@
+"use client";
+
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import {
+  buildDiagnosticJson,
+  perfNow,
+  type VoiceDebugBus,
+  type VoiceDebugEvent,
+  type VoiceDebugPeerStatus,
+} from "@/lib/voice-debug";
+import {
+  computeBargeFloor,
+  LIVE_BARGE_FLOOR_MULTIPLIER,
+  LIVE_BARGE_MIN_RMS,
+  type RmsFrame,
+} from "@/lib/voice-live";
+
+export type VoiceDebugPanelProps = {
+  bus: VoiceDebugBus;
+  inputAnalyserRef: RefObject<AnalyserNode | null>;
+  outputAnalyserRef: RefObject<AnalyserNode | null>;
+  visible: boolean;
+};
+
+const HISTORY_WINDOW_MS = 3_000;
+const METER_MAX_RMS = 0.25;
+const GAUGE_FRESH_MS = 350;
+const REDUCED_MOTION_INTERVAL_MS = 250;
+
+function readAnalyserRms(analyser: AnalyserNode | null, bufRef: { current: Uint8Array<ArrayBuffer> | null }): number {
+  if (!analyser) return 0;
+  if (!bufRef.current || bufRef.current.length !== analyser.fftSize) {
+    bufRef.current = new Uint8Array(analyser.fftSize);
+  }
+  const buf = bufRef.current;
+  analyser.getByteTimeDomainData(buf);
+  let sum = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const v = (buf[i] - 128) / 128;
+    sum += v * v;
+  }
+  return Math.sqrt(sum / buf.length);
+}
+
+function peerStatusLabel(peerStatus: VoiceDebugPeerStatus): string {
+  switch (peerStatus) {
+    case "connected":
+      return "Connected";
+    case "standby":
+      return "Standby · no Realtime";
+    case "connecting":
+      return "Connecting…";
+    default:
+      return "Off";
+  }
+}
+
+function peerStatusTone(peerStatus: VoiceDebugPeerStatus): { bg: string; color: string } {
+  switch (peerStatus) {
+    case "connected":
+      return { bg: "rgba(34, 197, 94, 0.14)", color: "#22c55e" };
+    case "standby":
+      return { bg: "rgba(56, 189, 248, 0.14)", color: "#38bdf8" };
+    case "connecting":
+      return { bg: "rgba(245, 158, 11, 0.16)", color: "#f59e0b" };
+    default:
+      return { bg: "var(--fg-elevated)", color: "var(--fg-text-dim)" };
+  }
+}
+
+type BadgeStyle = { text: string; bg: string; color: string };
+
+function verdictBadge(ev: VoiceDebugEvent): BadgeStyle {
+  switch (ev.code) {
+    case "accepted":
+      return { text: "ACCEPTED", bg: "rgba(34, 197, 94, 0.16)", color: "#22c55e" };
+    case "wake_match":
+    case "bare_wake":
+      return { text: "WAKE", bg: "rgba(16, 185, 129, 0.16)", color: "#10b981" };
+    case "no_wake_word":
+      return { text: "NO WAKE", bg: "rgba(148, 163, 184, 0.16)", color: "var(--fg-text-muted)" };
+    case "low_confidence":
+      return { text: "LOW CONF", bg: "rgba(245, 158, 11, 0.18)", color: "#f59e0b" };
+    case "filler":
+    case "filler_ignored":
+      return { text: "FILLER", bg: "rgba(245, 158, 11, 0.14)", color: "#d97706" };
+    case "lone_word_over_speech":
+      return { text: "LONE WORD", bg: "rgba(245, 158, 11, 0.18)", color: "#f59e0b" };
+    case "short":
+      return { text: "SHORT", bg: "rgba(148, 163, 184, 0.16)", color: "var(--fg-text-muted)" };
+    case "echo":
+      return { text: "ECHO", bg: "rgba(245, 158, 11, 0.16)", color: "#f59e0b" };
+    case "non_english":
+      return { text: "NON-EN", bg: "rgba(245, 158, 11, 0.16)", color: "#f59e0b" };
+    case "barge_triggered":
+      return { text: "BARGE", bg: "rgba(168, 85, 247, 0.18)", color: "#a855f7" };
+    case "barge_suppressed":
+      return { text: "SUPPRESSED", bg: "rgba(148, 163, 184, 0.16)", color: "var(--fg-text-muted)" };
+    case "tool_ok":
+      return { text: "TOOL", bg: "rgba(59, 130, 246, 0.16)", color: "#3b82f6" };
+    case "tool_error":
+      return { text: "TOOL ERR", bg: "rgba(239, 68, 68, 0.16)", color: "#ef4444" };
+    default:
+      return { text: ev.code.toUpperCase().slice(0, 10), bg: "var(--fg-elevated)", color: "var(--fg-text-muted)" };
+  }
+}
+
+function formatClockTime(ts: number): string {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  const ms = String(d.getMilliseconds()).padStart(3, "0");
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
+function rmsToY(rms: number, height: number): number {
+  const clamped = Math.max(0, Math.min(1, rms / METER_MAX_RMS));
+  return height - 6 - clamped * (height - 12);
+}
+
+type MeterSample = RmsFrame & { outRms: number };
+
+function VoiceDebugPanelInner({
+  bus,
+  inputAnalyserRef,
+  outputAnalyserRef,
+  visible,
+}: VoiceDebugPanelProps) {
+  const snap = useSyncExternalStore(bus.subscribe, bus.getSnapshot, bus.getSnapshot);
+  const [includeRedactedChatter, setIncludeRedactedChatter] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const readoutRef = useRef<HTMLSpanElement | null>(null);
+  const micStatusRef = useRef<HTMLSpanElement | null>(null);
+  const snapRef = useRef(snap);
+
+  useEffect(() => {
+    snapRef.current = snap;
+  }, [snap]);
+
+  // Lightweight countdown ticker ONLY while panel is visible and a follow-up window is open.
+  useEffect(() => {
+    if (!visible || snap.ambientFollowUpUntil <= 0) return;
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+    const kickId = setTimeout(() => {
+      const now = Date.now();
+      setNowTick(now);
+      if (now < snap.ambientFollowUpUntil) {
+        intervalId = setInterval(() => {
+          const cur = Date.now();
+          setNowTick(cur);
+          if (cur >= snap.ambientFollowUpUntil && intervalId !== null) {
+            clearInterval(intervalId);
+            intervalId = null;
+          }
+        }, 500);
+      }
+    }, 0);
+    return () => {
+      clearTimeout(kickId);
+      if (intervalId !== null) clearInterval(intervalId);
+    };
+  }, [visible, snap.ambientFollowUpUntil]);
+
+  const followUpRemainingSec =
+    snap.ambientFollowUpUntil > nowTick
+      ? Math.max(1, Math.ceil((snap.ambientFollowUpUntil - nowTick) / 1000))
+      : 0;
+
+  // Canvas RAF meter: runs ONLY when panel is visible and tab is not hidden; zero React setState per frame.
+  useEffect(() => {
+    if (!visible || typeof window === "undefined" || typeof document === "undefined") return;
+
+    const history: MeterSample[] = [];
+    const inBufRef: { current: Uint8Array<ArrayBuffer> | null } = { current: null };
+    const outBufRef: { current: Uint8Array<ArrayBuffer> | null } = { current: null };
+    let rafId = 0;
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+    let disposed = false;
+
+    const reducedMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const drawFrame = () => {
+      if (disposed || document.hidden) return;
+      const nowMs = Date.now();
+      const curPerf = perfNow();
+      const curSnap = snapRef.current;
+      const inAnalyser = inputAnalyserRef.current;
+      const outAnalyser = outputAnalyserRef.current;
+      const analyserMicRms = readAnalyserRms(inAnalyser, inBufRef);
+      const outRms = readAnalyserRms(outAnalyser, outBufRef);
+      const gauges = bus.gauges;
+      const gaugesFresh = gauges.updatedAtPerfMs > 0 && curPerf - gauges.updatedAtPerfMs <= GAUGE_FRESH_MS;
+      const isLiveConnected = curSnap.mode === "live" && curSnap.peerStatus === "connected";
+
+      // In Dictate/Standby, plot the exact effective RMS VAD saw (max(analyserRms, workletRms)).
+      const effectiveMicRms = !isLiveConnected && gaugesFresh
+        ? Math.max(analyserMicRms, gauges.vadEffectiveRms)
+        : analyserMicRms;
+
+      history.push({ t: nowMs, rms: effectiveMicRms, outRms });
+      const cutoff = nowMs - HISTORY_WINDOW_MS;
+      while (history.length > 0 && history[0].t < cutoff) {
+        history.shift();
+      }
+
+      const localFloor = computeBargeFloor(history, nowMs);
+      const bargeActive = gauges.bargeWatchActive || curSnap.bargeWatchActive;
+      const bargeFloor = gauges.bargeFloor > 0 ? gauges.bargeFloor : localFloor;
+      const bargeThreshold = bargeActive
+        ? Math.max(bargeFloor * LIVE_BARGE_FLOOR_MULTIPLIER, LIVE_BARGE_MIN_RMS)
+        : 0;
+      const vadThreshold = gauges.vadThreshold > 0 ? gauges.vadThreshold : curSnap.vadThreshold;
+
+      if (micStatusRef.current) {
+        micStatusRef.current.textContent = inAnalyser ? "" : "Mic off";
+      }
+      if (readoutRef.current) {
+        const thrLabel = isLiveConnected
+          ? (bargeActive ? ` · barge ${bargeThreshold.toFixed(3)}` : "")
+          : ` · VAD ${vadThreshold.toFixed(3)}`;
+        readoutRef.current.textContent =
+          `in ${effectiveMicRms.toFixed(3)} · out ${outRms.toFixed(3)} · floor ${localFloor.toFixed(3)}${thrLabel}`;
+      }
+
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext?.("2d");
+      if (!ctx) return;
+
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.clearRect(0, 0, w, h);
+
+      // Subtle background grid
+      ctx.fillStyle = "rgba(15, 23, 42, 0.25)";
+      ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+      ctx.lineWidth = 1;
+      for (const frac of [0.25, 0.5, 0.75]) {
+        const y = Math.round(h * frac) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+      }
+
+      if (!inAnalyser && !outAnalyser && !gaugesFresh) {
+        ctx.fillStyle = "rgba(148, 163, 184, 0.75)";
+        ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "center";
+        ctx.fillText("Mic off", w / 2, h / 2 + 4);
+        return;
+      }
+
+      // Local ambient floor line
+      if (localFloor > 0) {
+        const floorY = rmsToY(localFloor, h);
+        ctx.save();
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.55)";
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(0, floorY);
+        ctx.lineTo(w, floorY);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Threshold overlay:
+      // - Dictate / Standby: dashed VAD speech threshold line
+      // - Live Connected: omit local speech threshold; draw Barge-In threshold only when barge watch is active
+      if (!isLiveConnected && vadThreshold > 0) {
+        const vadY = rmsToY(vadThreshold, h);
+        ctx.save();
+        ctx.strokeStyle = "#f59e0b";
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(0, vadY);
+        ctx.lineTo(w, vadY);
+        ctx.stroke();
+        ctx.restore();
+      } else if (isLiveConnected && bargeActive && bargeThreshold > 0) {
+        const bargeY = rmsToY(bargeThreshold, h);
+        ctx.save();
+        ctx.strokeStyle = "#a855f7";
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(0, bargeY);
+        ctx.lineTo(w, bargeY);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (reducedMotion) {
+        // Static bar fallback under prefers-reduced-motion.
+        const barW = Math.min(28, Math.floor(w / 6));
+        const inY = rmsToY(effectiveMicRms, h);
+        const outY = rmsToY(outRms, h);
+        ctx.fillStyle = "#22c55e";
+        ctx.fillRect(w * 0.35 - barW / 2, inY, barW, h - 6 - inY);
+        ctx.fillStyle = "#38bdf8";
+        ctx.fillRect(w * 0.65 - barW / 2, outY, barW, h - 6 - outY);
+        return;
+      }
+
+      // Scrolling dual-track traces over the last 3s
+      const plotTrace = (getVal: (s: MeterSample) => number, color: string) => {
+        if (history.length < 2) return;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        for (let i = 0; i < history.length; i++) {
+          const s = history[i];
+          const x = ((s.t - cutoff) / HISTORY_WINDOW_MS) * w;
+          const y = rmsToY(getVal(s), h);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      };
+
+      plotTrace((s) => s.outRms, "#38bdf8");
+      plotTrace((s) => s.rms, "#22c55e");
+    };
+
+    const stopLoop = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (intervalId !== null) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const startLoop = () => {
+      stopLoop();
+      if (disposed || document.hidden) return;
+      if (reducedMotion) {
+        drawFrame();
+        intervalId = setInterval(drawFrame, REDUCED_MOTION_INTERVAL_MS);
+        return;
+      }
+      const tick = () => {
+        if (disposed || document.hidden) {
+          rafId = 0;
+          return;
+        }
+        drawFrame();
+        rafId = requestAnimationFrame(tick);
+      };
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) stopLoop();
+      else startLoop();
+    };
+
+    startLoop();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      disposed = true;
+      stopLoop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [bus, inputAnalyserRef, outputAnalyserRef, visible]);
+
+  const verdictEvents = useMemo(
+    () => snap.events.filter((e) => e.kind === "verdict" || e.kind === "barge" || e.kind === "tool").slice().reverse(),
+    [snap.events],
+  );
+
+  const reverseEvents = useMemo(() => snap.events.slice().reverse(), [snap.events]);
+
+  const latestLatency = useMemo(() => {
+    for (let i = snap.events.length - 1; i >= 0; i--) {
+      const ev = snap.events[i];
+      if (ev.kind === "latency" && typeof ev.latencyMs === "number") {
+        return ev;
+      }
+    }
+    return null;
+  }, [snap.events]);
+
+  const handleCopyJson = async () => {
+    const json = buildDiagnosticJson(snap, { includeRedactedChatter });
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(json);
+        setCopyState("copied");
+      } else {
+        setCopyState("failed");
+      }
+    } catch {
+      setCopyState("failed");
+    }
+    setTimeout(() => setCopyState("idle"), 1800);
+  };
+
+  const isOff = snap.state === "idle" && snap.peerStatus === "off";
+  const peerTone = peerStatusTone(snap.peerStatus);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3 text-xs" style={{ color: "var(--fg-text)" }}>
+      {/* 1. Status & Cost Pills Header */}
+      {snap.pausedAway && (
+        <div
+          className="rounded-md border px-2.5 py-1.5 text-[11px] font-medium"
+          role="status"
+          style={{
+            borderColor: "rgba(245, 158, 11, 0.4)",
+            background: "rgba(245, 158, 11, 0.12)",
+            color: "#f59e0b",
+          }}
+        >
+          Voice is running in another chat
+        </div>
+      )}
+
+      {isOff && (
+        <div
+          className="rounded-md border px-2.5 py-2 text-[11px]"
+          style={{
+            borderColor: "var(--fg-elevated-border)",
+            background: "var(--fg-elevated)",
+            color: "var(--fg-text-muted)",
+          }}
+        >
+          Voice Mode is off — start Voice in the composer to see live audio and turn decisions.
+        </div>
+      )}
+
+      <div aria-label="Voice status" className="flex flex-wrap items-center gap-1.5">
+        <span
+          className="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
+          style={{ background: "var(--fg-accent-subtle-bg)", color: "var(--fg-accent)" }}
+        >
+          {snap.mode === "live" ? "Live" : "Dictate"}
+        </span>
+        <span
+          className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+          style={{ background: peerTone.bg, color: peerTone.color }}
+        >
+          {peerStatusLabel(snap.peerStatus)}
+        </span>
+        <span
+          className="rounded px-1.5 py-0.5 text-[10px] tabular-nums"
+          style={{ background: "var(--fg-elevated)", color: "var(--fg-text-muted)" }}
+        >
+          Standby STT: {snap.standbyTranscribeCalls}
+        </span>
+        <span
+          className="rounded px-1.5 py-0.5 text-[10px]"
+          style={{
+            background: snap.audioGate === "open" ? "rgba(34, 197, 94, 0.14)" : "var(--fg-elevated)",
+            color: snap.audioGate === "open" ? "#22c55e" : "var(--fg-text-dim)",
+          }}
+        >
+          Gate: {snap.audioGate === "open" ? "Open" : "Closed"}
+        </span>
+        {snap.ambientWakePhrase && (
+          <span
+            className="rounded px-1.5 py-0.5 text-[10px]"
+            style={{ background: "var(--fg-elevated)", color: "var(--fg-text-muted)" }}
+          >
+            Wake: &ldquo;{snap.ambientWakePhrase}&rdquo;
+          </span>
+        )}
+        {followUpRemainingSec > 0 && (
+          <span
+            className="rounded px-1.5 py-0.5 text-[10px] font-medium tabular-nums"
+            style={{ background: "rgba(16, 185, 129, 0.16)", color: "#10b981" }}
+          >
+            Listening · {followUpRemainingSec}s
+          </span>
+        )}
+        {snap.ambientPendingUpdates > 0 && (
+          <span
+            className="rounded px-1.5 py-0.5 text-[10px] font-medium tabular-nums"
+            style={{ background: "rgba(56, 189, 248, 0.16)", color: "#38bdf8" }}
+          >
+            Waiting: {snap.ambientPendingUpdates}
+          </span>
+        )}
+        {(snap.liveModel || snap.liveVoice) && (
+          <span
+            className="truncate rounded px-1.5 py-0.5 text-[10px]"
+            style={{ background: "var(--fg-elevated)", color: "var(--fg-text-dim)" }}
+            title={[snap.liveModel, snap.liveVoice].filter(Boolean).join(" · ")}
+          >
+            {[snap.liveModel, snap.liveVoice].filter(Boolean).join(" · ")}
+          </span>
+        )}
+      </div>
+
+      {/* 2. Live Audio & VAD Meter */}
+      <div
+        className="flex flex-col gap-1 rounded-md border p-2"
+        style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-elevated)" }}
+      >
+        <div className="flex items-center justify-between gap-2 text-[10px]">
+          <span className="font-semibold uppercase tracking-wider" style={{ color: "var(--fg-text-muted)" }}>
+            Audio &amp; VAD Meter
+          </span>
+          <span
+            ref={micStatusRef}
+            className="font-medium"
+            style={{ color: "var(--fg-text-dim)" }}
+          >
+            {isOff ? "Mic off" : ""}
+          </span>
+        </div>
+        <canvas
+          ref={canvasRef}
+          aria-label="Live audio and VAD meter"
+          className="h-16 w-full rounded"
+          height={64}
+          width={320}
+        />
+        <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
+          <span className="flex items-center gap-2">
+            <span className="inline-flex items-center gap-1">
+              <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "#22c55e" }} />
+              Mic
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "#38bdf8" }} />
+              Out
+            </span>
+            {snap.mode === "live" && snap.peerStatus === "connected" ? (
+              <span className="inline-flex items-center gap-1">
+                <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "#a855f7" }} />
+                Barge
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1">
+                <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "#f59e0b" }} />
+                VAD
+              </span>
+            )}
+          </span>
+          <span ref={readoutRef} className="truncate font-mono text-[10px]">
+            in 0.000 · out 0.000 · floor 0.000
+          </span>
+        </div>
+      </div>
+
+      {/* 3. Turn Verdict & Latency Feed */}
+      <div className="flex min-h-0 flex-1 flex-col gap-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: "var(--fg-text-muted)" }}>
+            Turn Verdicts
+          </span>
+          <span className="text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
+            {snap.acceptedTurns} ok · {snap.droppedTurns} drop · {snap.wakeMatches} wake · {snap.toolCalls} tool
+          </span>
+        </div>
+
+        {latestLatency && (
+          <div
+            className="flex items-center justify-between rounded px-2 py-1 text-[10px] tabular-nums"
+            style={{ background: "var(--fg-elevated)", color: "var(--fg-text-muted)" }}
+          >
+            <span>
+              Latest: <strong style={{ color: "var(--fg-text)" }}>{latestLatency.label}</strong>{" "}
+              ({latestLatency.latencyMs}ms)
+            </span>
+            <span style={{ color: "var(--fg-text-dim)" }}>client-observed</span>
+          </div>
+        )}
+
+        {verdictEvents.length === 0 ? (
+          <div
+            className="rounded-md border px-2.5 py-3 text-center text-[11px]"
+            style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-dim)" }}
+          >
+            No turn verdicts yet.
+          </div>
+        ) : (
+          <ul className="flex flex-col gap-1">
+            {verdictEvents.map((ev) => {
+              const badge = verdictBadge(ev);
+              return (
+                <li
+                  key={ev.id}
+                  className="flex flex-col gap-0.5 rounded-md border px-2 py-1.5"
+                  style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-elevated)" }}
+                >
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className="shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wide"
+                      style={{ background: badge.bg, color: badge.color }}
+                    >
+                      {badge.text}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate font-medium" style={{ color: "var(--fg-text)" }}>
+                      {ev.label}
+                    </span>
+                    {typeof ev.logprob === "number" && (
+                      <span className="shrink-0 font-mono text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
+                        lp {ev.logprob.toFixed(2)}
+                      </span>
+                    )}
+                    {typeof ev.latencyMs === "number" && (
+                      <span
+                        className="shrink-0 font-mono text-[10px] tabular-nums"
+                        style={{ color: "var(--fg-text-dim)" }}
+                        title="Client-observed latency"
+                      >
+                        {ev.latencyMs}ms client-observed
+                      </span>
+                    )}
+                  </div>
+                  {ev.text && (
+                    <div className="truncate text-[11px]" style={{ color: "var(--fg-text-muted)" }}>
+                      &ldquo;{ev.text}&rdquo;
+                    </div>
+                  )}
+                  {ev.detail && (
+                    <div className="truncate text-[10px]" style={{ color: "var(--fg-text-dim)" }}>
+                      {ev.detail}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      {/* 4. Collapsible Event Log + Controls */}
+      <div
+        className="flex flex-col gap-2 border-t pt-2"
+        style={{ borderColor: "var(--fg-elevated-border)" }}
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            className="rounded border px-2 py-1 text-[11px] font-medium transition hover:opacity-80"
+            onClick={() => bus.clear()}
+            style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" }}
+            type="button"
+          >
+            Clear
+          </button>
+          <button
+            className="rounded border px-2 py-1 text-[11px] font-medium transition hover:opacity-80"
+            onClick={() => void handleCopyJson()}
+            style={{ borderColor: "var(--fg-accent)", color: "var(--fg-accent)" }}
+            type="button"
+          >
+            {copyState === "copied" ? "Copied JSON" : copyState === "failed" ? "Copy failed" : "Copy diagnostic JSON"}
+          </button>
+        </div>
+
+        <label className="flex cursor-pointer items-center gap-1.5 text-[10px]" style={{ color: "var(--fg-text-dim)" }}>
+          <input
+            checked={includeRedactedChatter}
+            className="h-3 w-3 rounded"
+            onChange={(e) => setIncludeRedactedChatter(e.target.checked)}
+            type="checkbox"
+          />
+          <span>Include unredacted standby chatter in export</span>
+        </label>
+
+        <details className="rounded-md border" style={{ borderColor: "var(--fg-elevated-border)" }}>
+          <summary
+            className="cursor-pointer select-none px-2 py-1.5 text-[10px] font-semibold uppercase tracking-wider"
+            style={{ color: "var(--fg-text-muted)" }}
+          >
+            Event Log ({reverseEvents.length})
+          </summary>
+          <div className="max-h-48 overflow-y-auto border-t px-2 py-1 font-mono text-[10px]" style={{ borderColor: "var(--fg-elevated-border)" }}>
+            {reverseEvents.length === 0 ? (
+              <div className="py-1" style={{ color: "var(--fg-text-dim)" }}>No events recorded.</div>
+            ) : (
+              reverseEvents.map((ev) => (
+                <div key={ev.id} className="flex items-baseline gap-1.5 py-0.5 leading-tight">
+                  <span className="shrink-0 tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
+                    {formatClockTime(ev.ts)}
+                  </span>
+                  <span className="shrink-0 uppercase" style={{ color: "var(--fg-accent)" }}>
+                    {ev.kind}
+                  </span>
+                  <span className="shrink-0" style={{ color: "var(--fg-text)" }}>
+                    {ev.code}
+                  </span>
+                  {typeof ev.latencyMs === "number" && (
+                    <span className="shrink-0 tabular-nums" style={{ color: "var(--fg-text-muted)" }}>
+                      {ev.latencyMs}ms
+                    </span>
+                  )}
+                  {ev.detail && (
+                    <span className="min-w-0 truncate" style={{ color: "var(--fg-text-dim)" }}>
+                      {ev.detail}
+                    </span>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </details>
+      </div>
+    </div>
+  );
+}
+
+export const VoiceDebugPanel = memo(VoiceDebugPanelInner);

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { closeView, moveView, normalizeLayout, openView, readLayout, resizeViews, writeLayout, type WorkspaceLayout } from "../lib/workspace-layout.ts";
+import { closeView, moveView, normalizeLayout, openView, partitionWorkspaceViews, readLayout, resizeViews, writeLayout, type WorkspaceLayout } from "../lib/workspace-layout.ts";
 
 const avail = ["changed", "files", "artifacts", "terminal"];
 
@@ -72,11 +72,39 @@ function fakeStorage() {
   return m;
 }
 
-test("a chat with no saved layout inherits the last one, minus the terminal", () => {
+test("a chat with no saved layout inherits the last one, minus terminal and voice-debug", () => {
   fakeStorage();
-  writeLayout("t1", { open: ["changed", "terminal", "files"], collapsed: [], maximized: null });
+  writeLayout("t1", { open: ["changed", "terminal", "voice-debug", "files"], collapsed: [], maximized: null });
   assert.deepEqual(readLayout("t2")?.open, ["changed", "files"]);
-  assert.deepEqual(readLayout("t1")?.open, ["changed", "terminal", "files"]);
+  assert.deepEqual(readLayout("t1")?.open, ["changed", "terminal", "voice-debug", "files"]);
+});
+
+test("partitionWorkspaceViews splits primary/overflow, detects open overflow, and rolls up badges", () => {
+  const views = [
+    { id: "decisions", badge: 2 },
+    { id: "changed", tier: "primary" as const },
+    { id: "files" },
+    { id: "voice-debug", tier: "overflow" as const },
+    { id: "plugin:alpha", tier: "overflow" as const, badge: 3 },
+    { id: "plugin:beta", tier: "overflow" as const, badge: 4 },
+    { id: "plugin:zero", tier: "overflow" as const, badge: 0 },
+    { id: "plugin:neg", tier: "overflow" as const, badge: -2 },
+  ];
+  const closed = partitionWorkspaceViews(views, ["changed", "files"]);
+  assert.deepEqual(closed.primary.map((v) => v.id), ["decisions", "changed", "files"]);
+  assert.deepEqual(closed.overflow.map((v) => v.id), ["voice-debug", "plugin:alpha", "plugin:beta", "plugin:zero", "plugin:neg"]);
+  assert.equal(closed.hasOpenOverflow, false);
+  assert.equal(closed.overflowBadge, 7);
+
+  const open = partitionWorkspaceViews(views, ["changed", "voice-debug"]);
+  assert.equal(open.hasOpenOverflow, true);
+  assert.equal(open.overflowBadge, 7);
+
+  const noOverflow = partitionWorkspaceViews([{ id: "changed" }, { id: "files", tier: "primary" as const }], ["changed"]);
+  assert.deepEqual(noOverflow.primary.map((v) => v.id), ["changed", "files"]);
+  assert.deepEqual(noOverflow.overflow, []);
+  assert.equal(noOverflow.hasOpenOverflow, false);
+  assert.equal(noOverflow.overflowBadge, 0);
 });
 
 test("saved layouts are capped, oldest dropped", () => {
