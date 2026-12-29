@@ -7,7 +7,13 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { VoiceTonePreset } from "./voice";
+import {
+  clampVoiceSpeechRate,
+  normalizeVoiceOverride,
+  normalizeVoiceTonePreset,
+  sanitizeVoiceCustomStyleNote,
+  type VoiceTonePreset,
+} from "./voice";
 
 export const DEFAULT_TTS_BASE_URL = "https://api.openai.com";
 export const DEFAULT_TTS_MODEL = "gpt-4o-mini-tts";
@@ -16,66 +22,6 @@ export const DEFAULT_TTS_FORMAT = "mp3";
 export const DEFAULT_TTS_LANGUAGE = "auto";
 export const VOICE_TTS_MAX_CHARS = 4096;
 export const AGENT_VOICE_INSTRUCTIONS_MAX_CHARS = 250;
-const CUSTOM_STYLE_NOTE_MAX_CHARS = 160;
-const ALLOWED_TTS_SPEECH_RATES = [0.85, 1.0, 1.15, 1.3] as const;
-const ALLOWED_TTS_VOICE_OVERRIDES = new Set<string>([
-  "alloy",
-  "ash",
-  "ballad",
-  "cedar",
-  "coral",
-  "echo",
-  "marin",
-  "sage",
-  "shimmer",
-  "verse",
-]);
-const ALLOWED_TTS_TONE_PRESETS = new Set<string>([
-  "default",
-  "concise",
-  "direct",
-  "conversational",
-  "detailed",
-]);
-
-function normalizeVoiceOverride(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const clean = raw.trim().toLowerCase();
-  return clean && ALLOWED_TTS_VOICE_OVERRIDES.has(clean) ? clean : null;
-}
-
-function normalizeVoiceTonePreset(raw: unknown): VoiceTonePreset {
-  if (typeof raw !== "string") return "default";
-  const clean = raw.trim().toLowerCase();
-  return ALLOWED_TTS_TONE_PRESETS.has(clean) ? (clean as VoiceTonePreset) : "default";
-}
-
-function clampVoiceSpeechRate(rate: unknown): number {
-  const num = typeof rate === "number" ? rate : Number(rate);
-  if (!Number.isFinite(num)) return 1.0;
-  let best: number = 1.0;
-  let bestDist = Infinity;
-  for (const candidate of ALLOWED_TTS_SPEECH_RATES) {
-    const dist = Math.abs(num - candidate);
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = candidate;
-    }
-  }
-  return best;
-}
-
-function sanitizeVoiceCustomStyleNote(raw: unknown): string {
-  if (typeof raw !== "string") return "";
-  return raw
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .replace(/\[[^\]]*(?:background|system|instruction|override)[^\]]*\]/gi, " ")
-    .replace(/\b(?:system|assistant|developer|user)\s*:/gi, "")
-    .replace(/\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b/gi, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, CUSTOM_STYLE_NOTE_MAX_CHARS);
-}
 /** Raw HTTP body byte cap enforced before JSON.parse. */
 export const VOICE_TTS_MAX_BODY_BYTES = 32 * 1024;
 const VOICE_NAME_MAX_CHARS = 128;
@@ -600,14 +546,16 @@ export async function handleVoiceSpeakPost(request: Request, deps: VoiceSpeakRou
   }
 
   const isXai = isXaiTtsEndpoint(targetUrl);
+  const allowClientVoiceOverride =
+    isOpenAiTtsBaseUrl(deps.config.baseUrl) && ttsModelSupportsInstructions(deps.config.model);
   const agentMeta = input.agentId && deps.readAgentVoiceMeta
     ? deps.readAgentVoiceMeta(input.agentId)
     : null;
 
   const voice = resolveVoiceName({
     agentId: input.agentId,
-    // Do not apply OpenAI voiceOverride names against xAI /v1/tts.
-    voiceOverride: isXai ? undefined : input.voiceOverride,
+    // Only apply OpenAI gpt-4o-mini-tts voiceOverride on default OpenAI endpoint (never custom hosts, xAI, or tts-1).
+    voiceOverride: allowClientVoiceOverride ? input.voiceOverride : undefined,
     defaultVoice: deps.config.defaultVoice,
     // Omit voice_id on xAI /v1/tts when unset rather than sending OpenAI's "alloy".
     fallbackDefault: isXai ? "" : DEFAULT_TTS_VOICE,

@@ -16,8 +16,10 @@ const MULTI_ROW_TABLE_RE =
 
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 const COMMIT_SHA_RE = /\b(?=[0-9a-f]{7,40}\b)(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/gi;
-const DEEP_PATH_RE =
-  /(?:\/[A-Za-z0-9._-]+){2,}(?::\d+(?:-\d+)?)?(?:#L\d+(?:-L?\d+)?)?|\b(?:[A-Za-z0-9._-]+\/){2,}[A-Za-z0-9._-]+(?::\d+(?:-\d+)?)?(?:#L\d+(?:-L?\d+)?)?/g;
+const ABSOLUTE_PATH_RE =
+  /(^|[\s([{"'])(\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+(?::\d+(?:-\d+)?)?(?:#L\d+(?:-L?\d+)?)?)/g;
+const RELATIVE_DEEP_FILE_PATH_RE =
+  /\b(?:[A-Za-z0-9._-]+\/){2,}[A-Za-z0-9._-]+(?:\.[A-Za-z][A-Za-z0-9]{0,7}(?::\d+(?:-\d+)?)?(?:#L\d+(?:-L?\d+)?)?|:\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)/g;
 const PATH_LINE_RANGE_RE =
   /(\b[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)/g;
 const DECORATIVE_EMOJI_RE = /[\p{Extended_Pictographic}\uFE0E\uFE0F\u200D]/gu;
@@ -112,8 +114,14 @@ export function stripMarkdownForSpeech(raw: string): string {
     })
     .join(" ");
 
-  // Humanize deep file paths (keep basename, drop line ranges), strip single-slash line ranges, UUIDs, and hex commit SHAs.
-  text = text.replace(DEEP_PATH_RE, (full) => {
+  // Humanize deep file paths (keep basename, drop line ranges) without mangling dates (12/25/2026), acronyms (TCP/IP/UDP), or ratios (3/4/5).
+  text = text.replace(ABSOLUTE_PATH_RE, (whole, prefix: string, pathToken: string) => {
+    const cleanPath = pathToken.replace(/(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$/, "");
+    const parts = cleanPath.split("/").filter(Boolean);
+    if (parts.length < 2 || parts.every((p) => /^\d+$/.test(p))) return whole;
+    return `${prefix}${parts[parts.length - 1]}`;
+  });
+  text = text.replace(RELATIVE_DEEP_FILE_PATH_RE, (full) => {
     const cleanPath = full.replace(/(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$/, "");
     const parts = cleanPath.split("/").filter(Boolean);
     return parts[parts.length - 1] || "";
@@ -718,11 +726,11 @@ type OutputCmdRule = {
 
 const VOICE_OUTPUT_COMMAND_RULES: ReadonlyArray<OutputCmdRule> = [
   {
-    re: /^(?:speak|talk)\s+(?:a\s+bit\s+|a\s+little\s+|much\s+)?slower\b|^slow\s+down\b|^(?:a\s+bit\s+|a\s+little\s+)?slower\b/i,
+    re: /^(?:speak|talk|go)\s+(?:a\s+bit\s+|a\s+little\s+|much\s+)?slower\b|^slow\s+down\b/i,
     apply: (cur) => ({ speechRate: stepVoiceSpeechRate(cur.speechRate, "slower") }),
   },
   {
-    re: /^(?:speak|talk)\s+(?:a\s+bit\s+|a\s+little\s+|much\s+)?faster\b|^speed\s+up\b|^(?:a\s+bit\s+|a\s+little\s+)?faster\b/i,
+    re: /^(?:speak|talk|go)\s+(?:a\s+bit\s+|a\s+little\s+|much\s+)?faster\b|^speed\s+up\b/i,
     apply: (cur) => ({ speechRate: stepVoiceSpeechRate(cur.speechRate, "faster") }),
   },
   {
@@ -730,19 +738,19 @@ const VOICE_OUTPUT_COMMAND_RULES: ReadonlyArray<OutputCmdRule> = [
     apply: () => ({ speechRate: 1.0 }),
   },
   {
-    re: /^(?:be\s+)?(?:more\s+)?concise\b|^concise\s+mode\b|^shorter\s+answers?\b|^keep\s+it\s+(?:short|brief|concise)\b/i,
+    re: /^(?:be\s+(?:more\s+)?concise|more\s+concise|concise\s+mode|shorter\s+answers?|keep\s+it\s+(?:short|brief|concise))\b/i,
     apply: () => ({ tonePreset: "concise" }),
   },
   {
-    re: /^(?:be\s+)?(?:more\s+)?direct\b|^direct\s+mode\b/i,
+    re: /^(?:be\s+(?:more\s+)?direct|more\s+direct|direct\s+mode)\b/i,
     apply: () => ({ tonePreset: "direct" }),
   },
   {
-    re: /^(?:be\s+)?(?:more\s+)?conversational\b|^conversational\s+mode\b/i,
+    re: /^(?:be\s+(?:more\s+)?conversational|more\s+conversational|conversational\s+mode)\b/i,
     apply: () => ({ tonePreset: "conversational" }),
   },
   {
-    re: /^(?:be\s+)?(?:more\s+)?detailed\b|^more\s+detail\b|^detailed\s+mode\b|^read\s+full\s+replies\b/i,
+    re: /^(?:be\s+(?:more\s+)?detailed|more\s+detailed|more\s+detail|detailed\s+mode|read\s+full\s+replies)\b/i,
     apply: () => ({ tonePreset: "detailed" }),
   },
   {

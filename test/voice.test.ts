@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as VoiceTtsModule from "../lib/voice-tts";
@@ -11,6 +12,8 @@ import type * as VoiceModule from "../lib/voice";
 import type * as DictationModule from "../lib/dictation";
 import type * as TranscribeModule from "../lib/transcribe";
 import type * as FeatureResolveModule from "../lib/feature-resolve";
+
+register("./fixtures/tsx-loader.mjs", import.meta.url);
 
 const voiceTts: typeof VoiceTtsModule = await import("../lib/voice-tts" + ".ts");
 const voice: typeof VoiceModule = await import("../lib/voice" + ".ts");
@@ -1634,19 +1637,26 @@ test("Q2 stripMarkdownForSpeech and extractSpeakableChunks handle lists, checkbo
   assert.equal(cleanList, "Fixes. Done: Shipped auth fix. Follow up on docs. Plain bullet.");
 
   // 3. Strips file:///, conversation://, UUIDs, commit SHAs, deep path line ranges, and decorative emoji
+  //    while preserving dates (12/25/2026), acronyms (TCP/IP/UDP), and numeric ratios (3/4/5).
   const noisy = [
     "🪨 Deployed f39fc47c for 7755e917-4516-4a8e-9b22-1234567890ab 🔥✨",
     "See file:///home/flint/app/lib/voice.ts and conversation://abc123.",
-    "Updated /home/flint/projects/agents/lib/use-voice-mode.ts:1844-1870 and lib/voice.ts:18-62.",
+    "Updated /home/flint/projects/agents/lib/use-voice-mode.ts:1844-1870, /home/flint/notes/foo.md, lib/orchestrator/store.ts:45-90, and lib/use-voice-mode.ts:1844-1870.",
+    "Release 12/25/2026 uses TCP/IP/UDP with ratio 3/4/5.",
   ].join("\n");
   const cleanNoisy = voice.stripMarkdownForSpeech(noisy);
   assert.doesNotMatch(cleanNoisy, /🪨|🔥|✨/);
   assert.doesNotMatch(cleanNoisy, /file:\/\/|conversation:\/\//);
   assert.doesNotMatch(cleanNoisy, /f39fc47c/);
   assert.doesNotMatch(cleanNoisy, /7755e917-4516-4a8e-9b22-1234567890ab/);
-  assert.doesNotMatch(cleanNoisy, /1844-1870|18-62/);
+  assert.doesNotMatch(cleanNoisy, /1844-1870|45-90/);
   assert.match(cleanNoisy, /use-voice-mode\.ts/);
-  assert.match(cleanNoisy, /lib\/voice\.ts/);
+  assert.match(cleanNoisy, /foo\.md/);
+  assert.match(cleanNoisy, /store\.ts/);
+  assert.match(cleanNoisy, /lib\/use-voice-mode\.ts/);
+  assert.match(cleanNoisy, /12\/25\/2026/);
+  assert.match(cleanNoisy, /TCP\/IP\/UDP/);
+  assert.match(cleanNoisy, /3\/4\/5/);
 
   // 4. Multi-row tables & large fenced code blocks (>= 3 lines) get clean spoken bridges
   const rich = [
@@ -1727,6 +1737,17 @@ test("M2 matchVoiceOutputCommand parses pure commands, mixed turns, and ignores 
   assert.equal(voice.matchVoiceOutputCommand("Why is the build slower today?", cur).matched, false);
   assert.equal(voice.matchVoiceOutputCommand("Slower builds are hurting velocity", cur).matched, false);
   assert.equal(voice.matchVoiceOutputCommand("The tests need more detail on auth", cur).matched, false);
+  // Single-word answers or comma lists must NOT false-trigger as voice output commands.
+  assert.equal(voice.matchVoiceOutputCommand("Detailed", cur).matched, false);
+  assert.equal(voice.matchVoiceOutputCommand("Faster", cur).matched, false);
+  assert.equal(voice.matchVoiceOutputCommand("Slower", cur).matched, false);
+  assert.equal(voice.matchVoiceOutputCommand("Concise", cur).matched, false);
+  assert.equal(voice.matchVoiceOutputCommand("Direct", cur).matched, false);
+  assert.equal(voice.matchVoiceOutputCommand("Faster, cheaper, better", cur).matched, false);
+  // Explicit phrasing matches cleanly.
+  assert.deepEqual(voice.matchVoiceOutputCommand("go faster", cur).patch, { speechRate: 1.15 });
+  assert.deepEqual(voice.matchVoiceOutputCommand("detailed mode", cur).patch, { tonePreset: "detailed" });
+  assert.deepEqual(voice.matchVoiceOutputCommand("more detail", cur).patch, { tonePreset: "detailed" });
 });
 
 test("M2 /api/voice/speak validates allowlisted voiceOverride/tonePreset/speechRate, composes instructions for gpt-4o-mini-tts, and keeps xAI clean", async () => {
@@ -1792,6 +1813,43 @@ test("M2 /api/voice/speak validates allowlisted voiceOverride/tonePreset/speechR
     const xaiBody = JSON.parse(String(capturedXai[0].init.body)) as Record<string, unknown>;
     assert.equal("instructions" in xaiBody, false);
     assert.equal("voice_id" in xaiBody, false);
+
+    // Custom VOICE_TTS_BASE_URL and tts-1 do NOT receive OpenAI gpt-4o-mini-tts voiceOverride ("cedar")
+    const capturedCustom: Captured[] = [];
+    const reqCustom = new Request("http://localhost/api/voice/speak", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Hi custom.", voiceOverride: "cedar", tonePreset: "direct" }),
+    });
+    const resCustom = await voiceTts.handleVoiceSpeakPost(reqCustom, {
+      isVoiceEnabled: () => true,
+      getSession: async () => ({ userId: 1 }),
+      config: { baseUrl: "https://custom-tts.example.com", voiceTtsApiKey: "k", model: "kokoro", defaultVoice: "af_heart" },
+      fetchImpl: fakeFetch(() => audioStreamResponse(), capturedCustom),
+      logError: () => {},
+    });
+    assert.equal(resCustom.status, 200);
+    const customBody = JSON.parse(String(capturedCustom[0].init.body)) as Record<string, unknown>;
+    assert.equal(customBody.voice, "af_heart");
+    assert.equal("instructions" in customBody, false);
+
+    const capturedTts1: Captured[] = [];
+    const reqTts1 = new Request("http://localhost/api/voice/speak", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Hi tts-1.", voiceOverride: "cedar", tonePreset: "direct" }),
+    });
+    const resTts1 = await voiceTts.handleVoiceSpeakPost(reqTts1, {
+      isVoiceEnabled: () => true,
+      getSession: async () => ({ userId: 1 }),
+      config: { openaiApiKey: "sk-test", model: "tts-1", defaultVoice: "alloy" },
+      fetchImpl: fakeFetch(() => audioStreamResponse(), capturedTts1),
+      logError: () => {},
+    });
+    assert.equal(resTts1.status, 200);
+    const tts1Body = JSON.parse(String(capturedTts1[0].init.body)) as Record<string, unknown>;
+    assert.equal(tts1Body.voice, "alloy");
+    assert.equal("instructions" in tts1Body, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

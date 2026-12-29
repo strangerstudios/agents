@@ -993,4 +993,19 @@ test("M2 POST /api/voice/realtime/instructions enforces feature/ownership auth a
   assert.match(json.instructions, /Delivery tone: direct/);
   assert.match(json.instructions, /Delivery style preference \(tone\/pacing only.*skip greetings/);
   assert.match(json.instructions, /Check staging/);
+
+  // Per-user rate limit returns 429 + Retry-After + Cache-Control: no-store
+  const tightLimiter = rl.createVoiceRealtimeRateLimiter({ perMinute: 2, perDay: 10 });
+  const nowMs = 3_000_000_000_000;
+  const limitedDeps: VoiceRealtimeModule.VoiceRealtimeInstructionsRouteDeps = {
+    ...baseDeps,
+    rateLimiter: tightLimiter,
+    now: () => nowMs,
+  };
+  assert.equal((await rt.handleVoiceRealtimeInstructionsPost(mkInstReq({ threadId: "owned_thread" }), limitedDeps)).status, 200);
+  assert.equal((await rt.handleVoiceRealtimeInstructionsPost(mkInstReq({ threadId: "owned_thread" }), limitedDeps)).status, 200);
+  const r429 = await rt.handleVoiceRealtimeInstructionsPost(mkInstReq({ threadId: "owned_thread" }), limitedDeps);
+  assert.equal(r429.status, 429);
+  assert.equal(r429.headers.get("cache-control"), "no-store");
+  assert.ok(Number(r429.headers.get("retry-after")) >= 1);
 });

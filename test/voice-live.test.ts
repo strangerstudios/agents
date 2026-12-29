@@ -436,3 +436,27 @@ test("junkVerdict and turnIgnoreVerdict return structured codes with 100% parity
     assert.equal(v.ignore, live.shouldIgnoreTurn(text, opts));
   }
 });
+
+test("dropPromptEcho catches bare and prefixed Domain terms ASR prompt echoes while passing normal speech", () => {
+  const vocab = new Set(["flint", "stranger agents", "agents.therealjasoncoleman.com", "automem"]);
+
+  // Bare and prefixed echoes must be dropped
+  assert.equal(live.dropPromptEcho("Domain terms.", vocab), "");
+  assert.equal(live.dropPromptEcho("Domain terms:", vocab), "");
+  assert.equal(live.dropPromptEcho("Domain terms: Flint.", vocab), "");
+  assert.equal(live.dropPromptEcho("Domain terms: Flint, Stranger Agents.", vocab), "");
+  assert.equal(
+    live.dropPromptEcho("Domain terms: Flint, Stranger Agents, agents.therealjasoncoleman.com, AutoMem.", vocab),
+    "",
+  );
+  assert.equal(live.junkVerdict("Domain terms: Flint.", -0.1, { vocabTerms: vocab }).code, "echo");
+  assert.equal(live.junkVerdict("Domain terms.", -0.1, { vocabTerms: vocab }).code, "echo");
+
+  // Normal user speech mentioning Flint or domain terms passes cleanly
+  assert.equal(live.dropPromptEcho("Flint, check the staging deploy.", vocab), "Flint, check the staging deploy.");
+  assert.equal(
+    live.dropPromptEcho("Hey Flint what are the domain terms for this repo?", vocab),
+    "Hey Flint what are the domain terms for this repo?",
+  );
+  assert.equal(live.junkVerdict("Flint, check the staging deploy.", -0.1, { vocabTerms: vocab }).code, "ok");
+});

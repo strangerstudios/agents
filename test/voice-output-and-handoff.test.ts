@@ -24,6 +24,11 @@ const createdHtmlAudios: Array<{
   volume: number;
   onended: (() => void) | null;
 }> = [];
+const createdBufferSources: Array<{
+  started: boolean;
+  playbackRate: { value: number };
+}> = [];
+let rejectHtmlAudioPlayWith: Error | null = null;
 const createdGainNodes: Array<{ gain: { value: number } }> = [];
 let createdCompressorCount = 0;
 
@@ -39,10 +44,16 @@ class FakeAnalyserNode {
 
 class FakeBufferSource {
   buffer: unknown = null;
+  playbackRate = { value: 1 };
+  started = false;
   onended: (() => void) | null = null;
+  constructor() {
+    createdBufferSources.push(this);
+  }
   connect() {}
   disconnect() {}
   start() {
+    this.started = true;
     queueMicrotask(() => this.onended?.());
   }
   stop() {
@@ -111,6 +122,9 @@ class FakeAudioElement {
   }
   pause() {}
   play() {
+    if (rejectHtmlAudioPlayWith) {
+      return Promise.reject(rejectHtmlAudioPlayWith);
+    }
     queueMicrotask(() => this.onended?.());
     return Promise.resolve();
   }
@@ -516,6 +530,35 @@ test("Dictate hook: M2 verbal commands (pure + mixed), pitch-preserving playback
     assert.equal(createdHtmlAudios[0].preservesPitch, true);
     assert.equal(createdHtmlAudios[0].playbackRate, 0.85);
 
+    // 4. iOS Safari fallback: when HTMLAudioElement.play() rejects with NotAllowedError at speechRate !== 1.0,
+    //    Dictate falls back cleanly to the unlocked Web Audio AudioBufferSourceNode bus instead of dropping the sentence!
+    createdBufferSources.length = 0;
+    const prevHtmlAudioCount = createdHtmlAudios.length;
+    rejectHtmlAudioPlayWith = new DOMException("The request is not allowed", "NotAllowedError");
+    try {
+      await act(async () => { latestVoice!.armForReply(); });
+      currentChatActive = true;
+      currentMessages = [
+        ...currentMessages,
+        { id: "m2", role: "assistant", parts: [{ type: "text", text: "Second sentence plays via Web Audio fallback." }] },
+      ];
+      await rerender();
+      currentChatActive = false;
+      await rerender();
+      await flushTicks(12);
+
+      assert.ok(
+        createdHtmlAudios.length > prevHtmlAudioCount,
+        "must attempt HTMLAudioElement first at speechRate !== 1.0",
+      );
+      assert.ok(
+        createdBufferSources.some((s) => s.started && s.playbackRate.value === 0.85),
+        "must fall back to unlocked Web Audio AudioBufferSourceNode when HTMLAudioElement.play() rejects with NotAllowedError",
+      );
+    } finally {
+      rejectHtmlAudioPlayWith = null;
+    }
+
     await act(async () => { latestVoice!.stop(); });
   } finally {
     await act(async () => { root.unmount(); });
@@ -654,4 +697,38 @@ test("Q3 + M2 VoiceOrbDock: single sr-only live region, Alt+Shift+V/M shortcuts,
     await act(async () => { root.unmount(); });
     container.remove();
   }
+});
+
+test("M1 watchdog reset restores Ambient Live interrupt VAD from 500ms if output_audio_buffer.stopped is missed", async () => {
+  const { LiveResponseQueue } = await import("../lib/voice-live" + ".ts");
+  let vadMs = 500;
+  let watchdogFired = false;
+  const sent: Array<Record<string, unknown>> = [];
+  const queue = new LiveResponseQueue(
+    (ev: Record<string, unknown>) => {
+      sent.push(ev);
+      return true;
+    },
+    {
+      watchdogMs: 25,
+      onWatchdogReset: () => {
+        watchdogFired = true;
+        vadMs = 1400;
+        sent.push(voiceMod.buildLiveSessionUpdateEvent("normal", "headset"));
+      },
+    },
+  );
+  queue.enqueue({ kind: "user_turn", events: [{ type: "response.create" }] });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(watchdogFired, true);
+  assert.equal(vadMs, 1400);
+  const restored = sent.find((e) => e.type === "session.update") as {
+    session?: { audio?: { input?: { turn_detection?: { silence_duration_ms?: number } } } };
+  } | undefined;
+  assert.equal(restored?.session?.audio?.input?.turn_detection?.silence_duration_ms, 1400);
+  queue.clear();
+
+  // Also verify use-live-voice wires restoreAmbientInterruptVad inside onWatchdogReset.
+  const liveHookSrc = readFileSync(join(process.cwd(), "lib/use-live-voice.ts"), "utf-8");
+  assert.match(liveHookSrc, /onWatchdogReset:\s*\(\)\s*=>\s*\{[\s\S]*?restoreAmbientInterruptVad\(\);/);
 });

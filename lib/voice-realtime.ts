@@ -69,6 +69,8 @@ const MAX_ASR_VOCAB_TERMS = 24;
 const MAX_ASR_VOCAB_TERM_CHARS = 64;
 const MAX_ASR_VOCAB_PROMPT_CHARS = 420;
 export const VOICE_REALTIME_INSTRUCTIONS_MAX_BODY_BYTES = 4 * 1024;
+export const DEFAULT_VOICE_REALTIME_INSTRUCTIONS_PER_MINUTE = 30;
+export const DEFAULT_VOICE_REALTIME_INSTRUCTIONS_PER_DAY = 2_000;
 
 export type VoiceRealtimeMode = "transcription" | "live";
 
@@ -944,6 +946,7 @@ export class VoiceRealtimeCallRegistry {
 const globalRealtimeStore = globalThis as typeof globalThis & {
   __fgVoiceRealtimeRegistry?: VoiceRealtimeCallRegistry;
   __fgVoiceRealtimeLimiter?: VoiceUserRateLimiter;
+  __fgVoiceRealtimeInstructionsLimiter?: VoiceUserRateLimiter;
   __fgVoiceLiveMinutesLimiter?: VoiceLiveMinutesLimiter;
 };
 
@@ -959,6 +962,16 @@ export function getSharedVoiceRealtimeRateLimiter(): VoiceUserRateLimiter {
     globalRealtimeStore.__fgVoiceRealtimeLimiter = createVoiceRealtimeRateLimiter();
   }
   return globalRealtimeStore.__fgVoiceRealtimeLimiter;
+}
+
+export function getSharedVoiceRealtimeInstructionsRateLimiter(): VoiceUserRateLimiter {
+  if (!globalRealtimeStore.__fgVoiceRealtimeInstructionsLimiter) {
+    globalRealtimeStore.__fgVoiceRealtimeInstructionsLimiter = createVoiceRealtimeRateLimiter({
+      perMinute: DEFAULT_VOICE_REALTIME_INSTRUCTIONS_PER_MINUTE,
+      perDay: DEFAULT_VOICE_REALTIME_INSTRUCTIONS_PER_DAY,
+    });
+  }
+  return globalRealtimeStore.__fgVoiceRealtimeInstructionsLimiter;
 }
 
 export function getSharedVoiceLiveMinutesLimiter(dailyMinutes?: number): VoiceLiveMinutesLimiter {
@@ -1359,6 +1372,7 @@ export type VoiceRealtimeInstructionsRouteDeps = {
     userId: number,
     isAdmin?: boolean,
   ) => Promise<LiveSessionContext> | LiveSessionContext;
+  rateLimiter?: VoiceUserRateLimiter;
   now?: () => number;
 };
 
@@ -1411,6 +1425,16 @@ export async function handleVoiceRealtimeInstructionsPost(
   const tonePreset = normalizeVoiceTonePreset(obj.tonePreset);
   const customStyleNote = sanitizeVoiceCustomStyleNote(obj.customStyleNote);
   const nowMs = (deps.now ?? Date.now)();
+
+  const limiter = deps.rateLimiter ?? getSharedVoiceRealtimeInstructionsRateLimiter();
+  const limit = limiter.consume(auth.userId, nowMs);
+  if (!limit.allowed) {
+    return jsonNoStore(
+      { error: "Too many voice instruction refreshes. Please wait a moment and try again." },
+      429,
+      { "Retry-After": String(limit.retryAfterSec) },
+    );
+  }
 
   const resolved = deps.resolveLiveContext
     ? await deps.resolveLiveContext(threadId, auth.userId, Boolean(auth.isAdmin))

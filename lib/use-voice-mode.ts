@@ -2119,9 +2119,8 @@ export function useVoiceMode({
       dictateSpeechStoppedPerfRef.current = null;
     }
 
-    // Use pitch-preserving HTMLAudioElement when speechRate !== 1.0 so speed shifts don't alter voice pitch.
-    const preferHtmlForPitch = speechRate !== 1.0 && typeof Audio !== "undefined" && typeof URL.createObjectURL === "function";
-    if (!preferHtmlForPitch && decoded.buffer && ctx && ctx.state !== "closed" && outAnalyser) {
+    const playViaWebAudio = async (rate: number): Promise<void> => {
+      if (!decoded.buffer || !ctx || ctx.state === "closed" || !outAnalyser) return;
       if (ctx.state === "suspended") {
         await ctx.resume().catch(() => {});
       }
@@ -2132,6 +2131,9 @@ export function useVoiceMode({
       await new Promise<void>((resolve) => {
         const source = ctx.createBufferSource();
         source.buffer = decoded.buffer;
+        if (rate !== 1.0 && source.playbackRate && typeof source.playbackRate.value === "number") {
+          source.playbackRate.value = rate;
+        }
         source.connect(outAnalyser);
         activeSourceRef.current = source;
         source.onended = () => {
@@ -2146,12 +2148,20 @@ export function useVoiceMode({
           resolve();
         }
       });
+    };
+
+    // Use pitch-preserving HTMLAudioElement when speechRate !== 1.0 so speed shifts don't alter voice pitch.
+    const preferHtmlForPitch = speechRate !== 1.0 && typeof Audio !== "undefined" && typeof URL.createObjectURL === "function";
+    if (!preferHtmlForPitch && decoded.buffer && ctx && ctx.state !== "closed" && outAnalyser) {
+      await playViaWebAudio(1.0);
       return;
     }
 
     // HTMLAudioElement path (used for pitch-preserving speechRate !== 1.0 or decodeAudioData fallback).
+    // If play() rejects (e.g. iOS Safari NotAllowedError after async fetch), fall back to the unlocked Web Audio bus.
     const url = URL.createObjectURL(decoded.blob);
-    await new Promise<void>((resolve) => {
+    const htmlSucceeded = await new Promise<boolean>((resolve) => {
+      let settled = false;
       const audio = new Audio(url) as HTMLAudioElement & {
         preservesPitch?: boolean;
         mozPreservesPitch?: boolean;
@@ -2163,15 +2173,29 @@ export function useVoiceMode({
       audio.playbackRate = speechRate;
       audio.volume = outputVolume;
       activeHtmlAudioRef.current = { audio, url };
-      const finish = () => {
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
         if (activeHtmlAudioRef.current?.audio === audio) activeHtmlAudioRef.current = null;
         URL.revokeObjectURL(url);
-        resolve();
+        resolve(ok);
       };
-      audio.onended = finish;
-      audio.onerror = finish;
-      void audio.play().catch(finish);
+      audio.onended = () => finish(true);
+      audio.onerror = () => finish(false);
+      void Promise.resolve(audio.play()).catch(() => finish(false));
     });
+
+    if (
+      !htmlSucceeded &&
+      gen === ttsGenRef.current &&
+      activeSessionRef.current &&
+      decoded.buffer &&
+      ctx &&
+      ctx.state !== "closed" &&
+      outAnalyser
+    ) {
+      await playViaWebAudio(speechRate);
+    }
   }, [debugBus]);
 
   const pumpTtsQueue = useCallback(() => {

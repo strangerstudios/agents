@@ -1692,6 +1692,8 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       pendingManualSpeechStartMsRef.current = null;
       responseQueueRef.current = new LiveResponseQueue((ev) => client.send(ev), {
         onWatchdogReset: () => {
+          restoreAmbientInterruptVad();
+          flushPendingOutputUpdate();
           if (connectedRef.current && playbackStartedAtRef.current === null) {
             optsRef.current.onStateChange("listening");
           }
@@ -1772,7 +1774,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         connectAbortRef.current = null;
       }
     }
-  }, [attachRemoteTrack, disconnect, flushPendingOutputUpdate, handleRealtimeEvent, recordVerbatimUserTurn, resetIdleTimer, seedWatermarks, setGated]);
+  }, [attachRemoteTrack, disconnect, flushPendingOutputUpdate, handleRealtimeEvent, recordVerbatimUserTurn, resetIdleTimer, restoreAmbientInterruptVad, seedWatermarks, setGated]);
 
   const updateSessionConfig = useCallback((cadence: VoiceCadence, sensitivity: VoiceLiveSensitivity): boolean => {
     const client = clientRef.current;
