@@ -9,7 +9,18 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { Icons } from "./nav/icons";
 import type { ComposerVoice, VoiceState } from "@/lib/use-voice-mode";
-import type { VoiceCadence, VoiceDictateEngine, VoiceLiveSensitivity, VoiceResponseStyle } from "@/lib/voice";
+import {
+  AMBIENT_WAKE_WORD_MAX_CHARS,
+  getAmbientWakeDisplayName,
+  isAmbientAgentNameSupported,
+  isCustomAmbientWakeWordInvalid,
+  resolveAmbientWakePhrase,
+  shouldHandleAmbientWakeHotkey,
+  type VoiceCadence,
+  type VoiceDictateEngine,
+  type VoiceLiveSensitivity,
+  type VoiceResponseStyle,
+} from "@/lib/voice";
 
 const micOnIcon = (
   <svg aria-hidden="true" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth={1.85} viewBox="0 0 24 24">
@@ -235,10 +246,18 @@ function statusHeading(
   cadence: VoiceCadence,
   mode: "dictate" | "live",
   liveSuspended: boolean,
+  ambientGatingActive: boolean,
+  ambientStandby: boolean,
+  ambientFollowUpRemainingSec: number,
+  wakeDisplayName: string,
   agentName?: string,
 ): string {
   if (state === "connecting") return mode === "live" ? "Connecting Live…" : "Connecting…";
   if (state === "blocked") return "Waiting for your choice";
+  if (ambientGatingActive && !muted && state === "listening" && !draftPaused) {
+    if (ambientStandby) return `Standing by — say "${wakeDisplayName}"`;
+    if (ambientFollowUpRemainingSec > 0) return `Listening · ${ambientFollowUpRemainingSec}s`;
+  }
   if (mode === "live") {
     if (liveSuspended) return "Live paused";
     if (state === "listening") {
@@ -289,9 +308,12 @@ function VoiceOrbDockActive({
   agentName?: string;
 }) {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [wakeWordDraft, setWakeWordDraft] = useState(() => voice.prefs.ambientWakeWord ?? "");
+  const [wakeWordFocused, setWakeWordFocused] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const draftScrollRef = useRef<HTMLDivElement | null>(null);
   const popoverVisible = settingsOpen;
+  const displayedWakeWord = wakeWordFocused ? wakeWordDraft : (voice.prefs.ambientWakeWord ?? "");
 
   useEffect(() => {
     const el = draftScrollRef.current;
@@ -320,6 +342,36 @@ function VoiceOrbDockActive({
   }, [popoverVisible]);
 
   const isLive = voice.prefs.mode === "live";
+  const resolvedWakePhrase =
+    voice.ambientWakePhrase !== undefined
+      ? voice.ambientWakePhrase
+      : resolveAmbientWakePhrase(voice.prefs.ambientWakeWord, agentName);
+  const ambientSupported = resolvedWakePhrase !== null;
+  const ambientGatingActive = Boolean(voice.prefs.ambientMode && voice.prefs.cadence !== "manual" && ambientSupported);
+  const defaultAgentWord = isAmbientAgentNameSupported(agentName) ? getAmbientWakeDisplayName(agentName) : null;
+  const wakeDisplayName = resolvedWakePhrase ?? defaultAgentWord ?? "Assistant";
+  const customWakeInvalid = isCustomAmbientWakeWordInvalid(displayedWakeWord);
+  const ambientStandby = Boolean(ambientGatingActive && voice.ambientStandby);
+  const ambientFollowUpRemainingSec = ambientGatingActive ? (voice.ambientFollowUpRemainingSec ?? 0) : 0;
+
+  // Optional Alt+Shift+V hotkey toggles wake/standby when the browser window is focused (never grabs inputs or dialogs).
+  useEffect(() => {
+    if (!ambientGatingActive || voice.muted) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!shouldHandleAmbientWakeHotkey(e, typeof document !== "undefined" ? document.activeElement : null)) {
+        return;
+      }
+      e.preventDefault();
+      if (voice.ambientStandby) {
+        voice.wakeAmbient();
+      } else {
+        voice.sleepAmbient();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [ambientGatingActive, voice]);
+
   const hasDraft = !isLive && voice.draftText.length > 0;
   const interimText = !isLive ? (voice.interimText || "") : "";
   const hasInterim = interimText.length > 0;
@@ -328,7 +380,7 @@ function VoiceOrbDockActive({
   const liveAssistantText = isLive ? (voice.liveAssistantTranscript || "") : "";
   const showLiveTranscript = isLive && (liveUserText.length > 0 || liveAssistantText.length > 0);
   const pendingDecision = isLive ? (voice.pendingDecision ?? null) : null;
-  const hasCancelableWork = !isLive && (hasDraft || hasInterim || voice.draftPaused || voice.transcribingDraft || voice.heardSpeech);
+  const hasCancelableWork = !isLive && (hasDraft || hasInterim || voice.draftPaused || voice.transcribingDraft || (voice.heardSpeech && !ambientStandby));
   const heading = statusHeading(
     voice.state,
     voice.muted,
@@ -338,6 +390,10 @@ function VoiceOrbDockActive({
     voice.prefs.cadence,
     voice.prefs.mode,
     Boolean(voice.liveSuspended),
+    ambientGatingActive,
+    ambientStandby,
+    ambientFollowUpRemainingSec,
+    wakeDisplayName,
     agentName,
   );
   const canLiveSendNow =
@@ -349,30 +405,35 @@ function VoiceOrbDockActive({
     voice.state === "listening";
   const canSendNow =
     canLiveSendNow ||
-    (!isLive && voice.state === "listening" && (!voice.muted || hasDraft || hasInterim || voice.transcribingDraft || voice.draftPaused));
-  const canPauseResume = !isLive && voice.state === "listening" && (!voice.muted || voice.draftPaused);
+    (!isLive && !ambientStandby && voice.state === "listening" && (!voice.muted || hasDraft || hasInterim || voice.transcribingDraft || voice.draftPaused));
+  const canPauseResume = !isLive && !ambientStandby && voice.state === "listening" && (!voice.muted || voice.draftPaused);
   const canBargeIn = voice.state === "speaking" || voice.state === "thinking";
-  const canReconnectLive = isLive && Boolean(voice.liveSuspended);
+  const canReconnectLive = isLive && Boolean(voice.liveSuspended) && !ambientStandby;
+  const canWakeAmbient = ambientGatingActive && !voice.muted && ambientStandby && voice.state === "listening";
   const highlightSend =
     canLiveSendNow || voice.heardSpeech || hasDraft || hasInterim || voice.transcribingDraft || voice.draftPaused;
   const showBatchBadge = !isLive && voice.activeDictateEngine === "batch";
-  const defaultCaption = isLive
-    ? voice.liveSuspended
-      ? "Paused to save minutes — tap Reconnect to resume."
+  const defaultCaption = ambientGatingActive && !voice.muted && voice.state === "listening" && !voice.draftPaused
+    ? ambientStandby
+      ? `Ambient standby — say "${wakeDisplayName}" or tap Wake (Alt+Shift+V when focused).`
+      : `Listening · ${ambientFollowUpRemainingSec}s — speak naturally without repeating "${wakeDisplayName}".`
+    : isLive
+      ? voice.liveSuspended
+        ? "Paused to save minutes — tap Reconnect to resume."
+        : voice.muted
+          ? "Mic muted — tap the mic button to speak."
+          : voice.prefs.cadence === "manual"
+            ? "Manual mode — tap Send when finished speaking."
+            : voice.prefs.voiceBargeIn
+              ? "Full-duplex live conversation — interrupt anytime."
+              : "Full-duplex live conversation — tap Stop to interrupt."
       : voice.muted
-        ? "Mic muted — tap the mic button to speak."
-        : voice.prefs.cadence === "manual"
-          ? "Manual mode — tap Send when finished speaking."
-          : voice.prefs.voiceBargeIn
-            ? "Full-duplex live conversation — interrupt anytime."
-            : "Full-duplex live conversation — tap Stop to interrupt."
-    : voice.muted
-      ? "Click the mic button to resume."
-      : voice.draftPaused
-        ? "Paused — tap Resume to continue or Send when ready."
-        : voice.prefs.cadence === "manual"
-          ? "Manual mode — tap Send when finished speaking."
-          : "Speak naturally, or type below at any time.";
+        ? "Click the mic button to resume."
+        : voice.draftPaused
+          ? "Paused — tap Resume to continue or Send when ready."
+          : voice.prefs.cadence === "manual"
+            ? "Manual mode — tap Send when finished speaking."
+            : "Speak naturally, or type below at any time.";
 
   return (
     <div ref={rootRef} className="relative mx-auto mb-2 max-w-3xl">
@@ -674,6 +735,140 @@ function VoiceOrbDockActive({
               </>
             )}
 
+            <div
+              className="rounded-xl border px-2.5 py-2"
+              style={{
+                background: "var(--fg-elevated)",
+                borderColor: "var(--fg-panel-border)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium" style={{ color: "var(--fg-text)" }}>
+                    Ambient / Gaming mode
+                  </div>
+                  <div className="text-[10px]" style={{ color: "var(--fg-text-dim)" }}>
+                    Wake-word gating &amp; noise-safe playback
+                  </div>
+                </div>
+                <button
+                  aria-checked={ambientSupported ? voice.prefs.ambientMode : false}
+                  aria-label="Ambient / Gaming mode"
+                  className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition disabled:cursor-not-allowed disabled:opacity-50"
+                  disabled={!ambientSupported}
+                  onClick={() => voice.updatePrefs({ ambientMode: !voice.prefs.ambientMode })}
+                  role="switch"
+                  style={
+                    ambientSupported && voice.prefs.ambientMode
+                      ? { background: "var(--fg-accent)", borderColor: "var(--fg-accent)" }
+                      : { background: "var(--fg-panel)", borderColor: "var(--fg-panel-border)" }
+                  }
+                  title={
+                    ambientSupported
+                      ? `Toggle Ambient / Gaming mode for "${wakeDisplayName}" (Alt+Shift+V wakes when browser is focused)`
+                      : "Enter a custom wake word below (1–3 words, at least 3 letters) to enable Ambient mode for this agent."
+                  }
+                  type="button"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full transition ${
+                      ambientSupported && voice.prefs.ambientMode ? "translate-x-4" : "translate-x-0.5"
+                    }`}
+                    style={{
+                      background:
+                        ambientSupported && voice.prefs.ambientMode ? "var(--fg-accent-text)" : "var(--fg-text-muted)",
+                    }}
+                  />
+                </button>
+              </div>
+              <div className="mt-2">
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label
+                    className="text-[10px] font-medium"
+                    htmlFor="fg-ambient-wake-word"
+                    style={{ color: "var(--fg-text-muted)" }}
+                  >
+                    Wake word
+                  </label>
+                  {(displayedWakeWord.length > 0 || (voice.prefs.ambientWakeWord ?? "").length > 0) && (
+                    <button
+                      aria-label={defaultAgentWord ? `Reset wake word to auto (${defaultAgentWord})` : "Clear custom wake word"}
+                      className="text-[10px] font-medium underline-offset-2 transition hover:underline"
+                      onClick={() => {
+                        setWakeWordFocused(false);
+                        setWakeWordDraft("");
+                        voice.updatePrefs({ ambientWakeWord: "" });
+                      }}
+                      style={{ color: "var(--fg-accent)" }}
+                      type="button"
+                    >
+                      {defaultAgentWord ? "Auto" : "Clear"}
+                    </button>
+                  )}
+                </div>
+                <input
+                  aria-label="Wake word"
+                  className="w-full rounded-lg border px-2 py-1 text-xs outline-none transition focus:border-[var(--fg-accent)]"
+                  id="fg-ambient-wake-word"
+                  maxLength={AMBIENT_WAKE_WORD_MAX_CHARS}
+                  onBlur={() => {
+                    const trimmed = wakeWordDraft.trim().slice(0, AMBIENT_WAKE_WORD_MAX_CHARS);
+                    setWakeWordFocused(false);
+                    setWakeWordDraft(trimmed);
+                    if (trimmed !== (voice.prefs.ambientWakeWord ?? "")) {
+                      voice.updatePrefs({ ambientWakeWord: trimmed });
+                    }
+                  }}
+                  onChange={(e) => {
+                    const raw = e.target.value.slice(0, AMBIENT_WAKE_WORD_MAX_CHARS);
+                    setWakeWordDraft(raw);
+                    voice.updatePrefs({ ambientWakeWord: raw.trim() });
+                  }}
+                  onFocus={() => {
+                    setWakeWordDraft(voice.prefs.ambientWakeWord ?? "");
+                    setWakeWordFocused(true);
+                  }}
+                  placeholder={defaultAgentWord ? `Auto (${defaultAgentWord})` : "Enter a wake word..."}
+                  style={{
+                    background: "var(--fg-panel)",
+                    borderColor: customWakeInvalid ? "var(--fg-error-border, #fecaca)" : "var(--fg-panel-border)",
+                    color: "var(--fg-text)",
+                  }}
+                  type="text"
+                  value={displayedWakeWord}
+                />
+                {customWakeInvalid && (
+                  <p className="mt-1 text-[10px] leading-snug" style={{ color: "var(--fg-error-text, #ef4444)" }}>
+                    Use 1–3 words (at least 3 letters, not a common word)
+                    {defaultAgentWord ? ` — using "${defaultAgentWord}" for now.` : "."}
+                  </p>
+                )}
+              </div>
+              {ambientSupported ? (
+                <div className="mt-1.5 space-y-1 text-[10px] leading-relaxed" style={{ color: "var(--fg-text-muted)" }}>
+                  <p>
+                    Wait for &ldquo;{wakeDisplayName}&rdquo; before responding; stays active 20s after replies. No audio is
+                    saved to disk &mdash; speech loud enough to trigger detection is checked via transcription. Live calls
+                    sleep after 75s idle.
+                  </p>
+                  <p style={{ color: "var(--fg-text-dim)" }}>
+                    Shortcut: <kbd className="font-mono">Alt+Shift+V</kbd> toggles wake/standby when the browser window is
+                    focused (saying &ldquo;{wakeDisplayName}&rdquo; works hands-free while focused in a game).
+                  </p>
+                  {voice.prefs.ambientMode && voice.prefs.cadence === "manual" && (
+                    <p style={{ color: "var(--fg-accent)" }}>
+                      Wake-word gating is off in Manual cadence &mdash; tap Send to address {wakeDisplayName}.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <p className="mt-1.5 text-[10px] leading-relaxed" style={{ color: "var(--fg-text-dim)" }}>
+                  Enter a custom wake word above to enable Ambient mode for this agent.
+                </p>
+              )}
+            </div>
+
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="text-[11px] font-medium" style={{ color: "var(--fg-text-muted)" }}>
@@ -870,9 +1065,9 @@ function VoiceOrbDockActive({
         <div className="flex flex-col gap-2.5 px-3.5 py-2.5 md:px-4">
           <div className="flex min-w-0 items-center gap-3">
             <TalkingOrb
-              draftPaused={voice.draftPaused}
+              draftPaused={voice.draftPaused || ambientStandby}
               inputAnalyserRef={voice.inputAnalyserRef}
-              muted={voice.muted || Boolean(voice.liveSuspended)}
+              muted={voice.muted || Boolean(voice.liveSuspended && !ambientStandby)}
               outputAnalyserRef={voice.outputAnalyserRef}
               state={voice.state}
             />
@@ -937,11 +1132,32 @@ function VoiceOrbDockActive({
                     Batch
                   </span>
                 )}
-                {!isLive && voice.state === "listening" && !voice.muted && !voice.draftPaused && voice.heardSpeech && (
+                {!isLive && voice.state === "listening" && !voice.muted && !voice.draftPaused && !ambientStandby && voice.heardSpeech && (
                   <span
                     className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
                     style={{ background: "var(--fg-accent)" }}
                   />
+                )}
+                {ambientGatingActive && !voice.muted && voice.state === "listening" && !voice.draftPaused && (
+                  <span
+                    aria-label={ambientStandby ? `Ambient standby — say ${wakeDisplayName}` : `Ambient listening ${ambientFollowUpRemainingSec} seconds remaining`}
+                    className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none"
+                    style={
+                      ambientStandby
+                        ? {
+                            background: "var(--fg-elevated)",
+                            borderColor: "var(--fg-panel-border)",
+                            color: "var(--fg-text-muted)",
+                          }
+                        : {
+                            background: "var(--fg-accent-subtle, var(--fg-elevated))",
+                            borderColor: "var(--fg-accent)",
+                            color: "var(--fg-accent)",
+                          }
+                    }
+                  >
+                    {ambientStandby ? `Standing by — say "${wakeDisplayName}"` : `Listening · ${ambientFollowUpRemainingSec}s`}
+                  </span>
                 )}
               </div>
               {voice.error ? (
@@ -956,6 +1172,22 @@ function VoiceOrbDockActive({
             </div>
 
             <div className="flex shrink-0 items-center gap-1">
+              {canWakeAmbient && (
+                <button
+                  aria-label={`Wake ${wakeDisplayName}`}
+                  className="flex h-9 items-center justify-center rounded-full border px-3 text-xs font-semibold transition hover:opacity-85 sm:h-8"
+                  onClick={() => voice.wakeAmbient()}
+                  style={{
+                    background: "var(--fg-accent)",
+                    borderColor: "var(--fg-accent)",
+                    color: "var(--fg-accent-text)",
+                  }}
+                  title={`Wake ${wakeDisplayName} for 20s (Alt+Shift+V works when browser window is focused)`}
+                  type="button"
+                >
+                  Wake
+                </button>
+              )}
               <button
                 aria-label={voice.muted ? "Unmute microphone" : "Mute microphone"}
                 aria-pressed={voice.muted}

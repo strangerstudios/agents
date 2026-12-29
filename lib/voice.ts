@@ -263,9 +263,12 @@ export type VoicePrefs = {
   voiceBargeIn: boolean;
   responseStyle: VoiceResponseStyle;
   earcons: boolean;
+  ambientMode: boolean;
+  ambientWakeWord: string;
 };
 
 export const VOICE_PREFS_STORAGE_KEY = "fg:voice:prefs:v1";
+export const AMBIENT_WAKE_WORD_MAX_CHARS = 32;
 
 export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   mode: "dictate",
@@ -275,6 +278,8 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   voiceBargeIn: true,
   responseStyle: "conversational",
   earcons: true,
+  ambientMode: false,
+  ambientWakeWord: "",
 };
 
 export const VOICE_CADENCE_SILENCE_MS: Record<VoiceCadence, number | null> = {
@@ -419,10 +424,199 @@ export function parseVoicePrefs(raw: string | null | undefined): VoicePrefs {
         ? obj.responseStyle
         : DEFAULT_VOICE_PREFS.responseStyle;
     const earcons = typeof obj.earcons === "boolean" ? obj.earcons : DEFAULT_VOICE_PREFS.earcons;
-    return { mode, dictateEngine, cadence, liveSensitivity, voiceBargeIn, responseStyle, earcons };
+    const ambientMode = typeof obj.ambientMode === "boolean" ? obj.ambientMode : DEFAULT_VOICE_PREFS.ambientMode;
+    const ambientWakeWord =
+      typeof obj.ambientWakeWord === "string"
+        ? obj.ambientWakeWord.trim().slice(0, AMBIENT_WAKE_WORD_MAX_CHARS)
+        : DEFAULT_VOICE_PREFS.ambientWakeWord;
+    return { mode, dictateEngine, cadence, liveSensitivity, voiceBargeIn, responseStyle, earcons, ambientMode, ambientWakeWord };
   } catch {
     return { ...DEFAULT_VOICE_PREFS };
   }
+}
+
+export const AMBIENT_FOLLOW_UP_WINDOW_MS = 20_000;
+
+const AMBIENT_STOPWORD_NAMES = new Set([
+  "the", "and", "for", "are", "but", "not", "you", "all", "can", "her", "was", "one",
+  "our", "out", "day", "get", "has", "him", "his", "how", "man", "new", "now", "old",
+  "see", "two", "way", "who", "boy", "did", "its", "let", "put", "say", "she", "too",
+  "use", "hey", "bot", "set", "yes", "yep", "nah", "off", "run", "try", "ask", "well",
+  "just", "that", "this", "with", "from", "they", "have", "what", "when", "will",
+  "your", "okay", "sure", "yeah", "cool", "nice", "good", "chat", "help", "user",
+]);
+
+const WAKE_WORD_ALIASES: Record<string, ReadonlyArray<string>> = {
+  flint: ["flynt"],
+  roxie: ["roxy"],
+};
+
+function extractAmbientWakeToken(agentName?: string): string {
+  const first = String(agentName || "").trim().toLowerCase().split(/\s+/)[0] || "";
+  const cleaned = first.replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "");
+  if (!/^[a-z]{3,}$/.test(cleaned)) return "";
+  return cleaned;
+}
+
+/** True when `agentName`'s first word is a safe, non-stopword wake token (>= 3 ASCII letters). */
+export function isAmbientAgentNameSupported(agentName?: string): boolean {
+  const token = extractAmbientWakeToken(agentName);
+  return token.length >= 3 && !AMBIENT_STOPWORD_NAMES.has(token);
+}
+
+/** Displayable first-word wake label for UI copy (preserves original casing). */
+export function getAmbientWakeDisplayName(agentName?: string): string {
+  const first = String(agentName || "").trim().split(/\s+/)[0] || "";
+  const cleaned = first.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, "");
+  return cleaned || "Assistant";
+}
+
+function normalizeCustomWakeWords(raw?: string): string[] | null {
+  const trimmed = String(raw || "").trim().slice(0, AMBIENT_WAKE_WORD_MAX_CHARS);
+  if (!trimmed) return null;
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  if (parts.length === 0 || parts.length > 3) return null;
+  const words: string[] = [];
+  let totalLetters = 0;
+  for (const part of parts) {
+    const cleaned = part.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, "");
+    if (!/^[a-zA-Z]+$/.test(cleaned)) return null;
+    words.push(cleaned);
+    totalLetters += cleaned.length;
+  }
+  if (totalLetters < 3) return null;
+  if (words.length === 1 && AMBIENT_STOPWORD_NAMES.has(words[0].toLowerCase())) {
+    return null;
+  }
+  return words;
+}
+
+/** True when a non-empty custom wake word failed validation and fell back to auto/disabled. */
+export function isCustomAmbientWakeWordInvalid(customWakeWord?: string): boolean {
+  const trimmed = String(customWakeWord || "").trim();
+  if (!trimmed) return false;
+  return normalizeCustomWakeWords(trimmed) === null;
+}
+
+/**
+ * Resolve the effective Ambient wake phrase: returns a valid 1-to-3-word custom wake phrase
+ * (>= 3 ASCII letters, not a single common stopword), or falls back to the active agent's
+ * first word if supported via `isAmbientAgentNameSupported`.
+ */
+export function resolveAmbientWakePhrase(customWakeWord?: string, agentName?: string): string | null {
+  const customWords = normalizeCustomWakeWords(customWakeWord);
+  if (customWords) {
+    return customWords.join(" ");
+  }
+  if (isAmbientAgentNameSupported(agentName)) {
+    return getAmbientWakeDisplayName(agentName);
+  }
+  return null;
+}
+
+export type WakeWordMatch = {
+  matched: boolean;
+  bareWake: boolean;
+  strippedText: string;
+};
+
+/**
+ * Match a single-word wake name (with optional leading greeting + small alias map) or a
+ * 2-to-3-word custom wake phrase ONLY at the start of an utterance or start of a sentence.
+ */
+export function matchWakeWord(text: string, wakePhrase?: string): WakeWordMatch {
+  const raw = String(text || "").trim();
+  if (!raw || !wakePhrase) {
+    return { matched: false, bareWake: false, strippedText: "" };
+  }
+
+  const words = normalizeCustomWakeWords(wakePhrase);
+  if (!words) {
+    return { matched: false, bareWake: false, strippedText: "" };
+  }
+
+  let corePattern: string;
+  if (words.length === 1) {
+    const canonical = words[0].toLowerCase();
+    const candidates = [canonical, ...(WAKE_WORD_ALIASES[canonical] ?? [])];
+    const namesPattern = candidates.join("|");
+    corePattern = `(?:(?:hey|hi|yo|okay|ok|hello|alright|all\\s+right)(?:[,!?:;.\\u2014\\u2013\\-]*\\s+|[,!?:;\\u2014\\u2013]+\\s*))?(?:${namesPattern})`;
+  } else {
+    corePattern = words
+      .map((w) => w.toLowerCase())
+      .join("(?:[,!?:;\\u2014\\u2013\\-]*\\s+|[,!?:;\\u2014\\u2013]+\\s*)");
+  }
+
+  const wakeRe = new RegExp(
+    `(?:^|[.!?]+["')\\]]*\\s+)["'(\\[\\s]*${corePattern}(?=$|[\\s,!?:;.\\u2014\\u2013)\\]"]|-(?:\\s|$))(?:[\\s,!?:;.\\u2014\\u2013)\\]"]+|-(?:\\s+|$))*`,
+    "i",
+  );
+
+  const match = wakeRe.exec(raw);
+  if (!match) {
+    return { matched: false, bareWake: false, strippedText: "" };
+  }
+
+  const rest = raw.slice(match.index + match[0].length).trim();
+  if (!rest || !/[\p{L}\p{N}]/u.test(rest)) {
+    return { matched: true, bareWake: true, strippedText: "" };
+  }
+  return { matched: true, bareWake: false, strippedText: rest };
+}
+
+type HotkeyTargetLike = {
+  tagName?: string;
+  isContentEditable?: boolean;
+  getAttribute?: (name: string) => string | null;
+  closest?: (selector: string) => unknown;
+  parentElement?: HotkeyTargetLike | null;
+} | null;
+
+export type AmbientWakeHotkeyEvent = {
+  key: string;
+  code?: string;
+  altKey: boolean;
+  shiftKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  repeat?: boolean;
+  defaultPrevented?: boolean;
+  target?: unknown;
+};
+
+function isEditableOrDialogElement(el: HotkeyTargetLike): boolean {
+  let cur: HotkeyTargetLike = el;
+  while (cur) {
+    const tag = typeof cur.tagName === "string" ? cur.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || tag === "select") return true;
+    if (cur.isContentEditable) return true;
+    const ce = cur.getAttribute?.("contenteditable");
+    if (ce !== null && ce !== undefined && ce.toLowerCase() !== "false") return true;
+    const role = cur.getAttribute?.("role");
+    if (role && role.toLowerCase() === "dialog") return true;
+    if (typeof cur.closest === "function") {
+      if (cur.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="dialog"]')) {
+        return true;
+      }
+      return false;
+    }
+    cur = cur.parentElement ?? null;
+  }
+  return false;
+}
+
+/** True when a keydown event is an unblocked `Alt+Shift+V` ambient wake/standby toggle. */
+export function shouldHandleAmbientWakeHotkey(
+  e: AmbientWakeHotkeyEvent,
+  activeElement?: unknown,
+): boolean {
+  if (e.defaultPrevented || e.repeat) return false;
+  if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey) return false;
+  const isV = e.code === "KeyV" || String(e.key || "").toLowerCase() === "v";
+  if (!isV) return false;
+  if (isEditableOrDialogElement((e.target ?? null) as HotkeyTargetLike)) return false;
+  if (isEditableOrDialogElement((activeElement ?? null) as HotkeyTargetLike)) return false;
+  return true;
 }
 
 export type VoiceEarconKind = "ready" | "sent" | "chunk" | "paused";

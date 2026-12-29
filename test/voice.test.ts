@@ -678,18 +678,24 @@ test("parseVoicePrefs and resolveVadConfig handle defaults, valid overrides, cor
 
   assert.deepEqual(
     voice.parseVoicePrefs(JSON.stringify({ cadence: "thoughtful", voiceBargeIn: false, responseStyle: "direct" })),
-    { mode: "dictate", dictateEngine: "streaming", cadence: "thoughtful", liveSensitivity: "headset", voiceBargeIn: false, responseStyle: "direct", earcons: true },
+    { mode: "dictate", dictateEngine: "streaming", cadence: "thoughtful", liveSensitivity: "headset", voiceBargeIn: false, responseStyle: "direct", earcons: true, ambientMode: false, ambientWakeWord: "" },
   );
 
-  // Explicit mode, dictateEngine, liveSensitivity, and earcons persist cleanly, and invalid fields fall back individually.
+  // Explicit mode, dictateEngine, liveSensitivity, earcons, ambientMode, and ambientWakeWord persist cleanly, and invalid fields fall back individually.
   assert.deepEqual(
-    voice.parseVoicePrefs(JSON.stringify({ mode: "live", dictateEngine: "batch", cadence: "manual", liveSensitivity: "speakerphone", voiceBargeIn: true, responseStyle: "direct", earcons: false })),
-    { mode: "live", dictateEngine: "batch", cadence: "manual", liveSensitivity: "speakerphone", voiceBargeIn: true, responseStyle: "direct", earcons: false },
+    voice.parseVoicePrefs(JSON.stringify({ mode: "live", dictateEngine: "batch", cadence: "manual", liveSensitivity: "speakerphone", voiceBargeIn: true, responseStyle: "direct", earcons: false, ambientMode: true, ambientWakeWord: "  Hey Buddy  " })),
+    { mode: "live", dictateEngine: "batch", cadence: "manual", liveSensitivity: "speakerphone", voiceBargeIn: true, responseStyle: "direct", earcons: false, ambientMode: true, ambientWakeWord: "Hey Buddy" },
   );
 
   assert.deepEqual(
-    voice.parseVoicePrefs(JSON.stringify({ mode: "telepathy", dictateEngine: "quantum", cadence: "turbo", liveSensitivity: "megaphone", voiceBargeIn: false, responseStyle: "robot", earcons: "yes" })),
-    { mode: "dictate", dictateEngine: "streaming", cadence: "normal", liveSensitivity: "headset", voiceBargeIn: false, responseStyle: "conversational", earcons: true },
+    voice.parseVoicePrefs(JSON.stringify({ mode: "telepathy", dictateEngine: "quantum", cadence: "turbo", liveSensitivity: "megaphone", voiceBargeIn: false, responseStyle: "robot", earcons: "yes", ambientMode: "on", ambientWakeWord: 42 })),
+    { mode: "dictate", dictateEngine: "streaming", cadence: "normal", liveSensitivity: "headset", voiceBargeIn: false, responseStyle: "conversational", earcons: true, ambientMode: false, ambientWakeWord: "" },
+  );
+
+  // Custom wake word is trimmed and capped at 32 characters.
+  assert.equal(
+    voice.parseVoicePrefs(JSON.stringify({ ambientWakeWord: `  ${"a".repeat(50)}  ` })).ambientWakeWord,
+    "a".repeat(32),
   );
 
   assert.equal(voice.resolveVadConfig({ cadence: "quick" }).silenceCommitMs, 1400);

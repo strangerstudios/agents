@@ -65,6 +65,12 @@ test("turn-policy helpers (shouldIgnoreTurn, hasAffirmative, hasNegativeCancel, 
   assert.equal(live.shouldIgnoreTurn("mm-hmm got it", { lastAssistantText: "All tests pass." }), true);
   assert.equal(live.shouldIgnoreTurn("thanks Aria", { lastAssistantText: "All set.", agentName: "Aria" }), true);
 
+  // Ambient mode must NOT discard bare wake words ("Okay Flint.", "Hey Flint?") as filler, while still filtering plain backchannels
+  assert.equal(live.shouldIgnoreTurn("Okay Flint.", { lastAssistantText: "All set.", agentName: "Flint", ambientMode: true }), false);
+  assert.equal(live.shouldIgnoreTurn("Hey Flint?", { lastAssistantText: "All set.", agentName: "Flint", ambientMode: true }), false);
+  assert.equal(live.shouldIgnoreTurn("Flint", { lastAssistantText: "All set.", agentName: "Flint", ambientMode: true }), false);
+  assert.equal(live.shouldIgnoreTurn("cool thanks", { lastAssistantText: "All set.", agentName: "Flint", ambientMode: true }), true);
+
   // Affirmative filler NOT ignored when assistant asked a question or offered an action
   assert.equal(live.shouldIgnoreTurn("yeah sure", { lastAssistantText: "Should I push the branch now?" }), false);
   assert.equal(live.shouldIgnoreTurn("okay", { lastAssistantText: "Confirm choosing option 2." }), false);

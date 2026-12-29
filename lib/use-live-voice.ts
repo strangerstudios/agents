@@ -47,7 +47,9 @@ import {
 import {
   buildLiveSessionUpdateEvent,
   isGestureHoldActive,
+  matchWakeWord,
   playVoiceEarcon,
+  resolveAmbientWakePhrase,
   type GestureHoldState,
   type VoiceAssistantMessage,
   type VoiceCadence,
@@ -56,11 +58,18 @@ import {
 
 export const LIVE_GATED_HANGUP_MS = 60_000;
 export const LIVE_IDLE_HANGUP_MS = 5 * 60_000;
+export const LIVE_AMBIENT_IDLE_HANGUP_MS = 75_000;
 export { LIVE_BARGE_CONFIRM_MS };
 export const LIVE_PROGRESS_FIRST_MS = 10_000;
 export const LIVE_PROGRESS_EVERY_MS = 15_000;
 const LIVE_RMS_HISTORY_MS = 4_000;
 const MAX_SPEECH_STARTED_MAP = 50;
+
+function formatIdleHangupDuration(ms: number): string {
+  if (ms >= 60_000 && ms % 60_000 === 0) return `${ms / 60_000} min`;
+  if (ms >= 1_000) return `${Math.round(ms / 1000)}s`;
+  return `${Math.max(0, Math.round(ms))}ms`;
+}
 
 function sampleAnalyserRms(analyser: AnalyserNode, buf: Uint8Array<ArrayBuffer>): number {
   analyser.getByteTimeDomainData(buf);
@@ -86,6 +95,8 @@ export type UseLiveVoiceOptions = {
   cadence?: VoiceCadence;
   liveSensitivity?: VoiceLiveSensitivity;
   voiceBargeIn?: boolean;
+  ambientMode?: boolean;
+  ambientWakeWord?: string;
   earconsEnabled: boolean;
   onSubmitMessage: (text: string) => void | Promise<void>;
   onStopGeneration?: () => void;
@@ -95,6 +106,10 @@ export type UseLiveVoiceOptions = {
   onCaptionChange: (caption: string) => void;
   onErrorChange: (error: string | null) => void;
   onHeardSpeechChange: (heard: boolean) => void;
+  isAmbientFollowUpActive?: () => boolean;
+  onAmbientWake?: () => void;
+  onAmbientUserReplyFinished?: () => void;
+  onAmbientIdleSleep?: () => void;
   inputAnalyserRef: RefObject<AnalyserNode | null>;
   outputAnalyserRef: RefObject<AnalyserNode | null>;
   gestureHoldRef?: RefObject<GestureHoldState>;
@@ -103,11 +118,13 @@ export type UseLiveVoiceOptions = {
   connectWebRtc?: (opts: ConnectRealtimeWebRtcOptions) => Promise<RealtimeWebRtcClient>;
   gatedHangupMs?: number;
   idleHangupMs?: number;
+  ambientIdleHangupMs?: number;
   bargeConfirmMs?: number;
 };
 
 export type LiveVoiceController = {
   connected: boolean;
+  isConnected: () => boolean;
   suspended: boolean;
   liveModel: string | null;
   liveVoice: string | null;
@@ -119,6 +136,7 @@ export type LiveVoiceController = {
     stream: MediaStream;
     audioCtx: AudioContext | null;
     muted?: boolean;
+    initialUserText?: string;
   }) => Promise<boolean>;
   disconnect: (opts?: { keepalive?: boolean; preserveSuspended?: boolean }) => void;
   setGated: (gated: boolean, reason: "muted" | "pausedAway") => void;
@@ -152,6 +170,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   const connectWebRtc = opts.connectWebRtc ?? connectRealtimeWebRtc;
   const gatedHangupMs = opts.gatedHangupMs ?? LIVE_GATED_HANGUP_MS;
   const idleHangupMs = opts.idleHangupMs ?? LIVE_IDLE_HANGUP_MS;
+  const ambientIdleHangupMs = opts.ambientIdleHangupMs ?? LIVE_AMBIENT_IDLE_HANGUP_MS;
   const bargeConfirmMs = opts.bargeConfirmMs ?? LIVE_BARGE_CONFIRM_MS;
 
   const [connected, setConnected] = useState(false);
@@ -194,6 +213,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   const pendingManualCommitRef = useRef(false);
   const manualBufferWindowStartMsRef = useRef<number | null>(null);
   const pendingManualSpeechStartMsRef = useRef<number | null>(null);
+  const activeResponseUserInitiatedRef = useRef(false);
 
   // Local mic RMS rolling history & barge-in watcher
   const rmsFramesRef = useRef<RmsFrame[]>([]);
@@ -379,6 +399,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     pendingManualCommitRef.current = false;
     manualBufferWindowStartMsRef.current = null;
     pendingManualSpeechStartMsRef.current = null;
+    activeResponseUserInitiatedRef.current = false;
     brainSubmittedAtRef.current = null;
     streamRef.current = null;
     audioCtxRef.current = null;
@@ -392,18 +413,47 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     }
   }, [cleanupRemoteAudio, stopBargeWatch, stopMicRmsSampler]);
 
+  const getActiveAmbientWakePhrase = useCallback((): string | null => {
+    return resolveAmbientWakePhrase(optsRef.current.ambientWakeWord, optsRef.current.agentName);
+  }, []);
+
+  const isAmbientGatingActive = useCallback((): boolean => {
+    const activeCadence = lastSentSessionConfigRef.current?.cadence ?? optsRef.current.cadence ?? "normal";
+    return Boolean(
+      optsRef.current.ambientMode &&
+      activeCadence !== "manual" &&
+      getActiveAmbientWakePhrase() !== null,
+    );
+  }, [getActiveAmbientWakePhrase]);
+
+  const isAmbientLoudnessBargeSuppressed = useCallback((): boolean => {
+    return Boolean(
+      optsRef.current.ambientMode &&
+      getActiveAmbientWakePhrase() !== null,
+    );
+  }, [getActiveAmbientWakePhrase]);
+
   const resetIdleTimer = useCallback(() => {
     clearTimer(idleHangupTimerRef);
     if (!connectedRef.current) return;
+    const ambientGating = isAmbientGatingActive();
+    const timeoutMs = ambientGating ? ambientIdleHangupMs : idleHangupMs;
     idleHangupTimerRef.current = setTimeout(() => {
       idleHangupTimerRef.current = null;
       if (!connectedRef.current) return;
+      const shouldSleepToAmbient = isAmbientGatingActive() && Boolean(optsRef.current.onAmbientIdleSleep);
       setSuspended(true);
       disconnect({ keepalive: true, preserveSuspended: true });
+      if (shouldSleepToAmbient) {
+        optsRef.current.onAmbientIdleSleep?.();
+        return;
+      }
       optsRef.current.onStateChange("listening");
-      optsRef.current.onCaptionChange("Live voice paused after 5 min idle — tap to reconnect.");
-    }, idleHangupMs);
-  }, [disconnect, idleHangupMs]);
+      optsRef.current.onCaptionChange(
+        `Live voice paused after ${formatIdleHangupDuration(timeoutMs)} idle — tap to reconnect.`,
+      );
+    }, timeoutMs);
+  }, [ambientIdleHangupMs, disconnect, idleHangupMs, isAmbientGatingActive]);
 
   const triggerBargeIn = useCallback(() => {
     stopBargeWatch();
@@ -444,7 +494,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
   const startBargeWatch = useCallback((startedAtMs: number) => {
     stopBargeWatch();
-    if (optsRef.current.voiceBargeIn === false) return;
+    if (optsRef.current.voiceBargeIn === false || isAmbientLoudnessBargeSuppressed()) return;
     // If no local mic analyser is available, fall back gracefully to transcript-based barge-in.
     if (!optsRef.current.inputAnalyserRef.current) return;
     const floor = computeBargeFloor(rmsFramesRef.current, startedAtMs);
@@ -453,7 +503,8 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         !connectedRef.current ||
         gatedRef.current ||
         !userSpeakingRef.current ||
-        optsRef.current.voiceBargeIn === false
+        optsRef.current.voiceBargeIn === false ||
+        isAmbientLoudnessBargeSuppressed()
       ) {
         stopBargeWatch();
         return;
@@ -484,7 +535,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       }
     }, LIVE_BARGE_SAMPLE_MS);
     bargeWatchRef.current = { startedAtMs, floor, timer };
-  }, [bargeConfirmMs, sampleMicRmsNow, stopBargeWatch, triggerBargeIn]);
+  }, [bargeConfirmMs, isAmbientLoudnessBargeSuppressed, sampleMicRmsNow, stopBargeWatch, triggerBargeIn]);
 
   const injectBackgroundUpdate = useCallback((text: string) => {
     const queue = responseQueueRef.current;
@@ -567,7 +618,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       }
 
       case "input_audio_buffer.speech_started": {
-        resetIdleTimer();
+        // Never reset the idle timer on raw speech_started — noise/muttering must not keep Realtime calls alive.
         userSpeakingRef.current = true;
         const startedAt = Date.now();
         latestSpeechStartedAtRef.current = startedAt;
@@ -582,7 +633,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         optsRef.current.onHeardSpeechChange(true);
         const isSpeaking = playbackStartedAtRef.current !== null || queue.isActive;
         wasSpeakingAtSpeechStartRef.current = isSpeaking;
-        if (isSpeaking && optsRef.current.voiceBargeIn !== false) {
+        if (isSpeaking && optsRef.current.voiceBargeIn !== false && !isAmbientLoudnessBargeSuppressed()) {
           // Confirm sustained local mic RMS above pre-speech noise floor before cutting off playback.
           startBargeWatch(startedAt);
         }
@@ -619,7 +670,6 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       }
 
       case "conversation.item.input_audio_transcription.completed": {
-        resetIdleTimer();
         pendingManualCommitRef.current = false;
         const itemId = typeof ev.item_id === "string" ? ev.item_id : "";
         const transcript = typeof ev.transcript === "string" ? ev.transcript.trim() : "";
@@ -637,9 +687,10 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           latestSpeechStartedAtRef.current;
         if (itemId) speechStartedByItemRef.current.delete(itemId);
 
+        const ambientWakePhrase = getActiveAmbientWakePhrase();
         const reason = junkReason(transcript, logprobs, {
           assistantSpeaking: overSpeech,
-          agentName: optsRef.current.agentName,
+          agentName: ambientWakePhrase ?? optsRef.current.agentName,
         });
         if (reason) {
           if (itemId) {
@@ -651,25 +702,44 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           return;
         }
 
-        setLiveUserTranscript(transcript);
-
         const dispatcher = ensureDispatcher();
         const pending = dispatcher.getPendingDecision();
-        if (pending) {
-          const canConfirmByVoice =
-            pending.proposalReadyAt !== null &&
-            speechStartedAt !== null &&
-            speechStartedAt > pending.proposalReadyAt &&
-            isStrictVoiceConfirmation(transcript);
+        const canConfirmByVoice = Boolean(
+          pending &&
+          pending.proposalReadyAt !== null &&
+          speechStartedAt !== null &&
+          speechStartedAt > pending.proposalReadyAt &&
+          isStrictVoiceConfirmation(transcript),
+        );
 
+        const ambientGating = isAmbientGatingActive();
+        const wake = ambientGating && ambientWakePhrase ? matchWakeWord(transcript, ambientWakePhrase) : null;
+        const inFollowUp = ambientGating ? Boolean(optsRef.current.isAmbientFollowUpActive?.()) : false;
+
+        // Ambient mode gate: check wake-word / follow-up window BEFORE shouldIgnoreTurn so bare "Hey Flint" isn't dropped.
+        if (ambientGating && !inFollowUp && !wake?.matched && !canConfirmByVoice) {
+          if (itemId) {
+            client.send({ type: "conversation.item.delete", item_id: itemId });
+          }
+          if (!queue.isActive && playbackStartedAtRef.current === null) {
+            optsRef.current.onStateChange("listening");
+          }
+          return;
+        }
+
+        setLiveUserTranscript(transcript);
+
+        if (pending) {
           if (canConfirmByVoice) {
+            resetIdleTimer();
+            if (ambientGating) optsRef.current.onAmbientWake?.();
             proposalReadbackStateRef.current = "idle";
             activeProposalResponseIdRef.current = null;
             optsRef.current.onStateChange("thinking");
             void dispatcher
               .confirmPendingDecision("voice_transcript", {
                 transcript,
-                speechStartedAtMs: speechStartedAt,
+                speechStartedAtMs: speechStartedAt!,
               })
               .then((outcome) => {
                 if (!connectedRef.current) return;
@@ -686,10 +756,41 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           dispatcher.cancelPendingDecision();
         }
 
+        // Bare wake word in Ambient mode ("Hey Flint?", "Okay Flint."): open 20s follow-up window, chime, and let Live respond.
+        if (ambientGating && wake?.bareWake) {
+          optsRef.current.onAmbientWake?.();
+          playVoiceEarcon(audioCtxRef.current, "ready", { enabled: optsRef.current.earconsEnabled });
+          resetIdleTimer();
+          const isSpeakingOrActive = playbackStartedAtRef.current !== null || queue.isActive;
+          if (isSpeakingOrActive) {
+            if (optsRef.current.voiceBargeIn !== false) {
+              triggerBargeIn();
+            } else {
+              if (playbackStartedAtRef.current !== null) {
+                pendingTurnAfterPlaybackRef.current = true;
+                return;
+              }
+              queue.enqueue({
+                kind: "user_turn",
+                events: [{ type: "response.create" }],
+              });
+              return;
+            }
+          }
+          optsRef.current.onStateChange("thinking");
+          queue.enqueue({
+            kind: "user_turn",
+            events: [{ type: "response.create" }],
+          });
+          return;
+        }
+
         if (
           shouldIgnoreTurn(transcript, {
             lastAssistantText: lastAssistantTextRef.current,
             agentName: optsRef.current.agentName,
+            ambientMode: ambientGating,
+            wakeMatched: Boolean(wake?.matched),
           })
         ) {
           if (itemId && !hasAffirmative(transcript)) {
@@ -699,6 +800,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
             optsRef.current.onStateChange("listening");
           }
           return;
+        }
+
+        // Only real, accepted turns reset the idle timer (and refresh the ambient follow-up window).
+        resetIdleTimer();
+        if (ambientGating) {
+          optsRef.current.onAmbientWake?.();
         }
 
         // Transcript barge-in: a real short turn (e.g. "stop!") passing junkReason interrupts active playback immediately when enabled.
@@ -803,6 +910,10 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         }
         if (!queue.isActive) {
           stopMicRmsSampler();
+          if (activeResponseUserInitiatedRef.current) {
+            activeResponseUserInitiatedRef.current = false;
+            optsRef.current.onAmbientUserReplyFinished?.();
+          }
           optsRef.current.onStateChange("listening");
         }
         break;
@@ -826,6 +937,10 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         }
         if (!queue.isActive) {
           stopMicRmsSampler();
+          if (activeResponseUserInitiatedRef.current) {
+            activeResponseUserInitiatedRef.current = false;
+            optsRef.current.onAmbientUserReplyFinished?.();
+          }
           optsRef.current.onStateChange("listening");
         }
         break;
@@ -923,6 +1038,10 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         if (!queue.isActive && playbackStartedAtRef.current === null) {
           stopBargeWatch();
           stopMicRmsSampler();
+          if (activeResponseUserInitiatedRef.current) {
+            activeResponseUserInitiatedRef.current = false;
+            optsRef.current.onAmbientUserReplyFinished?.();
+          }
           optsRef.current.onStateChange("listening");
         }
         break;
@@ -961,7 +1080,10 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   }, [
     ensureDispatcher,
     ensureMicRmsSampler,
+    getActiveAmbientWakePhrase,
     injectBackgroundUpdate,
+    isAmbientGatingActive,
+    isAmbientLoudnessBargeSuppressed,
     resetIdleTimer,
     startBargeWatch,
     stopBargeWatch,
@@ -974,6 +1096,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     stream: MediaStream;
     audioCtx: AudioContext | null;
     muted?: boolean;
+    initialUserText?: string;
   }): Promise<boolean> => {
     disconnect({ keepalive: false, preserveSuspended: false });
     const gen = ++connectGenRef.current;
@@ -1021,7 +1144,11 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
             error?: string;
           };
           if (!res.ok || !data.sdp) {
-            throw new Error(data.error || `Live voice failed to connect (HTTP ${res.status})`);
+            const fallbackMsg =
+              res.status === 429
+                ? "Live voice rate limit reached (HTTP 429) — try again shortly or switch to Dictate."
+                : `Live voice failed to connect (HTTP ${res.status})`;
+            throw new Error(data.error || fallbackMsg);
           }
           negotiatedModel = data.model ?? null;
           negotiatedVoice = data.voice ?? null;
@@ -1071,6 +1198,9 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
             optsRef.current.onStateChange("listening");
           }
         },
+        onDispatch: (kind) => {
+          activeResponseUserInitiatedRef.current = kind === "user_turn" || kind === "tool_output";
+        },
       });
       connectedRef.current = true;
       setConnected(true);
@@ -1078,16 +1208,37 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       if (negotiatedVoice) setLiveVoice(negotiatedVoice);
       seedWatermarks();
       resetIdleTimer();
-      playVoiceEarcon(connectOpts.audioCtx, "ready", { enabled: optsRef.current.earconsEnabled });
-      const activeCadence = optsRef.current.cadence ?? "normal";
-      optsRef.current.onCaptionChange(
-        connectOpts.muted
-          ? "Mic muted — tap to speak."
-          : activeCadence === "manual"
-            ? "Manual mode — tap Send when finished speaking."
-            : "Live voice ready — speak naturally.",
-      );
-      optsRef.current.onStateChange("listening");
+      const initialText = connectOpts.initialUserText?.trim() || "";
+      if (initialText && !connectOpts.muted) {
+        setLiveUserTranscript(initialText);
+        optsRef.current.onCaptionChange(`You: ${initialText}`);
+        optsRef.current.onStateChange("thinking");
+        responseQueueRef.current.enqueue({
+          kind: "user_turn",
+          events: [
+            {
+              type: "conversation.item.create",
+              item: {
+                type: "message",
+                role: "user",
+                content: [{ type: "input_text", text: initialText }],
+              },
+            },
+            { type: "response.create" },
+          ],
+        });
+      } else {
+        playVoiceEarcon(connectOpts.audioCtx, "ready", { enabled: optsRef.current.earconsEnabled });
+        const activeCadence = optsRef.current.cadence ?? "normal";
+        optsRef.current.onCaptionChange(
+          connectOpts.muted
+            ? "Mic muted — tap to speak."
+            : activeCadence === "manual"
+              ? "Manual mode — tap Send when finished speaking."
+              : "Live voice ready — speak naturally.",
+        );
+        optsRef.current.onStateChange("listening");
+      }
       return true;
     } catch (err) {
       if (gen !== connectGenRef.current || abort.signal.aborted) return false;
@@ -1209,12 +1360,21 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     updateSessionConfig(opts.cadence ?? "normal", opts.liveSensitivity ?? "headset");
   }, [connected, opts.cadence, opts.liveSensitivity, updateSessionConfig]);
 
-  // Immediately stop any active barge-in watch when automatic voice interrupt is disabled mid-call.
+  // Immediately stop any active barge-in watch when automatic voice interrupt is disabled or ambient mode is on.
   useEffect(() => {
-    if (opts.voiceBargeIn === false) {
+    if (
+      opts.voiceBargeIn === false ||
+      (opts.ambientMode && resolveAmbientWakePhrase(opts.ambientWakeWord, opts.agentName) !== null)
+    ) {
       stopBargeWatch();
     }
-  }, [opts.voiceBargeIn, stopBargeWatch]);
+  }, [opts.voiceBargeIn, opts.ambientMode, opts.ambientWakeWord, opts.agentName, stopBargeWatch]);
+
+  // Re-arm idle timeout when ambientMode, wake word, or cadence changes mid-call (75s ambient vs 5 min normal).
+  useEffect(() => {
+    if (!connected) return;
+    resetIdleTimer();
+  }, [connected, opts.ambientMode, opts.ambientWakeWord, opts.cadence, opts.agentName, resetIdleTimer]);
 
   const confirmPendingDecision = useCallback(async () => {
     proposalReadbackStateRef.current = "idle";
@@ -1333,8 +1493,11 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     disconnect({ keepalive: true });
   }, [disconnect]);
 
+  const isConnected = useCallback(() => connectedRef.current, []);
+
   return {
     connected,
+    isConnected,
     suspended,
     liveModel,
     liveVoice,

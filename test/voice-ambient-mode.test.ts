@@ -1,0 +1,1262 @@
+// Comprehensive unit + mounted React/jsdom tests for Ambient / Gaming-Safe Voice Mode
+// Covers all 12 Advisor scenarios + custom wake word override & fallback.
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { register } from "node:module";
+import { JSDOM } from "jsdom";
+import type { ComposerVoice } from "../lib/use-voice-mode";
+import type { VoiceAssistantMessage } from "../lib/voice";
+
+register("./fixtures/tsx-loader.mjs", import.meta.url);
+
+const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+  url: "http://127.0.0.1:3018/",
+});
+const win = dom.window;
+
+let fakeMicByteValue = 128;
+class FakeAnalyserNode {
+  fftSize = 512;
+  smoothingTimeConstant = 0.6;
+  getByteTimeDomainData(buf: Uint8Array) {
+    buf.fill(fakeMicByteValue);
+  }
+  connect() {}
+  disconnect() {}
+}
+
+type PendingPlayback = { resolve: () => void; stopped: boolean };
+let activePlaybacks: PendingPlayback[] = [];
+let autoFinishPlayback = true;
+
+class FakeBufferSource {
+  buffer: unknown = null;
+  onended: (() => void) | null = null;
+  private playback: PendingPlayback | null = null;
+  connect() {}
+  disconnect() {}
+  start() {
+    if (autoFinishPlayback) {
+      queueMicrotask(() => {
+        this.onended?.();
+      });
+      return;
+    }
+    const p: PendingPlayback = {
+      stopped: false,
+      resolve: () => {
+        const fn = this.onended;
+        this.onended = null;
+        fn?.();
+      },
+    };
+    this.playback = p;
+    activePlaybacks.push(p);
+  }
+  stop() {
+    if (this.playback) this.playback.stopped = true;
+    const fn = this.onended;
+    this.onended = null;
+    fn?.();
+  }
+}
+
+let earconStartCount = 0;
+class FakeOscillator {
+  type = "sine";
+  frequency = { setValueAtTime() {}, exponentialRampToValueAtTime() {} };
+  onended: (() => void) | null = null;
+  connect() {}
+  disconnect() {}
+  start() {
+    earconStartCount += 1;
+  }
+  stop() {}
+}
+
+class FakeGainNode {
+  gain = { setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} };
+  connect() {}
+  disconnect() {}
+}
+
+class FakeAudioContext {
+  state: "running" | "suspended" | "closed" = "running";
+  currentTime = 1;
+  sampleRate = 48_000;
+  destination = {};
+  createAnalyser() {
+    return new FakeAnalyserNode();
+  }
+  createMediaStreamSource() {
+    return { connect() {}, disconnect() {} };
+  }
+  createBufferSource() {
+    return new FakeBufferSource();
+  }
+  createOscillator() {
+    return new FakeOscillator();
+  }
+  createGain() {
+    return new FakeGainNode();
+  }
+  async decodeAudioData() {
+    return { duration: 0.5 } as unknown as AudioBuffer;
+  }
+  async resume() {
+    this.state = "running";
+  }
+  async close() {
+    this.state = "closed";
+  }
+}
+
+const activeRecorders: FakeMediaRecorder[] = [];
+class FakeMediaRecorder {
+  static isTypeSupported() {
+    return true;
+  }
+  state: "inactive" | "recording" = "inactive";
+  mimeType = "audio/webm";
+  ondataavailable: ((e: { data: Blob }) => void) | null = null;
+  onstop: (() => void) | null = null;
+  constructor() {
+    activeRecorders.push(this);
+  }
+  start() {
+    this.state = "recording";
+  }
+  stop() {
+    if (this.state === "inactive") return;
+    this.state = "inactive";
+    this.ondataavailable?.({ data: new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" }) });
+    this.onstop?.();
+  }
+}
+
+const fakeMicTrack = { readyState: "live", enabled: true, stop() {} };
+const fakeStream = {
+  getAudioTracks: () => [fakeMicTrack],
+  getTracks: () => [fakeMicTrack],
+};
+
+Object.defineProperty(win.navigator, "mediaDevices", {
+  value: { getUserMedia: async () => fakeStream },
+  configurable: true,
+});
+
+Object.assign(globalThis, {
+  window: win,
+  document: win.document,
+  HTMLElement: win.HTMLElement,
+  HTMLInputElement: win.HTMLInputElement,
+  KeyboardEvent: win.KeyboardEvent,
+  Event: win.Event,
+  DOMException: win.DOMException,
+  AudioContext: FakeAudioContext,
+  MediaRecorder: FakeMediaRecorder,
+  requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 16),
+  cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
+  IS_REACT_ACT_ENVIRONMENT: true,
+});
+Object.defineProperty(globalThis, "navigator", { value: win.navigator, configurable: true });
+
+const React = await import("react");
+const { act } = React;
+const { createRoot } = await import("react-dom/client");
+
+const { setFeatures } = await import("../lib/features-client" + ".ts");
+const voice = await import("../lib/voice" + ".ts");
+const { useVoiceMode } = await import("../lib/use-voice-mode" + ".ts");
+const { VoiceOrbDock } = await import("../components/voice-orb-dock" + ".tsx");
+
+setFeatures([
+  { id: "chat.voice", label: "Voice mode", stage: "beta", default: false, enabled: true, override: true },
+]);
+
+const originalFetch = globalThis.fetch;
+after(() => {
+  globalThis.fetch = originalFetch;
+});
+
+async function flushTicks(count = 5) {
+  for (let i = 0; i < count; i++) {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+  }
+}
+
+type HarnessProps = {
+  threadId?: string;
+  agentName?: string;
+  assistantMessages?: VoiceAssistantMessage[];
+  isChatActive?: boolean;
+  isWorkspaceSession?: boolean;
+  onSubmitMessage?: (text: string) => void | Promise<void>;
+  onStopGeneration?: () => void;
+  liveConnectWebRtc?: Parameters<typeof useVoiceMode>[0]["liveConnectWebRtc"];
+  liveIdleHangupMs?: number;
+  liveAmbientIdleHangupMs?: number;
+  ambientFollowUpMs?: number;
+  renderDock?: boolean;
+  onVoice: (v: ComposerVoice) => void;
+};
+
+function AmbientHarness(props: HarnessProps) {
+  const v = useVoiceMode({
+    enabled: true,
+    activeThreadId: props.threadId ?? "t_amb",
+    agentName: props.agentName ?? "Flint",
+    assistantMessages: props.assistantMessages ?? [],
+    transcriptReady: true,
+    isChatActive: props.isChatActive ?? false,
+    isWorkspaceSession: props.isWorkspaceSession ?? false,
+    onSubmitMessage: props.onSubmitMessage ?? (() => {}),
+    onStopGeneration: props.onStopGeneration,
+    liveConnectWebRtc: props.liveConnectWebRtc,
+    liveIdleHangupMs: props.liveIdleHangupMs,
+    liveAmbientIdleHangupMs: props.liveAmbientIdleHangupMs,
+    ambientFollowUpMs: props.ambientFollowUpMs,
+  });
+  props.onVoice(v);
+  return props.renderDock ? React.createElement(VoiceOrbDock, { voice: v, agentName: props.agentName ?? "Flint" }) : null;
+}
+
+// ─── 1. Pure Wake-Word Matcher + Custom Wake Phrase + Hotkey Guard ───
+
+test("Ambient pure helpers: isAmbientAgentNameSupported, resolveAmbientWakePhrase, matchWakeWord, and custom wake words", () => {
+  // Supported default agent names
+  for (const name of ["Flint", "Roxie", "Dora", "Assistant", "Aria", "Flint (Dev)"]) {
+    assert.equal(voice.isAmbientAgentNameSupported(name), true, `expected supported: ${name}`);
+  }
+
+  // Unsupported short / numeric / stopword agent names
+  for (const name of ["", undefined, "AI", "Al", "42", "X1", "the", "hey", "you", "bot", "one", "all", "new", "now", "our", "can", "get", "set", "The Bot"]) {
+    assert.equal(voice.isAmbientAgentNameSupported(name), false, `expected unsupported: ${String(name)}`);
+  }
+
+  // resolveAmbientWakePhrase: auto fallback, single-word + multi-word custom, invalid fallback, clearing back to auto
+  assert.equal(voice.resolveAmbientWakePhrase("", "Flint"), "Flint");
+  assert.equal(voice.resolveAmbientWakePhrase("", "Flint (Dev)"), "Flint");
+  assert.equal(voice.resolveAmbientWakePhrase("", "Roxie"), "Roxie");
+  assert.equal(voice.resolveAmbientWakePhrase("", "AI"), null);
+  assert.equal(voice.resolveAmbientWakePhrase("Computer", "Flint"), "Computer");
+  assert.equal(voice.resolveAmbientWakePhrase("Hey Buddy", "Flint"), "Hey Buddy");
+  assert.equal(voice.resolveAmbientWakePhrase("Jarvis", "AI"), "Jarvis"); // enables Ambient even on short agent name
+  assert.equal(voice.resolveAmbientWakePhrase("Hey Buddy", "The Bot"), "Hey Buddy");
+  assert.equal(voice.resolveAmbientWakePhrase("the", "Flint"), "Flint"); // invalid stopword falls back to auto
+  assert.equal(voice.resolveAmbientWakePhrase("hi", "Flint"), "Flint"); // too short falls back to auto
+  assert.equal(voice.resolveAmbientWakePhrase("a b", "Flint"), "Flint"); // < 3 ASCII letters falls back
+  assert.equal(voice.resolveAmbientWakePhrase("one two three four", "Flint"), "Flint"); // > 3 words falls back
+  assert.equal(voice.resolveAmbientWakePhrase("the", "AI"), null);
+  assert.equal(voice.isCustomAmbientWakeWordInvalid("the"), true);
+  assert.equal(voice.isCustomAmbientWakeWordInvalid("hi"), true);
+  assert.equal(voice.isCustomAmbientWakeWordInvalid("Hey Buddy"), false);
+  assert.equal(voice.isCustomAmbientWakeWordInvalid(""), false);
+
+  // matchWakeWord: standard agent names, greetings, punctuation, aliases, sentence boundaries
+  assert.deepEqual(voice.matchWakeWord("Flint, show me the plan", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "show me the plan",
+  });
+  assert.deepEqual(voice.matchWakeWord("Hey, Flint! What's up?", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "What's up?",
+  });
+  assert.deepEqual(voice.matchWakeWord("Oh wait. Flint, check logs", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "check logs",
+  });
+  assert.deepEqual(voice.matchWakeWord("Hi Flynt, check the build", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "check the build",
+  });
+  assert.deepEqual(voice.matchWakeWord("Yo Roxy, open the inbox", "Roxie"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "open the inbox",
+  });
+  assert.deepEqual(voice.matchWakeWord("Okay Dora, summarize this", "Dora"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "summarize this",
+  });
+  assert.deepEqual(voice.matchWakeWord("Ok Assistant, check tests", "Assistant"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "check tests",
+  });
+
+  // Bare wake words
+  for (const bare of ["Flint", "Hey Flint?", "Okay Flint.", "Alright, Flynt!", "Oh wait. Hey Flint!"]) {
+    assert.deepEqual(voice.matchWakeWord(bare, "Flint"), {
+      matched: true,
+      bareWake: true,
+      strippedText: "",
+    }, `expected bare wake for: ${bare}`);
+  }
+
+  // Mid-sentence and near-miss non-matches
+  for (const nonMatch of [
+    "I told Flint about it",
+    "that looks like flint rock",
+    "Clint, do this",
+    "Flint's plan is solid",
+    "Flintstone, run tests",
+    "We asked Roxie yesterday",
+  ]) {
+    assert.deepEqual(voice.matchWakeWord(nonMatch, "Flint"), {
+      matched: false,
+      bareWake: false,
+      strippedText: "",
+    }, `expected non-match for: ${nonMatch}`);
+  }
+
+  // Custom 1-word and 2-word wake phrases
+  assert.deepEqual(voice.matchWakeWord("Computer, run diagnostics", "Computer"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "run diagnostics",
+  });
+  assert.deepEqual(voice.matchWakeWord("Hey Jarvis?", "Jarvis"), {
+    matched: true,
+    bareWake: true,
+    strippedText: "",
+  });
+  assert.deepEqual(voice.matchWakeWord("My computer crashed", "Computer"), {
+    matched: false,
+    bareWake: false,
+    strippedText: "",
+  });
+  assert.deepEqual(voice.matchWakeWord("Hey, Buddy! Check the logs", "Hey Buddy"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "Check the logs",
+  });
+  assert.deepEqual(voice.matchWakeWord("Nice pull. Hey Buddy?", "Hey Buddy"), {
+    matched: true,
+    bareWake: true,
+    strippedText: "",
+  });
+  assert.deepEqual(voice.matchWakeWord("I yelled hey buddy across the room", "Hey Buddy"), {
+    matched: false,
+    bareWake: false,
+    strippedText: "",
+  });
+});
+
+test("Ambient hotkey guard (Alt+Shift+V): accepts plain focus, rejects inputs/textareas/contenteditable/dialogs/repeat/extra modifiers", () => {
+  const plainDiv = document.createElement("div");
+  const input = document.createElement("input");
+  const textarea = document.createElement("textarea");
+  const editable = document.createElement("div");
+  editable.setAttribute("contenteditable", "true");
+  const dialog = document.createElement("div");
+  dialog.setAttribute("role", "dialog");
+  const dialogChild = document.createElement("button");
+  dialog.appendChild(dialogChild);
+
+  const baseEv = { key: "V", code: "KeyV", altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, repeat: false };
+  assert.equal(voice.shouldHandleAmbientWakeHotkey({ ...baseEv, target: plainDiv }, plainDiv), true);
+  assert.equal(voice.shouldHandleAmbientWakeHotkey({ ...baseEv, key: "◊", code: "KeyV", target: plainDiv }, plainDiv), true);
+  assert.equal(voice.shouldHandleAmbientWakeHotkey({ ...baseEv, repeat: true, target: plainDiv }, plainDiv), false);
+  assert.equal(voice.shouldHandleAmbientWakeHotkey({ ...baseEv, ctrlKey: true, target: plainDiv }, plainDiv), false);
+  assert.equal(voice.shouldHandleAmbientWakeHotkey({ ...baseEv, metaKey: true, target: plainDiv }, plainDiv), false);
+  assert.equal(voice.shouldHandleAmbientWakeHotkey({ ...baseEv, key: "Escape", code: "Escape", target: plainDiv }, plainDiv), false);
+  assert.equal(voice.shouldHandleAmbientWakeHotkey({ ...baseEv, key: " ", code: "Space", target: plainDiv }, plainDiv), false);
+  assert.equal(voice.shouldHandleAmbientWakeHotkey({ ...baseEv, target: input }, plainDiv), false);
+  assert.equal(voice.shouldHandleAmbientWakeHotkey({ ...baseEv, target: plainDiv }, textarea), false);
+  assert.equal(voice.shouldHandleAmbientWakeHotkey({ ...baseEv, target: editable }, plainDiv), false);
+  assert.equal(voice.shouldHandleAmbientWakeHotkey({ ...baseEv, target: dialogChild }, plainDiv), false);
+});
+
+// ─── 2. Ambient OFF Parity ───
+
+test("Ambient OFF parity: Dictate submits unaddressed speech verbatim and Live connects immediately on start", async () => {
+  win.localStorage.clear();
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+  autoFinishPlayback = true;
+  activeRecorders.length = 0;
+
+  const submitted: string[] = [];
+  let liveConnects = 0;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/transcribe")) {
+      return Response.json({ text: "Check the staging logs right now" });
+    }
+    if (url.endsWith("/api/voice/speak")) {
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
+    if (url.endsWith("/api/voice/realtime/session")) {
+      if ((init?.method || "GET") === "DELETE") return Response.json({ ok: true });
+      return Response.json({ sdp: "v=0\r\n", callId: "rtc_off_parity", model: "gpt-realtime-2.1-mini", voice: "marin" });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const liveConnectWebRtc: Parameters<typeof useVoiceMode>[0]["liveConnectWebRtc"] = async (opts) => {
+    liveConnects += 1;
+    const ans = await opts.sdpExchange("v=0\r\n", new AbortController().signal);
+    return { send: () => true, setTrack: async () => {}, close: () => {}, getState: () => "connected", callId: ans.callId ?? null, maxDurationMs: 900_000 };
+  };
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        onSubmitMessage: (t) => { submitted.push(t); },
+        liveConnectWebRtc,
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+
+    assert.equal(latestVoice.prefs.ambientMode, false);
+    assert.equal(latestVoice.prefs.ambientWakeWord, "");
+
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.ambientStandby, false);
+
+    // Unaddressed utterance submits immediately when ambientMode is OFF
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.deepEqual(submitted, ["Check the staging logs right now"]);
+
+    // Switching to Live with ambientMode OFF connects Live immediately
+    await act(async () => { latestVoice.updatePrefs({ mode: "live" }); });
+    await flushTicks(6);
+    assert.equal(liveConnects, 1);
+    assert.equal(latestVoice.liveConnected, true);
+  } finally {
+    win.localStorage.clear();
+    await act(async () => { latestVoice.stop(); root.unmount(); });
+    container.remove();
+  }
+});
+
+// ─── 3. Ambient Dictate: Per-slot wake gating, turn latch across chunk split, bare wake, follow-up expiry, unsolicited wake guard ───
+
+test("Ambient Dictate: drops unaddressed chatter silently, latches multi-chunk turns (even out-of-order), opens/expires follow-up on bare wake, and ignores unsolicited wakes for follow-up", async () => {
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "dictate",
+    dictateEngine: "streaming",
+    cadence: "normal",
+    ambientMode: true,
+    earcons: true,
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+  autoFinishPlayback = true;
+  earconStartCount = 0;
+  activeRecorders.length = 0;
+
+  const submitted: string[] = [];
+  const spoken: string[] = [];
+  const transcribeQueue: Array<() => Promise<string>> = [];
+  let realtimeConnectCalls = 0;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/voice/realtime/session")) {
+      realtimeConnectCalls += 1;
+      throw new Error("Ambient Dictate must never open WebRTC streaming connections");
+    }
+    if (url.endsWith("/api/transcribe")) {
+      const next = transcribeQueue.shift();
+      const text = next ? await next() : "";
+      return Response.json({ text });
+    }
+    if (url.endsWith("/api/voice/speak")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+      if (body.text) spoken.push(body.text);
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  const renderProps = async (opts: { isChatActive?: boolean; assistantMessages?: VoiceAssistantMessage[] } = {}) => {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        isWorkspaceSession: true,
+        isChatActive: opts.isChatActive ?? false,
+        assistantMessages: opts.assistantMessages ?? [],
+        ambientFollowUpMs: 140,
+        onSubmitMessage: (t) => { submitted.push(t); },
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+  };
+
+  try {
+    await renderProps();
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+
+    assert.equal(latestVoice.ambientStandby, true);
+    assert.equal(latestVoice.activeDictateEngine, "batch", "Ambient Dictate must stay on batch /api/transcribe");
+    assert.equal(realtimeConnectCalls, 0);
+
+    // 1. Unaddressed chatter is dropped silently (no submit, no draft, no "Didn't catch that", no earcon)
+    const earconsBeforeChatter = earconStartCount;
+    transcribeQueue.push(async () => "nice pull, stack on the tank");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.equal(submitted.length, 0);
+    assert.equal(latestVoice.draftText, "");
+    assert.equal(latestVoice.caption, "");
+    assert.equal(latestVoice.error, null);
+    assert.equal(earconStartCount, earconsBeforeChatter, "dropped ambient chatter must not play earcons");
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // 2. Multi-chunk turn latch across pause + out-of-order network resolution!
+    // Chunk 1 ("Flint, check the server") resolves AFTER Chunk 2 ("and restart redis if needed").
+    let resolveChunk1!: (s: string) => void;
+    transcribeQueue.push(() => new Promise<string>((r) => { resolveChunk1 = r; }));
+    transcribeQueue.push(async () => "and restart redis if needed");
+
+    // Simulate pauseRamble (queues chunk 1) followed by resume + final commit (queues chunk 2)
+    await act(async () => { latestVoice.pauseRamble(); }); // recorder stops with draft mode only if heardSpeech; trigger via heardSpeech
+    await act(async () => { latestVoice.resumeRamble(); });
+    // Speak loudly for >260ms so heardSpeech becomes true, then pauseRamble to capture chunk 1 as background draft slot
+    fakeMicByteValue = 210;
+    await act(async () => { await new Promise((r) => setTimeout(r, 340)); });
+    fakeMicByteValue = 128;
+    await act(async () => { latestVoice.pauseRamble(); });
+    await act(async () => { latestVoice.resumeRamble(); });
+    // Now commit chunk 2 while chunk 1 is still in flight
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(3);
+    // Resolve chunk 1 AFTER chunk 2 has already returned from /api/transcribe
+    await act(async () => { resolveChunk1("Flint, check the server"); });
+    await flushTicks(6);
+    assert.deepEqual(submitted, ["check the server and restart redis if needed"]);
+
+    // User-initiated reply finishes speaking -> opens follow-up window!
+    await renderProps({ isChatActive: true, assistantMessages: [] });
+    await renderProps({ isChatActive: false, assistantMessages: [{ id: "m1", text: "Redis looks healthy." }] });
+    await flushTicks(8);
+    assert.equal(spoken.includes("Redis looks healthy."), true);
+    assert.equal(latestVoice.ambientStandby, false, "user-initiated reply completion must open follow-up window");
+    assert.ok(latestVoice.ambientFollowUpRemainingSec > 0);
+
+    // Wait for follow-up window (140ms) to expire back to Standby
+    await act(async () => { await new Promise((r) => setTimeout(r, 220)); });
+    await flushTicks(3);
+    assert.equal(latestVoice.ambientStandby, true, "follow-up window must auto-expire back to Standby");
+    assert.equal(latestVoice.ambientFollowUpRemainingSec, 0);
+
+    // 3. Bare wake word ("Hey Flint?") opens follow-up window with ready earcon and ZERO chat submit
+    const earconsBeforeBare = earconStartCount;
+    transcribeQueue.push(async () => "Hey Flint?");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.equal(submitted.length, 1, "bare wake must not submit to chat");
+    assert.equal(latestVoice.ambientStandby, false, "bare wake must open follow-up window");
+    assert.ok(earconStartCount > earconsBeforeBare, "bare wake must play ready earcon");
+    assert.equal(latestVoice.caption, "");
+
+    // Follow-up command within window submits WITHOUT needing wake word
+    transcribeQueue.push(async () => "show me the latest deploy");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.equal(submitted.length, 2);
+    assert.equal(submitted[1], "show me the latest deploy");
+
+    // Finish that user turn and let follow-up expire back to Standby
+    await renderProps({ isChatActive: true, assistantMessages: [{ id: "m1", text: "Redis looks healthy." }] });
+    await renderProps({ isChatActive: false, assistantMessages: [{ id: "m1", text: "Redis looks healthy." }, { id: "m2", text: "Latest deploy is green." }] });
+    await flushTicks(8);
+    await act(async () => { await new Promise((r) => setTimeout(r, 220)); });
+    await flushTicks(3);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // 4. Unsolicited worker wake (planUnsolicitedWake) MUST NOT open the follow-up window!
+    await renderProps({
+      isChatActive: true,
+      assistantMessages: [{ id: "m1", text: "Redis looks healthy." }, { id: "m2", text: "Latest deploy is green." }],
+    });
+    await renderProps({
+      isChatActive: false,
+      assistantMessages: [
+        { id: "m1", text: "Redis looks healthy." },
+        { id: "m2", text: "Latest deploy is green." },
+        { id: "m3", text: "Worker finished PR review." },
+      ],
+    });
+    await flushTicks(8);
+    assert.equal(spoken.includes("Worker finished PR review."), true);
+    assert.equal(latestVoice.ambientStandby, true, "unsolicited worker wake must NOT open ambient follow-up window");
+    assert.equal(latestVoice.ambientFollowUpRemainingSec, 0);
+
+    // Immediate in-game "yeah do it" after unsolicited worker wake is DROPPED!
+    transcribeQueue.push(async () => "yeah do it");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.equal(submitted.length, 2, "unsolicited wake must not allow in-game chatter to submit");
+    assert.equal(realtimeConnectCalls, 0);
+  } finally {
+    fakeMicByteValue = 128;
+    win.localStorage.clear();
+    await act(async () => { latestVoice.stop(); root.unmount(); });
+    container.remove();
+  }
+});
+
+// ─── 4. Universal Live Idle Timer Bug Fix (Ambient OFF) ───
+
+test("Live idle timer bug fix (Ambient OFF): speech_started, junk, and filler NEVER reset idle timer, while accepted turns do", async () => {
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "live",
+    ambientMode: false,
+    cadence: "normal",
+  }));
+  fakeMicTrack.enabled = true;
+
+  let activeClient!: {
+    sent: Array<Record<string, unknown>>;
+    emitEvent: (ev: Record<string, unknown>) => void;
+    closed: boolean;
+  };
+  let deleteCalls = 0;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
+      return Response.json({ sdp: "v=0\r\n", callId: "rtc_idle_fix", model: "gpt-realtime-2.1-mini", voice: "marin" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "DELETE") {
+      deleteCalls += 1;
+      return Response.json({ ok: true });
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  }) as typeof fetch;
+
+  const liveConnectWebRtc: Parameters<typeof useVoiceMode>[0]["liveConnectWebRtc"] = async (opts) => {
+    const ans = await opts.sdpExchange("v=0\r\n", new AbortController().signal);
+    const sent: Array<Record<string, unknown>> = [];
+    const client = {
+      sent,
+      closed: false,
+      emitEvent: (ev: Record<string, unknown>) => opts.onEvent?.(ev),
+    };
+    activeClient = client;
+    return {
+      send: (ev) => {
+        if (client.closed) return false;
+        sent.push(ev);
+        return true;
+      },
+      setTrack: async () => {},
+      close: () => { client.closed = true; },
+      getState: () => (client.closed ? "closed" : "connected"),
+      callId: ans.callId ?? null,
+      maxDurationMs: 900_000,
+    };
+  };
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        liveIdleHangupMs: 160,
+        liveConnectWebRtc,
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, true);
+
+    // At 70ms, emit speech_started + junk + filler -> MUST NOT reset the 160ms idle timer!
+    await act(async () => { await new Promise((r) => setTimeout(r, 70)); });
+    await act(async () => {
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "i_junk" });
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "i_junk",
+        transcript: "uhh",
+        logprobs: [{ logprob: -0.95 }],
+      });
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "i_filler" });
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "i_filler",
+        transcript: "cool thanks",
+        logprobs: [{ logprob: -0.1 }],
+      });
+    });
+
+    // Wait another 120ms (total ~190ms > 160ms) -> MUST have hung up because noise never reset timer!
+    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    await flushTicks(3);
+    assert.equal(latestVoice.liveConnected, false, "noise/junk/filler must never keep Live call alive");
+    assert.equal(latestVoice.liveSuspended, true);
+    assert.ok(deleteCalls >= 1);
+    assert.match(latestVoice.caption, /Live voice paused after .* idle — tap to reconnect\./);
+
+    // Reconnect and verify a REAL accepted turn DOES reset the idle timer and keeps Live alive!
+    await act(async () => { await latestVoice.reconnectLive(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, true);
+    await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+    await act(async () => {
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "i_real",
+        transcript: "Check the production error logs",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    // 100ms after the accepted turn (total 190ms > 160ms from connect, <160ms since accepted turn) -> STILL connected!
+    await act(async () => { await new Promise((r) => setTimeout(r, 100)); });
+    assert.equal(latestVoice.liveConnected, true, "real accepted turn must reset the idle timer");
+  } finally {
+    win.localStorage.clear();
+    await act(async () => { latestVoice.stop(); root.unmount(); });
+    container.remove();
+  }
+});
+
+// ─── 5. Ambient Live Standby -> Wake-Reconnect (command + bare wake) + 75s Idle Sleep + 429 Recovery ───
+
+test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input_text + response.create, handles bare wake, sleeps after idle, and recovers from HTTP 429", async () => {
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "live",
+    ambientMode: true,
+    cadence: "normal",
+    earcons: true,
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+  activeRecorders.length = 0;
+
+  let connectCount = 0;
+  let deleteCalls = 0;
+  let return429OnNextConnect = false;
+  const transcribeQueue: string[] = [];
+  let activeClient!: {
+    sent: Array<Record<string, unknown>>;
+    emitEvent: (ev: Record<string, unknown>) => void;
+    closed: boolean;
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/transcribe")) {
+      return Response.json({ text: transcribeQueue.shift() ?? "" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
+      if (return429OnNextConnect) {
+        return429OnNextConnect = false;
+        return Response.json({ error: "Daily Live voice limit reached (HTTP 429)." }, { status: 429 });
+      }
+      return Response.json({
+        sdp: "v=0\r\n",
+        callId: `rtc_amb_${connectCount + 1}`,
+        model: "gpt-realtime-2.1-mini",
+        voice: "marin",
+      });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "DELETE") {
+      deleteCalls += 1;
+      return Response.json({ ok: true });
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  }) as typeof fetch;
+
+  const liveConnectWebRtc: Parameters<typeof useVoiceMode>[0]["liveConnectWebRtc"] = async (opts) => {
+    connectCount += 1;
+    const ans = await opts.sdpExchange("v=0\r\n", new AbortController().signal);
+    const sent: Array<Record<string, unknown>> = [];
+    const client = {
+      sent,
+      closed: false,
+      emitEvent: (ev: Record<string, unknown>) => opts.onEvent?.(ev),
+    };
+    activeClient = client;
+    return {
+      send: (ev) => {
+        if (client.closed) return false;
+        sent.push(ev);
+        return true;
+      },
+      setTrack: async () => {},
+      close: () => { client.closed = true; },
+      getState: () => (client.closed ? "closed" : "connected"),
+      callId: ans.callId ?? null,
+      maxDurationMs: 900_000,
+    };
+  };
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        liveAmbientIdleHangupMs: 180,
+        ambientFollowUpMs: 90,
+        liveConnectWebRtc,
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+
+    // 1. start() enters Ambient Standby with ZERO Live WebRTC connects!
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    assert.equal(connectCount, 0, "Ambient Live start must NOT open a Live WebRTC call");
+    assert.equal(latestVoice.liveConnected, false);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // 2. Unaddressed room chatter in Standby -> silently discarded, ZERO Live connects!
+    transcribeQueue.push("healer watch the debuff");
+    const rec1 = activeRecorders[activeRecorders.length - 1];
+    assert.ok(rec1 && rec1.state === "recording");
+    await act(async () => { rec1.stop(); });
+    await flushTicks(6);
+    assert.equal(connectCount, 0, "unaddressed chatter must not connect Live");
+    assert.equal(latestVoice.error, null);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // 3. Addressed wake command in Standby -> connects Live and injects conversation.item.create (input_text) + response.create!
+    transcribeQueue.push("Flint, check the staging build");
+    const rec2 = activeRecorders[activeRecorders.length - 1];
+    await act(async () => { rec2.stop(); });
+    await flushTicks(8);
+    assert.equal(connectCount, 1);
+    assert.equal(latestVoice.liveConnected, true);
+    const createItem = activeClient.sent.find((e) => e.type === "conversation.item.create");
+    assert.deepEqual(createItem, {
+      type: "conversation.item.create",
+      item: {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "check the staging build" }],
+      },
+    });
+    assert.equal(activeClient.sent.filter((e) => e.type === "response.create").length, 1);
+
+    // Assistant finishes speaking -> refreshes follow-up window
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.created", response: { id: "r1" } });
+      activeClient.emitEvent({ type: "output_audio_buffer.started", item_id: "a1" });
+      activeClient.emitEvent({ type: "response.done", response: { id: "r1" } });
+      activeClient.emitEvent({ type: "output_audio_buffer.stopped" });
+    });
+
+    // Wait for 90ms follow-up window to expire while Live is still connected (<180ms idle)
+    await act(async () => { await new Promise((r) => setTimeout(r, 110)); });
+    await flushTicks(2);
+    assert.equal(latestVoice.liveConnected, true);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // Unaddressed chatter while connected (outside follow-up) -> item deleted, NO response.create, does NOT reset idle timer!
+    activeClient.sent.length = 0;
+    await act(async () => {
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "item_unaddressed",
+        transcript: "oh nice loot drop",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    assert.deepEqual(activeClient.sent, [{ type: "conversation.item.delete", item_id: "item_unaddressed" }]);
+
+    // Bare "Okay Flint." while connected -> NOT dropped as filler! Refreshes follow-up and sends response.create!
+    activeClient.sent.length = 0;
+    await act(async () => {
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "item_bare_ok",
+        transcript: "Okay Flint.",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    assert.equal(activeClient.sent.some((e) => e.type === "conversation.item.delete"), false, "bare 'Okay Flint.' must not be deleted as filler");
+    assert.equal(activeClient.sent.filter((e) => e.type === "response.create").length, 1);
+    assert.equal(latestVoice.ambientStandby, false);
+
+    // Finish response and wait >180ms idle with unaddressed chatter -> Live hangs up and returns to local Standby!
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.done", response: { id: "r2" } });
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 110)); });
+    await act(async () => {
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "item_noise_late",
+        transcript: "watch the fire on the left",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 110)); });
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, false, "Ambient Live must disconnect after idle timeout");
+    assert.equal(latestVoice.ambientStandby, true, "Ambient Live must return to local Ambient Standby");
+    assert.ok(deleteCalls >= 1);
+
+    // 4. Bare wake from local Standby -> reconnects Live WITHOUT sending empty conversation.item.create!
+    transcribeQueue.push("Hey Flint?");
+    const rec3 = activeRecorders[activeRecorders.length - 1];
+    assert.ok(rec3 && rec3.state === "recording");
+    await act(async () => { rec3.stop(); });
+    await flushTicks(8);
+    assert.equal(connectCount, 2);
+    assert.equal(latestVoice.liveConnected, true);
+    assert.equal(activeClient.sent.some((e) => e.type === "conversation.item.create"), false, "bare wake reconnect must not inject empty item");
+    assert.equal(activeClient.sent.some((e) => e.type === "response.create"), false);
+
+    // Wait for idle sleep again, then verify HTTP 429 recovery!
+    await act(async () => { await new Promise((r) => setTimeout(r, 230)); });
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, false);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    return429OnNextConnect = true;
+    transcribeQueue.push("Flint, check again");
+    const rec4 = activeRecorders[activeRecorders.length - 1];
+    await act(async () => { rec4.stop(); });
+    await flushTicks(8);
+    assert.equal(latestVoice.liveConnected, false);
+    assert.equal(latestVoice.ambientStandby, true, "429 connect error must stay cleanly in standby");
+    assert.match(String(latestVoice.error), /429/);
+  } finally {
+    win.localStorage.clear();
+    await act(async () => { latestVoice.stop(); root.unmount(); });
+    container.remove();
+  }
+});
+
+// ─── 6. Loudness Barge-In Suppressed in Ambient Mode (Dictate + Live) ───
+
+test("Loudness barge-in suppressed when Ambient is ON (Dictate + Live), while Stop button & addressed Live transcript barge-in still work", async () => {
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "dictate",
+    ambientMode: true,
+    voiceBargeIn: true,
+    cadence: "normal",
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+  autoFinishPlayback = false;
+  activePlaybacks = [];
+
+  let activeClient!: {
+    sent: Array<Record<string, unknown>>;
+    emitEvent: (ev: Record<string, unknown>) => void;
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/transcribe")) {
+      return Response.json({ text: "Flint, tell me a story" });
+    }
+    if (url.endsWith("/api/voice/speak")) {
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
+      return Response.json({ sdp: "v=0\r\n", callId: "rtc_barge_amb", model: "gpt-realtime-2.1-mini", voice: "marin" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "DELETE") {
+      return Response.json({ ok: true });
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  }) as typeof fetch;
+
+  const liveConnectWebRtc: Parameters<typeof useVoiceMode>[0]["liveConnectWebRtc"] = async (opts) => {
+    const ans = await opts.sdpExchange("v=0\r\n", new AbortController().signal);
+    const sent: Array<Record<string, unknown>> = [];
+    activeClient = { sent, emitEvent: (ev) => opts.onEvent?.(ev) };
+    return {
+      send: (ev) => { sent.push(ev); return true; },
+      setTrack: async () => {},
+      close: () => {},
+      getState: () => "connected",
+      callId: ans.callId ?? null,
+      maxDurationMs: 900_000,
+    };
+  };
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  const renderState = async (isChatActive: boolean, assistantMessages: VoiceAssistantMessage[]) => {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        isChatActive,
+        assistantMessages,
+        liveConnectWebRtc,
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+  };
+
+  try {
+    await renderState(false, []);
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+
+    // Trigger Dictate speaking state
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    await renderState(true, []);
+    await renderState(false, [{ id: "s1", text: "Once upon a time in the basement." }]);
+    await flushTicks(8);
+    assert.equal(latestVoice.state, "speaking");
+    assert.equal(activePlaybacks.length, 1);
+
+    // Blast loud gaming noise RMS for 650ms -> MUST NOT trigger Dictate loudness barge-in!
+    fakeMicByteValue = 235;
+    await act(async () => { await new Promise((r) => setTimeout(r, 650)); });
+    fakeMicByteValue = 128;
+    assert.equal(latestVoice.state, "speaking", "Ambient Dictate must suppress local RMS loudness barge-in");
+    assert.equal(activePlaybacks[0].stopped, false);
+
+    // Explicit Stop button (bargeIn()) MUST STILL stop playback immediately!
+    await act(async () => { latestVoice.bargeIn(); });
+    assert.equal(activePlaybacks[0].stopped, true);
+    assert.equal(latestVoice.state, "listening");
+
+    // Now test Live mode with ambientMode ON: loud RMS does NOT barge in, unaddressed chatter does NOT barge in, addressed "Flint, stop" DOES barge in!
+    await act(async () => { latestVoice.updatePrefs({ mode: "live" }); });
+    await flushTicks(4);
+    await act(async () => { latestVoice.wakeAmbient(); });
+    await flushTicks(6);
+    assert.equal(latestVoice.liveConnected, true);
+
+    activeClient.sent.length = 0;
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.created", response: { id: "resp_amb_speak" } });
+      activeClient.emitEvent({ type: "response.output_item.added", item: { type: "message", id: "item_amb_1" } });
+      activeClient.emitEvent({ type: "output_audio_buffer.started", item_id: "item_amb_1" });
+    });
+    assert.equal(latestVoice.state, "speaking");
+
+    fakeMicByteValue = 235;
+    await act(async () => {
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "item_combat_noise" });
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 450)); });
+    fakeMicByteValue = 128;
+    assert.equal(activeClient.sent.some((e) => e.type === "response.cancel"), false, "Ambient Live must suppress RMS loudness barge-in");
+
+    // Addressed transcript barge-in ("Flint, stop") DOES cancel playback cleanly!
+    await act(async () => {
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "item_combat_noise",
+        transcript: "Flint, stop",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    assert.equal(activeClient.sent.some((e) => e.type === "response.cancel"), true, "addressed Live transcript barge-in must still cancel playback");
+    assert.equal(activeClient.sent.some((e) => e.type === "output_audio_buffer.clear"), true);
+  } finally {
+    autoFinishPlayback = true;
+    fakeMicByteValue = 128;
+    win.localStorage.clear();
+    await act(async () => { latestVoice.stop(); root.unmount(); });
+    container.remove();
+  }
+});
+
+// ─── 7. Precedence (muted, manual, pausedAway) + Custom Wake Word + Dock UI + Alt+Shift+V Hotkey ───
+
+test("Ambient precedence (muted, manual, pausedAway), custom wake word on short agent name, Dock UI, and Alt+Shift+V hotkey", async () => {
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "dictate",
+    ambientMode: true,
+    cadence: "normal",
+    ambientWakeWord: "",
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+
+  const submitted: string[] = [];
+  let nextTranscript = "Hey, Buddy! Deploy staging";
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith("/api/transcribe")) {
+      return Response.json({ text: nextTranscript });
+    }
+    return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200 });
+  }) as typeof fetch;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  const renderDock = async (opts: { agentName?: string; threadId?: string } = {}) => {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: opts.agentName ?? "Flint",
+        threadId: opts.threadId ?? "t_ui",
+        renderDock: true,
+        onSubmitMessage: (t) => { submitted.push(t); },
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+  };
+
+  try {
+    await renderDock({ agentName: "Flint" });
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+
+    // Dock renders calm Standby pill + Wake button
+    assert.ok(container.textContent?.includes('Standing by — say "Flint"'));
+    const wakeBtn = container.querySelector('button[aria-label="Wake Flint"]') as HTMLButtonElement | null;
+    assert.ok(wakeBtn, "Dock must show compact Wake button in Ambient Standby");
+
+    // Alt+Shift+V wakes into Listening · Xs countdown, and pressing it again returns to Standby
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "V", code: "KeyV", altKey: true, shiftKey: true, bubbles: true }));
+    });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientStandby, false);
+    assert.match(container.textContent ?? "", /Listening · \d+s/);
+
+    // Repeat keydown MUST be ignored
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "V", code: "KeyV", altKey: true, shiftKey: true, repeat: true, bubbles: true }));
+    });
+    assert.equal(latestVoice.ambientStandby, false, "auto-repeat Alt+Shift+V must be ignored");
+
+    // Second non-repeat Alt+Shift+V returns cleanly to Standby
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "V", code: "KeyV", altKey: true, shiftKey: true, bubbles: true }));
+    });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // Open Voice settings popover -> Ambient switch, custom Wake word input, privacy copy, and dialog hotkey guard
+    const settingsBtn = container.querySelector('button[aria-label="Voice settings"]') as HTMLButtonElement | null;
+    assert.ok(settingsBtn);
+    await act(async () => { settingsBtn.click(); });
+    await flushTicks(2);
+
+    const ambientSwitch = container.querySelector('button[role="switch"][aria-label="Ambient / Gaming mode"]') as HTMLButtonElement | null;
+    assert.ok(ambientSwitch);
+    assert.equal(ambientSwitch.getAttribute("aria-checked"), "true");
+    assert.match(container.textContent ?? "", /No audio is saved to disk/);
+    assert.match(container.textContent ?? "", /75s idle/);
+
+    const wakeInput = container.querySelector('input[aria-label="Wake word"]') as HTMLInputElement | null;
+    assert.ok(wakeInput);
+    assert.equal(wakeInput.placeholder, "Auto (Flint)");
+
+    // Alt+Shift+V inside the settings dialog / wake word input MUST be ignored!
+    await act(async () => {
+      wakeInput.focus();
+      wakeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "V", code: "KeyV", altKey: true, shiftKey: true, bubbles: true }));
+    });
+    assert.equal(latestVoice.ambientStandby, true, "Alt+Shift+V inside input/dialog must be ignored");
+
+    // Muted precedence: mute beats ambient
+    await act(async () => { latestVoice.toggleMute(); });
+    assert.equal(latestVoice.muted, true);
+    assert.equal(latestVoice.ambientStandby, false);
+    await act(async () => { latestVoice.toggleMute(); });
+    assert.equal(latestVoice.muted, false);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // Manual cadence precedence: disables wake-word gating and shows subtle note in settings
+    await act(async () => { latestVoice.updatePrefs({ cadence: "manual" }); });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientStandby, false);
+    assert.match(container.textContent ?? "", /Wake-word gating is off in Manual cadence/);
+    await act(async () => { latestVoice.updatePrefs({ cadence: "normal" }); });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // pausedAway precedence: switching thread pauses everything
+    await renderDock({ agentName: "Flint", threadId: "t_other" });
+    await flushTicks(2);
+    assert.equal(latestVoice.pausedAway, true);
+    assert.equal(latestVoice.ambientStandby, false);
+    await renderDock({ agentName: "Flint", threadId: "t_ui" });
+    await flushTicks(2);
+    assert.equal(latestVoice.pausedAway, false);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // Short agent name ("AI") disables Ambient until a valid custom wake phrase ("Hey Buddy") is set!
+    await renderDock({ agentName: "AI", threadId: "t_ui" });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientSupported, false);
+    assert.equal(latestVoice.ambientStandby, false);
+
+    await act(async () => { latestVoice.updatePrefs({ ambientWakeWord: "Hey Buddy" }); });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientSupported, true);
+    assert.equal(latestVoice.ambientWakePhrase, "Hey Buddy");
+    assert.equal(latestVoice.ambientStandby, true);
+    assert.ok(container.textContent?.includes('Standing by — say "Hey Buddy"'));
+
+    // Speak using the custom 2-word wake phrase -> wakes and strips cleanly!
+    nextTranscript = "Hey, Buddy! Deploy staging";
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.deepEqual(submitted, ["Deploy staging"]);
+
+    // Switch back to Flint, reopen Settings, and click Auto reset button -> clears custom wake word back to "Flint"!
+    await renderDock({ agentName: "Flint", threadId: "t_ui" });
+    await flushTicks(2);
+    const reopenSettingsBtn = container.querySelector('button[aria-label="Voice settings"]') as HTMLButtonElement | null;
+    assert.ok(reopenSettingsBtn);
+    await act(async () => { reopenSettingsBtn.click(); });
+    await flushTicks(2);
+    const autoResetBtn = container.querySelector('button[aria-label="Reset wake word to auto (Flint)"]') as HTMLButtonElement | null;
+    assert.ok(autoResetBtn, "Settings must show Auto reset button when custom wake word is set");
+    await act(async () => { autoResetBtn.click(); });
+    await flushTicks(2);
+    assert.equal(latestVoice.prefs.ambientWakeWord, "");
+    assert.equal(latestVoice.ambientWakePhrase, "Flint");
+  } finally {
+    win.localStorage.clear();
+    await act(async () => { latestVoice.stop(); root.unmount(); });
+    container.remove();
+  }
+});
