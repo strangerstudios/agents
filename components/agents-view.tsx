@@ -207,7 +207,7 @@ export function AgentsView({
                     <button
                       className="flex-1 rounded-lg px-3 py-2 text-sm font-medium transition hover:opacity-90"
                       onClick={() => onNewChat(folder.id)}
-                      style={{ background: accent, color: "var(--fg-on-accent, #fff)" }}
+                      style={{ background: accent, color: "var(--fg-accent-text)" }}
                       type="button"
                     >
                       New chat

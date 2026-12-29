@@ -528,7 +528,7 @@ export function ComposerActions({ dictation, voice, hasContent, onSend, sendDisa
           <span
             className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold leading-none"
             style={{
-              background: "var(--fg-accent-subtle, var(--fg-elevated))",
+              background: "var(--fg-accent-subtle-bg)",
               color: "var(--fg-accent)",
             }}
             title="Live streaming into message box"
@@ -550,7 +550,7 @@ export function ComposerActions({ dictation, voice, hasContent, onSend, sendDisa
             onMouseDown={keepComposerFocus}
             style={
               paused
-                ? { borderColor: "var(--fg-accent)", color: "var(--fg-accent)", background: "var(--fg-accent-subtle, transparent)" }
+                ? { borderColor: "var(--fg-accent)", color: "var(--fg-accent)", background: "var(--fg-accent-subtle-bg)" }
                 : { borderColor: "var(--fg-panel-border)", color: "var(--fg-text-muted)" }
             }
             title={paused ? "Resume dictating at cursor" : "Pause dictating to edit"}
@@ -589,7 +589,7 @@ export function ComposerActions({ dictation, voice, hasContent, onSend, sendDisa
               style={
                 voice.muted
                   ? { background: "var(--fg-error-bg)", borderColor: "var(--fg-error-border)", color: "var(--fg-error-text)" }
-                  : { borderColor: "var(--fg-accent)", color: "var(--fg-accent)", background: "var(--fg-accent-subtle, transparent)" }
+                  : { borderColor: "var(--fg-accent)", color: "var(--fg-accent)", background: "var(--fg-accent-subtle-bg)" }
               }
               title={voice.muted ? "Unmute voice chat" : "Mute voice chat"}
               type="button"

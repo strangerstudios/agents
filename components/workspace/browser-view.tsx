@@ -428,7 +428,7 @@ export function BrowserView({ profile = "default", agentName = "The agent" }: { 
         </div>
       )}
       {(needsHuman || userControl || driving) && (
-        <div className="flex shrink-0 items-center justify-between gap-2 px-3 py-1 text-[11px]" style={{ background: needsHuman ? "var(--fg-accent)" : "var(--fg-accent-subtle-bg)", color: needsHuman ? "var(--fg-accent-contrast, #000)" : "var(--fg-text-muted)" }}>
+        <div className="flex shrink-0 items-center justify-between gap-2 px-3 py-1 text-[11px]" style={{ background: needsHuman ? "var(--fg-accent)" : "var(--fg-accent-subtle-bg)", color: needsHuman ? "var(--fg-accent-text)" : "var(--fg-text-muted)" }}>
           <span className="min-w-0 truncate">
             {needsHuman
               ? `${agentName} needs you: ${needsHuman}`

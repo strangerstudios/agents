@@ -28,7 +28,7 @@ export function UnsentMessages({ draftKey, onRestore }: { draftKey: string; onRe
       {shown.map((r) => {
         const preview = r.text.replace(/\s+/g, " ").trim();
         return (
-          <div className="rounded-lg border px-3 py-2 text-xs" key={r.id} role="alert" style={{ borderColor: "var(--fg-error-text, #ef4444)", background: "var(--fg-elevated-bg, transparent)" }}>
+          <div className="rounded-lg border px-3 py-2 text-xs" key={r.id} role="alert" style={{ borderColor: "var(--fg-error-text)", background: "var(--fg-elevated)" }}>
             <div className="font-medium" style={{ color: "var(--fg-error-text, #ef4444)" }}>
               {r.error && !NETWORK_ERROR.test(r.error) ? `Not sent: ${r.error}` : "Couldn't confirm this message was sent (the connection dropped or the page reloaded first). Check the chat before sending it again."}
             </div>

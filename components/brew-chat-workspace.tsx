@@ -436,6 +436,25 @@ function useIsMobile() {
   return isMobile;
 }
 
+// Compact desktop viewports (<= 1366px, e.g. 1280px second monitors) auto-collapse the
+// labeled left rail when both Inbox and Workspace panes are open so the center column breathes.
+function useIsCompactDesktop() {
+  const [isCompact, setIsCompact] = useState(false);
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(max-width: 1366px)");
+    const update = () => setIsCompact(mq.matches);
+    update();
+    if (mq.addEventListener) mq.addEventListener("change", update);
+    else mq.addListener(update);
+    return () => {
+      if (mq.removeEventListener) mq.removeEventListener("change", update);
+      else mq.removeListener(update);
+    };
+  }, []);
+  return isCompact;
+}
+
 function useMobileTextInputFocused(isMobile: boolean): boolean {
   const [focused, setFocused] = useState(false);
   const shrunkRef = useRef(false);
@@ -632,8 +651,10 @@ export function BrewChatWorkspace() {
   const canPickModel = currentUser?.role === "admin";
   const selectedModel = canPickModel ? selectedModelPick : "auto";
   const isMobile = useIsMobile();
+  const isCompactDesktop = useIsCompactDesktop();
   const mobileTextInputFocused = useMobileTextInputFocused(isMobile);
   const layout = useLayoutState(currentUser?.email ?? null, isMobile, activeThreadId);
+  const [railCompactOverride, setRailCompactOverride] = useState<boolean | null>(null);
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
   const setSidebarOpenRef = useRef(layout.setSidebarOpen);
@@ -716,6 +737,20 @@ export function BrewChatWorkspace() {
   const [contextEditTarget, setContextEditTarget] = useState<{ sectionId: string; sectionName: string; fileId: string; folderId?: string } | null>(null);
   const [contextRefresh, setContextRefresh] = useState(0);
   const [skillEditTarget, setSkillEditTarget] = useState<{ skillId: string; skillName: string } | null>(null);
+  const autoCollapseRail = !isMobile && isCompactDesktop && centerView === "chat" && layout.sidebarOpen && layout.artifactOpen;
+  const [prevAutoCollapseRail, setPrevAutoCollapseRail] = useState(autoCollapseRail);
+  if (prevAutoCollapseRail !== autoCollapseRail) {
+    setPrevAutoCollapseRail(autoCollapseRail);
+    if (!autoCollapseRail && railCompactOverride !== null) setRailCompactOverride(null);
+  }
+  const effectiveRailLabels = autoCollapseRail ? (railCompactOverride ?? false) : layout.railLabels;
+  const handleToggleRailLabels = () => {
+    if (autoCollapseRail) {
+      setRailCompactOverride(!effectiveRailLabels);
+      return;
+    }
+    layout.toggleRailLabels();
+  };
   const [skillsRefresh, setSkillsRefresh] = useState(0);
   // User's default agent for new chats. Distinct from the per-thread `agentId`,
   // which locks once a thread is created.
@@ -1857,12 +1892,21 @@ export function BrewChatWorkspace() {
     }
   }, [isActive, stop, setMessages, activeThreadId]);
 
-  // Esc cancels an in-progress response from anywhere, not just the composer.
+  // Esc cancels an in-progress response or active voice speech from anywhere, not just the composer.
   useEffect(() => {
-    if (!isActive) return;
     function onKey(e: KeyboardEvent) {
       // Menus, the palette, and search claim their own Escape with preventDefault.
-      if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); handleInterrupt(); }
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (isActive) {
+        e.preventDefault();
+        handleInterrupt();
+        return;
+      }
+      const v = voiceRef.current;
+      if (v?.active && !v.pausedAway && (v.state === "speaking" || v.state === "thinking")) {
+        e.preventDefault();
+        v.bargeIn();
+      }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -5247,7 +5291,9 @@ export function BrewChatWorkspace() {
 
   const S = { panel: { background: "var(--fg-panel)", borderColor: "var(--fg-panel-border)" }, el: { background: "var(--fg-elevated)", borderColor: "var(--fg-elevated-border)" } };
   const dashboardDetailOpen = centerView === "dashboard" && !!dashboardWidgetId;
-  const rightPaneOpen = centerView === "dashboard" ? dashboardDetailOpen : layout.artifactOpen;
+  const rightPaneOpen = centerView === "dashboard"
+    ? dashboardDetailOpen
+    : (centerView === "chat" || !!contextEditTarget || !!skillEditTarget) && layout.artifactOpen;
   const rightPaneWidth = dashboardDetailOpen ? Math.max(layout.artifactWidth, 420) : layout.artifactWidth;
   const wsIsAdmin = currentUser?.role === "admin";
   const wsCanFiles = canUseWorkspaceFiles(activeThread?.workspaceId);
@@ -5635,7 +5681,7 @@ export function BrewChatWorkspace() {
     { id: "new-chat", label: "New Chat", group: "Actions", icon: Icons.plus, run: () => startNewChat() },
     { id: "theme", label: theme === "dark" ? "Switch to light theme" : "Switch to dark theme", group: "Actions", icon: theme === "dark" ? Icons.sun : Icons.moon, run: toggleTheme },
     ...(!isMobile ? [
-      { id: "rail", label: layout.railLabels ? "Collapse menu" : "Expand menu", group: "Actions" as const, icon: layout.railLabels ? Icons.chevronLeft : Icons.chevronRight, run: layout.toggleRailLabels },
+      { id: "rail", label: effectiveRailLabels ? "Collapse menu" : "Expand menu", group: "Actions" as const, icon: effectiveRailLabels ? Icons.chevronLeft : Icons.chevronRight, run: handleToggleRailLabels },
       { id: "inbox-toggle", label: layout.sidebarOpen ? "Hide inbox" : "Show inbox", group: "Actions" as const, icon: Icons.panelLeft, hint: "[", run: layout.toggleSidebar },
       { id: "shortcuts", label: "Keyboard shortcuts", group: "Actions" as const, icon: Icons.keyboard, hint: "?", run: () => setShortcutsOpen(true) },
     ] : []),
@@ -5647,7 +5693,7 @@ export function BrewChatWorkspace() {
 
   // Grid template: rail | inbox | center | right pane. On mobile the inbox is a
   // full-screen layer with bottom tabs, and the right pane floats as an overlay.
-  const railWidth = layout.railLabels ? RAIL_WIDTH_LABELED : RAIL_WIDTH_ICONS;
+  const railWidth = effectiveRailLabels ? RAIL_WIDTH_LABELED : RAIL_WIDTH_ICONS;
   const cols = isMobile
     ? "minmax(0,1fr)"
     : [
@@ -5791,8 +5837,8 @@ export function BrewChatWorkspace() {
             activeId={activeRailId}
             appName={branding.appName}
             items={railItems}
-            labels={layout.railLabels}
-            onToggleLabels={layout.toggleRailLabels}
+            labels={effectiveRailLabels}
+            onToggleLabels={handleToggleRailLabels}
             settings={{ active: centerView === "settings", onSelect: goSettings }}
           />
         )}
@@ -5827,7 +5873,7 @@ export function BrewChatWorkspace() {
             {centerView === "chat" && (activeAgent || activeSessionHarness) && (
               <AgentAvatar agent={activeAgent} harness={activeSessionHarness} size={isMobile ? 32 : 24} />
             )}
-            <h2 className="min-w-0 flex-1 truncate text-base font-semibold md:text-sm md:font-medium" style={{ color: "var(--fg-text)" }}>
+            <h2 className="min-w-[120px] flex-1 truncate text-base font-semibold md:text-sm md:font-medium" style={{ color: "var(--fg-text)" }}>
               {centerView === "chat" && activeThread && (activeHasHistory || messages.length > 0) ? (
                 <button className="group/title flex max-w-full items-center gap-1.5 rounded text-left hover:opacity-80" onClick={() => void copyChatLink(activeThread.id)} onContextMenu={(e) => { e.preventDefault(); void copyChatLink(activeThread.id); }} title="Copy link to this chat" type="button">
                   {activeOrchestratorMark && <OrchestratorMark />}
@@ -5867,13 +5913,14 @@ export function BrewChatWorkspace() {
                 </button>
               );
             })()}
-            {centerView === "chat" && <div className="flex min-w-0 items-center gap-1.5 md:shrink-0 md:gap-2">
-              {/* Move to project dropdown */}
+            {centerView === "chat" && <div className="flex min-w-0 shrink items-center gap-1.5 md:gap-2">
+              {/* Move to project dropdown (hidden on < md so title & model pill fit cleanly) */}
               {projects.length > 0 && !activeThreadReadOnly && (
-                <label className="flex min-h-9 min-w-0 items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs md:min-h-0 md:gap-2 md:px-3" style={S.el}>
+                <label className="hidden min-w-0 max-w-[136px] shrink items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs focus-within:ring-2 focus-within:ring-[var(--fg-accent)] md:flex" style={S.el}>
                   <span className="shrink-0" style={{ color: "var(--fg-text-muted)" }}>{Icons.folder}</span>
                   <select
-                    className="min-w-0 max-w-[5.5rem] truncate bg-transparent text-xs outline-none md:max-w-none"
+                    aria-label="Project"
+                    className="min-w-0 w-full truncate bg-transparent text-xs outline-none"
                     onChange={(e) => handleMoveToProject(activeThreadId, e.target.value || null)}
                     style={{ color: "var(--fg-text)" }}
                     value={activeThread?.projectId || ""}
@@ -5887,16 +5934,23 @@ export function BrewChatWorkspace() {
                 const info = sessionInfo?.threadId === activeThreadId ? sessionInfo.info : null;
                 const label = HARNESS_LABEL[info?.harness ?? activeSessionHarness] ?? activeSessionHarness;
                 const model = info?.model ? (sessionHarnesses?.find((h) => h.id === info.harness)?.models.find((m) => m.id === info.model)?.label ?? info.model) : null;
+                const fullLabel = model ? `${label} · ${model}` : label;
+                const mobileLabel = model ? model.replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, "") : label;
                 return (
-                  <span className="flex min-h-9 min-w-0 items-center gap-1.5 truncate rounded-full border px-2.5 py-1.5 text-xs md:min-h-0 md:px-3" style={{ ...S.el, color: "var(--fg-text)" }} title={info?.cwd ? `Runs in ${info.cwd}` : undefined}>
-                    <span className="truncate">{model ? `${label} · ${model}` : label}</span>
-                    {info?.closed_at && <span style={{ color: "var(--fg-text-dim)" }}>· ended</span>}
+                  <span
+                    className="flex min-h-9 min-w-0 max-w-[132px] shrink items-center gap-1.5 truncate rounded-full border px-2.5 py-1.5 text-xs md:min-h-0 md:max-w-[180px] md:px-2.5 md:py-1"
+                    style={{ ...S.el, color: "var(--fg-text)" }}
+                    title={info?.cwd ? `${fullLabel} — Runs in ${info.cwd}` : fullLabel}
+                  >
+                    <span className="truncate md:hidden">{mobileLabel}</span>
+                    <span className="hidden truncate md:inline">{fullLabel}</span>
+                    {info?.closed_at && <span className="shrink-0" style={{ color: "var(--fg-text-dim)" }}>· ended</span>}
                   </span>
                 );
               })()}
-              {canPickModel && !activeSessionHarness && !activeThreadReadOnly && !(runsSession && messages.length === 0) && <label className="flex min-h-9 min-w-0 items-center gap-2 rounded-full border px-2.5 py-1.5 text-xs md:min-h-0 md:px-3" style={S.el}>
-                <span className="hidden md:inline" style={{ color: "var(--fg-text-muted)" }}>Model</span>
-                <select aria-label="Model" className="min-w-0 max-w-[7rem] truncate bg-transparent text-xs outline-none md:max-w-none" onChange={(e) => handleSetThreadModel(e.target.value)} style={{ color: "var(--fg-text)" }} value={selectedModel}>
+              {canPickModel && !activeSessionHarness && !activeThreadReadOnly && !(runsSession && messages.length === 0) && <label className="flex min-h-9 min-w-0 max-w-[132px] shrink items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs focus-within:ring-2 focus-within:ring-[var(--fg-accent)] md:min-h-0 md:max-w-[180px] md:gap-2 md:px-2.5 md:py-1" style={S.el}>
+                <span className="hidden shrink-0 md:inline" style={{ color: "var(--fg-text-muted)" }}>Model</span>
+                <select aria-label="Model" className="min-w-0 w-full truncate bg-transparent text-xs outline-none" onChange={(e) => handleSetThreadModel(e.target.value)} style={{ color: "var(--fg-text)" }} value={selectedModel}>
                   {pickerModels.map((m) => <option key={m.id} value={m.id} style={{ background: "var(--fg-page-bg)", color: "var(--fg-text)" }}>{m.name}</option>)}
                   {!pickerModels.some((m) => m.id === selectedModel) && <option value={selectedModel} style={{ background: "var(--fg-page-bg)", color: "var(--fg-text)" }}>{modelName(selectedModel)} (not in picker)</option>}
                 </select>
@@ -5909,7 +5963,7 @@ export function BrewChatWorkspace() {
                 <button aria-label={label} aria-pressed={term} className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg transition hover:opacity-70 [&>svg]:h-6 [&>svg]:w-6 md:h-auto md:w-auto md:rounded md:p-1.5 md:[&>svg]:h-4 md:[&>svg]:w-4" onClick={() => setSessionTerminal((m) => ({ ...m, [activeThreadId]: !term }))} style={{ color: term ? "var(--fg-accent)" : "var(--fg-text-muted)" }} title={label} type="button">{term ? Icons.message : Icons.terminal}</button>
               );
             })()}
-            {!layout.artifactOpen && centerView !== "dashboard" && centerView !== "usage" && (
+            {!rightPaneOpen && (centerView === "chat" || !!contextEditTarget || !!skillEditTarget) && (
               <button aria-label="Show workspace pane" className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg transition hover:opacity-70 [&>svg]:h-6 [&>svg]:w-6 md:h-auto md:w-auto md:rounded md:p-1.5 md:[&>svg]:h-4 md:[&>svg]:w-4" onClick={() => layout.toggleArtifact()} style={{ color: "var(--fg-text-muted)" }} title="Show workspace pane" type="button">{Icons.panelRight}</button>
             )}
           </div>
@@ -6629,7 +6683,9 @@ export function BrewChatWorkspace() {
         </section>
         {/* ===== RIGHT PANE (dashboard detail or artifact files) ===== */}
         <aside
+          aria-hidden={!rightPaneOpen ? true : undefined}
           className={`flex flex-col overflow-hidden ${isMobile ? "absolute top-0 right-0 z-40 transition-transform" : "relative transition-[width]"}`}
+          inert={!rightPaneOpen ? true : undefined}
           style={{
             ...S.panel,
             ...(isMobile
@@ -6667,9 +6723,21 @@ export function BrewChatWorkspace() {
           ) : (<>
           {/* Top header — always visible */}
           <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b px-3 md:h-11 md:px-4" style={{ borderColor: "var(--fg-elevated-border)" }}>
-            <span className="min-w-0 truncate text-xs font-semibold uppercase tracking-[0.18em]" style={{ color: "var(--fg-brand-label)" }}>
-              Workspace{activeThread?.workspaceId && activeWorkspaceAvailable && activeWorkspace && activeWorkspace.kind !== "virtual" ? `: ${activeWorkspace.name.replace(/\s*-\s*[A-Z][a-z]{2} \d+,?\s*\d+:\d+\s*[AP]M$/, "")}` : ""}
-            </span>
+            {(() => {
+              const workspaceDisplayName =
+                activeThread?.workspaceId && activeWorkspaceAvailable && activeWorkspace && activeWorkspace.kind !== "virtual"
+                  ? activeWorkspace.name.replace(/\s*-\s*[A-Z][a-z]{2} \d+,?\s*\d+:\d+\s*[AP]M$/, "")
+                  : null;
+              return (
+                <span
+                  className="min-w-0 truncate text-xs font-semibold tracking-[0.02em]"
+                  style={{ color: "var(--fg-brand-label)" }}
+                  title={workspaceDisplayName ? `Workspace: ${workspaceDisplayName}` : "Workspace"}
+                >
+                  {workspaceDisplayName ?? "Workspace"}
+                </span>
+              );
+            })()}
             <div className="flex shrink-0 items-center gap-1">
               {wsHasPanel && wsViewsOn && !contextEditTarget && !skillEditTarget && (
                 <WorkspaceViewMenu

@@ -152,9 +152,9 @@ export function WorkspaceViewMenu({
             key={v.id}
             aria-label={action}
             aria-pressed={open}
-            className="relative flex h-6 w-7 items-center justify-center rounded transition hover:opacity-80"
+            className="relative flex h-10 min-w-10 items-center justify-center rounded transition hover:opacity-80 md:h-6 md:min-w-0 md:w-7"
             onClick={() => { if (open && stack && onClose) onClose(v.id); else if (!open || !stack) onOpen(v.id); }}
-            style={open ? { background: "var(--fg-accent-subtle-bg)", color: "var(--fg-accent)" } : { color: "var(--fg-text-dim)" }}
+            style={open ? { background: "var(--fg-accent-subtle-bg)", color: "var(--fg-accent)" } : { color: "var(--fg-text-muted)" }}
             title={v.hint ? `${v.label}: ${v.hint}` : v.label}
             type="button"
           >
@@ -185,9 +185,9 @@ export function WorkspaceViewMenu({
             aria-expanded={effectiveMenuOpen}
             aria-haspopup="menu"
             aria-label="More views"
-            className="relative flex h-6 w-7 items-center justify-center rounded transition hover:opacity-80"
+            className="relative flex h-10 min-w-10 items-center justify-center rounded transition hover:opacity-80 md:h-6 md:min-w-0 md:w-7"
             onClick={() => setMenuOpen((o) => !o)}
-            style={effectiveMenuOpen || hasOpenOverflow ? { background: "var(--fg-accent-subtle-bg)", color: "var(--fg-accent)" } : { color: "var(--fg-text-dim)" }}
+            style={effectiveMenuOpen || hasOpenOverflow ? { background: "var(--fg-accent-subtle-bg)", color: "var(--fg-accent)" } : { color: "var(--fg-text-muted)" }}
             title="More views"
             type="button"
           >
@@ -263,7 +263,7 @@ export function WorkspaceViewMenu({
                     <span className="flex min-w-0 flex-1 flex-col">
                       <span className="truncate font-medium">{v.label}</span>
                       {v.hint && (
-                        <span className="truncate text-[10px] leading-tight" style={{ color: "var(--fg-text-dim)" }}>
+                        <span className="line-clamp-2 text-[10px] leading-tight" style={{ color: "var(--fg-text-dim)" }}>
                           {v.hint}
                         </span>
                       )}

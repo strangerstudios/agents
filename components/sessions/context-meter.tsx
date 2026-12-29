@@ -24,7 +24,7 @@ export function contextNearlyFull(ctx: ContextReading | null | undefined): boole
 function tone(pct: number | null): string {
   if (pct == null) return "var(--fg-text-muted)";
   if (pct >= 90) return "var(--fg-error-text)";
-  if (pct >= 80) return "var(--fg-warning-text, #d97706)";
+  if (pct >= 80) return "var(--fg-status-warn-text)";
   return "var(--fg-text-muted)";
 }
 

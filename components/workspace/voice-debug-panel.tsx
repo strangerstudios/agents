@@ -55,16 +55,21 @@ function peerStatusLabel(peerStatus: VoiceDebugPeerStatus): string {
   }
 }
 
+function readCssVar(styles: CSSStyleDeclaration | null, name: string, fallback: string): string {
+  const val = styles?.getPropertyValue(name)?.trim();
+  return val || fallback;
+}
+
 function peerStatusTone(peerStatus: VoiceDebugPeerStatus): { bg: string; color: string } {
   switch (peerStatus) {
     case "connected":
-      return { bg: "rgba(34, 197, 94, 0.14)", color: "#22c55e" };
+      return { bg: "var(--fg-status-success-bg)", color: "var(--fg-status-success-text)" };
     case "standby":
-      return { bg: "rgba(56, 189, 248, 0.14)", color: "#38bdf8" };
+      return { bg: "var(--fg-status-info-bg)", color: "var(--fg-status-info-text)" };
     case "connecting":
-      return { bg: "rgba(245, 158, 11, 0.16)", color: "#f59e0b" };
+      return { bg: "var(--fg-status-warn-bg)", color: "var(--fg-status-warn-text)" };
     default:
-      return { bg: "var(--fg-elevated)", color: "var(--fg-text-dim)" };
+      return { bg: "var(--fg-elevated)", color: "var(--fg-text-muted)" };
   }
 }
 
@@ -73,33 +78,33 @@ type BadgeStyle = { text: string; bg: string; color: string };
 function verdictBadge(ev: VoiceDebugEvent): BadgeStyle {
   switch (ev.code) {
     case "accepted":
-      return { text: "ACCEPTED", bg: "rgba(34, 197, 94, 0.16)", color: "#22c55e" };
+      return { text: "ACCEPTED", bg: "var(--fg-status-success-bg)", color: "var(--fg-status-success-text)" };
     case "wake_match":
     case "bare_wake":
-      return { text: "WAKE", bg: "rgba(16, 185, 129, 0.16)", color: "#10b981" };
+      return { text: "WAKE", bg: "var(--fg-status-success-bg)", color: "var(--fg-status-success-text)" };
     case "no_wake_word":
-      return { text: "NO WAKE", bg: "rgba(148, 163, 184, 0.16)", color: "var(--fg-text-muted)" };
+      return { text: "NO WAKE", bg: "var(--fg-elevated)", color: "var(--fg-text-muted)" };
     case "low_confidence":
-      return { text: "LOW CONF", bg: "rgba(245, 158, 11, 0.18)", color: "#f59e0b" };
+      return { text: "LOW CONF", bg: "var(--fg-status-warn-bg)", color: "var(--fg-status-warn-text)" };
     case "filler":
     case "filler_ignored":
-      return { text: "FILLER", bg: "rgba(245, 158, 11, 0.14)", color: "#d97706" };
+      return { text: "FILLER", bg: "var(--fg-status-warn-bg)", color: "var(--fg-status-warn-text)" };
     case "lone_word_over_speech":
-      return { text: "LONE WORD", bg: "rgba(245, 158, 11, 0.18)", color: "#f59e0b" };
+      return { text: "LONE WORD", bg: "var(--fg-status-warn-bg)", color: "var(--fg-status-warn-text)" };
     case "short":
-      return { text: "SHORT", bg: "rgba(148, 163, 184, 0.16)", color: "var(--fg-text-muted)" };
+      return { text: "SHORT", bg: "var(--fg-elevated)", color: "var(--fg-text-muted)" };
     case "echo":
-      return { text: "ECHO", bg: "rgba(245, 158, 11, 0.16)", color: "#f59e0b" };
+      return { text: "ECHO", bg: "var(--fg-status-warn-bg)", color: "var(--fg-status-warn-text)" };
     case "non_english":
-      return { text: "NON-EN", bg: "rgba(245, 158, 11, 0.16)", color: "#f59e0b" };
+      return { text: "NON-EN", bg: "var(--fg-status-warn-bg)", color: "var(--fg-status-warn-text)" };
     case "barge_triggered":
-      return { text: "BARGE", bg: "rgba(168, 85, 247, 0.18)", color: "#a855f7" };
+      return { text: "BARGE", bg: "var(--fg-accent-badge-bg)", color: "var(--fg-accent-badge-text)" };
     case "barge_suppressed":
-      return { text: "SUPPRESSED", bg: "rgba(148, 163, 184, 0.16)", color: "var(--fg-text-muted)" };
+      return { text: "SUPPRESSED", bg: "var(--fg-elevated)", color: "var(--fg-text-muted)" };
     case "tool_ok":
-      return { text: "TOOL", bg: "rgba(59, 130, 246, 0.16)", color: "#3b82f6" };
+      return { text: "TOOL", bg: "var(--fg-status-info-bg)", color: "var(--fg-status-info-text)" };
     case "tool_error":
-      return { text: "TOOL ERR", bg: "rgba(239, 68, 68, 0.16)", color: "#ef4444" };
+      return { text: "TOOL ERR", bg: "var(--fg-error-bg)", color: "var(--fg-error-text)" };
     default:
       return { text: ev.code.toUpperCase().slice(0, 10), bg: "var(--fg-elevated)", color: "var(--fg-text-muted)" };
   }
@@ -248,10 +253,22 @@ function VoiceDebugPanelInner({
       const h = cssH;
       ctx.clearRect(0, 0, w, h);
 
-      // Subtle background grid
-      ctx.fillStyle = "rgba(15, 23, 42, 0.25)";
+      const rootStyles =
+        typeof window.getComputedStyle === "function" && document.documentElement
+          ? window.getComputedStyle(document.documentElement)
+          : null;
+      const surfaceFill = readCssVar(rootStyles, "--fg-input-bg", "#110E0B");
+      const gridColor = readCssVar(rootStyles, "--fg-elevated-border", "#3A3028");
+      const mutedColor = readCssVar(rootStyles, "--fg-text-muted", "#9E958C");
+      const accentColor = readCssVar(rootStyles, "--fg-accent", "#F0C06E");
+      const micTraceColor = readCssVar(rootStyles, "--fg-status-success-text", "#4ADE80");
+      const outTraceColor = readCssVar(rootStyles, "--fg-status-info-text", "#38BDF8");
+      const vadTraceColor = readCssVar(rootStyles, "--fg-status-warn-text", "#FBBF24");
+
+      // Theme-aware background surface and horizontal grid
+      ctx.fillStyle = surfaceFill;
       ctx.fillRect(0, 0, w, h);
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+      ctx.strokeStyle = gridColor;
       ctx.lineWidth = 1;
       for (const frac of [0.25, 0.5, 0.75]) {
         const y = Math.round(h * frac) + 0.5;
@@ -262,7 +279,7 @@ function VoiceDebugPanelInner({
       }
 
       if (!inAnalyser && !outAnalyser && !gaugesFresh) {
-        ctx.fillStyle = "rgba(148, 163, 184, 0.75)";
+        ctx.fillStyle = mutedColor;
         ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
         ctx.textAlign = "center";
         ctx.fillText("Mic off", w / 2, h / 2 + 4);
@@ -273,7 +290,7 @@ function VoiceDebugPanelInner({
       if (localFloor > 0) {
         const floorY = rmsToY(localFloor, h);
         ctx.save();
-        ctx.strokeStyle = "rgba(148, 163, 184, 0.55)";
+        ctx.strokeStyle = mutedColor;
         ctx.setLineDash([2, 3]);
         ctx.beginPath();
         ctx.moveTo(0, floorY);
@@ -288,7 +305,7 @@ function VoiceDebugPanelInner({
       if (!isLiveConnected && vadThreshold > 0) {
         const vadY = rmsToY(vadThreshold, h);
         ctx.save();
-        ctx.strokeStyle = "#f59e0b";
+        ctx.strokeStyle = vadTraceColor;
         ctx.lineWidth = 1.25;
         ctx.setLineDash([5, 4]);
         ctx.beginPath();
@@ -299,7 +316,7 @@ function VoiceDebugPanelInner({
       } else if (isLiveConnected && bargeActive && bargeThreshold > 0) {
         const bargeY = rmsToY(bargeThreshold, h);
         ctx.save();
-        ctx.strokeStyle = "#a855f7";
+        ctx.strokeStyle = accentColor;
         ctx.lineWidth = 1.25;
         ctx.setLineDash([5, 4]);
         ctx.beginPath();
@@ -314,9 +331,9 @@ function VoiceDebugPanelInner({
         const barW = Math.min(28, Math.floor(w / 6));
         const inY = rmsToY(effectiveMicRms, h);
         const outY = rmsToY(outRms, h);
-        ctx.fillStyle = "#22c55e";
+        ctx.fillStyle = micTraceColor;
         ctx.fillRect(w * 0.35 - barW / 2, inY, barW, h - 6 - inY);
-        ctx.fillStyle = "#38bdf8";
+        ctx.fillStyle = outTraceColor;
         ctx.fillRect(w * 0.65 - barW / 2, outY, barW, h - 6 - outY);
         return;
       }
@@ -337,8 +354,8 @@ function VoiceDebugPanelInner({
         ctx.stroke();
       };
 
-      plotTrace((s) => s.outRms, "#38bdf8");
-      plotTrace((s) => s.rms, "#22c55e");
+      plotTrace((s) => s.outRms, outTraceColor);
+      plotTrace((s) => s.rms, micTraceColor);
     };
 
     const stopLoop = () => {
@@ -428,9 +445,9 @@ function VoiceDebugPanelInner({
           className="shrink-0 min-w-0 rounded-md border px-2.5 py-1.5 text-[11px] font-medium"
           role="status"
           style={{
-            borderColor: "rgba(245, 158, 11, 0.4)",
-            background: "rgba(245, 158, 11, 0.12)",
-            color: "#f59e0b",
+            borderColor: "var(--fg-status-warn-text)",
+            background: "var(--fg-status-warn-bg)",
+            color: "var(--fg-status-warn-text)",
           }}
         >
           Voice is running in another chat
@@ -472,8 +489,8 @@ function VoiceDebugPanelInner({
         <span
           className="rounded px-1.5 py-0.5 text-[10px]"
           style={{
-            background: snap.audioGate === "open" ? "rgba(34, 197, 94, 0.14)" : "var(--fg-elevated)",
-            color: snap.audioGate === "open" ? "#22c55e" : "var(--fg-text-dim)",
+            background: snap.audioGate === "open" ? "var(--fg-status-success-bg)" : "var(--fg-elevated)",
+            color: snap.audioGate === "open" ? "var(--fg-status-success-text)" : "var(--fg-text-dim)",
           }}
         >
           Gate: {snap.audioGate === "open" ? "Open" : "Closed"}
@@ -489,7 +506,7 @@ function VoiceDebugPanelInner({
         {followUpRemainingSec > 0 && (
           <span
             className="rounded px-1.5 py-0.5 text-[10px] font-medium tabular-nums"
-            style={{ background: "rgba(16, 185, 129, 0.16)", color: "#10b981" }}
+            style={{ background: "var(--fg-status-success-bg)", color: "var(--fg-status-success-text)" }}
           >
             Listening · {followUpRemainingSec}s
           </span>
@@ -497,7 +514,7 @@ function VoiceDebugPanelInner({
         {snap.ambientPendingUpdates > 0 && (
           <span
             className="rounded px-1.5 py-0.5 text-[10px] font-medium tabular-nums"
-            style={{ background: "rgba(56, 189, 248, 0.16)", color: "#38bdf8" }}
+            style={{ background: "var(--fg-status-info-bg)", color: "var(--fg-status-info-text)" }}
           >
             Waiting: {snap.ambientPendingUpdates}
           </span>
@@ -540,21 +557,21 @@ function VoiceDebugPanelInner({
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
           <span className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1">
-              <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "#22c55e" }} />
+              <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "var(--fg-status-success-text)" }} />
               Mic
             </span>
             <span className="inline-flex items-center gap-1">
-              <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "#38bdf8" }} />
+              <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "var(--fg-status-info-text)" }} />
               Out
             </span>
             {snap.mode === "live" && snap.peerStatus === "connected" ? (
               <span className="inline-flex items-center gap-1">
-                <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "#a855f7" }} />
+                <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "var(--fg-accent)" }} />
                 Barge
               </span>
             ) : (
               <span className="inline-flex items-center gap-1">
-                <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "#f59e0b" }} />
+                <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "var(--fg-status-warn-text)" }} />
                 VAD
               </span>
             )}

@@ -789,7 +789,7 @@ function LinkPublishedPicker({ threadId, linked, onLinked }: { threadId: string;
         />
         <button className="text-[10px] hover:opacity-70" onClick={() => setOpen(false)} style={{ color: "var(--fg-text-dim)" }} type="button">Cancel</button>
       </div>
-      {error && <div className="mt-1 text-[10px]" style={{ color: "var(--fg-danger, #c33)" }}>{error}</div>}
+      {error && <div className="mt-1 text-[10px]" style={{ color: "var(--fg-error-text)" }}>{error}</div>}
       <div className="mt-1 max-h-48 overflow-y-auto">
         {rows.length === 0 && <div className="px-2 py-1 text-[10px]" style={{ color: "var(--fg-text-dim)" }}>No matches</div>}
         {rows.map((r) => {

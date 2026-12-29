@@ -121,7 +121,7 @@ export function ThreadMenu({ thread, projects, actions }: {
                 className={itemClass}
                 onClick={run(() => { if (confirm("Delete this chat?")) actions.onDelete(); })}
                 role="menuitem"
-                style={{ color: "var(--fg-error, #ef4444)" }}
+                style={{ color: "var(--fg-error-text)" }}
                 type="button"
               >
                 <span className="flex w-4 justify-center [&>svg]:h-3.5 [&>svg]:w-3.5">{Icons.close}</span>

@@ -163,7 +163,7 @@ export function DebugPanel({ currentUser, threadId, refreshKey }: DebugPanelProp
                 {showFullPrompt === index && fullSections[index] && (
                   <pre
                     className="mt-1 max-h-64 w-full min-w-0 max-w-full overflow-auto rounded-lg border p-3 text-[11px] leading-5"
-                    style={{ background: "var(--fg-bg)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-muted)", whiteSpace: "pre-wrap", wordBreak: "break-word", overflowWrap: "anywhere" }}
+                    style={{ background: "var(--fg-page-bg)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-muted)", whiteSpace: "pre-wrap", wordBreak: "break-word", overflowWrap: "anywhere" }}
                   >
                     {fullSections[index]}
                   </pre>

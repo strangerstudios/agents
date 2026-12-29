@@ -470,6 +470,40 @@ test("WorkspaceViewMenu `⋯` popover handles Escape preventDefault + focus retu
     assert.equal(closed.length, beforeCloseCount, "single-view mode must not call onClose");
     assert.equal(opened[opened.length - 1], "voice-debug");
     assert.equal(m.container.querySelector('[role="menu"]'), null, "single-view click must close menu");
+
+    // Contrast & mobile touch target regression guards (P0-2, P0-4, P2-4)
+    await act(async () => {
+      m.root.render(
+        React.createElement(WorkspaceViewMenu, {
+          views: [
+            { id: "changed", label: "Changed", render: () => null },
+            { id: "files", label: "Files", render: () => null },
+            { id: "voice-debug", label: "Voice Debug", hint: "Live mic meter, turn verdicts, and voice diagnostics", tier: "overflow" as const, render: () => null },
+          ],
+          layout: { open: ["changed"], collapsed: [], maximized: null },
+          stack: true,
+          onOpen: () => {},
+          onClose: () => {},
+        }),
+      );
+    });
+    const inactiveFilesBtn = m.container.querySelector('button[aria-label="Show Files"]') as HTMLButtonElement | null;
+    assert.ok(inactiveFilesBtn, "expected inactive Files toolbar button");
+    assert.equal(inactiveFilesBtn.style.color, "var(--fg-text-muted)", "inactive toolbar icons must use --fg-text-muted");
+    assert.equal(inactiveFilesBtn.classList.contains("h-10"), true, "mobile toolbar buttons must meet touch target height");
+    assert.equal(inactiveFilesBtn.classList.contains("min-w-10"), true, "mobile toolbar buttons must meet touch target width");
+
+    const moreBtn = m.container.querySelector('button[aria-label="More views"]') as HTMLButtonElement | null;
+    assert.ok(moreBtn);
+    assert.equal(moreBtn.style.color, "var(--fg-text-muted)", "inactive More views trigger must use --fg-text-muted");
+    assert.equal(moreBtn.classList.contains("h-10"), true);
+    await act(async () => { moreBtn.click(); });
+    const hintSpan = [...m.container.querySelectorAll('[role="menu"] span')].find(
+      (s) => s.textContent === "Live mic meter, turn verdicts, and voice diagnostics",
+    );
+    assert.ok(hintSpan, "expected overflow menu hint");
+    assert.equal(hintSpan.classList.contains("line-clamp-2"), true, "overflow hint must wrap with line-clamp-2");
+    assert.equal(hintSpan.classList.contains("truncate"), false, "overflow hint must not single-line truncate");
   } finally {
     await m.unmount();
   }
@@ -616,7 +650,90 @@ test("VoiceDebugPanel renders empty state, pausedAway banner, Standby pill, verd
     );
     assert.ok(readoutEl, "expected audio meter readout");
     assert.equal(readoutEl.classList.contains("truncate"), false, "Meter readout must wrap instead of clipping right edge");
+
+    // 6. Theme cohesion guard (P0-3): status pills, pausedAway banner, and verdict badges use
+    // semantic CSS variables instead of hardcoded dark-only neon hexes.
+    const pausedBanner = m.container.querySelector('[role="status"]') as HTMLElement | null;
+    assert.ok(pausedBanner, "expected pausedAway status banner");
+    assert.equal(pausedBanner.style.color, "var(--fg-status-warn-text)");
+    assert.equal(pausedBanner.style.background, "var(--fg-status-warn-bg)");
+
+    const acceptedBadge = [...m.container.querySelectorAll("span")].find((s) => s.textContent === "ACCEPTED") as HTMLElement | undefined;
+    assert.ok(acceptedBadge, "expected ACCEPTED badge");
+    assert.equal(acceptedBadge.style.color, "var(--fg-status-success-text)");
+    assert.equal(acceptedBadge.style.background, "var(--fg-status-success-bg)");
+
+    const standbyPill = [...m.container.querySelectorAll("span")].find((s) => s.textContent === "Standby · no Realtime") as HTMLElement | undefined;
+    assert.ok(standbyPill, "expected Standby status pill");
+    assert.equal(standbyPill.style.color, "var(--fg-status-info-text)");
+    assert.equal(standbyPill.style.background, "var(--fg-status-info-bg)");
   } finally {
+    await m.unmount();
+  }
+});
+
+test("VoiceDebugPanel canvas drawFrame reads resolved CSS theme tokens via getComputedStyle", async () => {
+  const m = mountContainer();
+  const originalGetContext = win.HTMLCanvasElement.prototype.getContext;
+  const originalHiddenDesc = Object.getOwnPropertyDescriptor(win.document, "hidden");
+  Object.defineProperty(win.document, "hidden", { value: false, configurable: true });
+  const fillStyles: string[] = [];
+  const strokeStyles: string[] = [];
+
+  win.document.documentElement.style.setProperty("--fg-input-bg", "#FFFFFF");
+  win.document.documentElement.style.setProperty("--fg-elevated-border", "#DDD8D1");
+  win.document.documentElement.style.setProperty("--fg-text-muted", "#635B53");
+  win.document.documentElement.style.setProperty("--fg-accent", "#B8845A");
+
+  const fakeCtx = {
+    set fillStyle(v: string) { fillStyles.push(v); },
+    get fillStyle() { return fillStyles[fillStyles.length - 1] ?? ""; },
+    set strokeStyle(v: string) { strokeStyles.push(v); },
+    get strokeStyle() { return strokeStyles[strokeStyles.length - 1] ?? ""; },
+    lineWidth: 1,
+    font: "",
+    textAlign: "left",
+    setTransform() {},
+    clearRect() {},
+    fillRect() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    stroke() {},
+    save() {},
+    restore() {},
+    setLineDash() {},
+    fillText() {},
+  };
+  win.HTMLCanvasElement.prototype.getContext = (() => fakeCtx) as unknown as typeof originalGetContext;
+
+  try {
+    const bus = createVoiceDebugBus();
+    await act(async () => {
+      m.root.render(
+        React.createElement(VoiceDebugPanel, {
+          bus,
+          inputAnalyserRef: { current: null },
+          outputAnalyserRef: { current: null },
+          visible: true,
+        }),
+      );
+    });
+    // Wait for requestAnimationFrame tick (16ms polyfill)
+    await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+    assert.ok(fillStyles.includes("#FFFFFF"), `expected canvas fill to use --fg-input-bg (#FFFFFF), saw: ${fillStyles.join(", ")}`);
+    assert.ok(fillStyles.includes("#635B53"), `expected Mic off label to use --fg-text-muted (#635B53), saw: ${fillStyles.join(", ")}`);
+    assert.ok(strokeStyles.includes("#DDD8D1"), `expected grid lines to use --fg-elevated-border (#DDD8D1), saw: ${strokeStyles.join(", ")}`);
+    assert.equal(fillStyles.some((s) => s.includes("15, 23, 42")), false, "canvas must not use hardcoded dark slate-navy fill");
+  } finally {
+    win.HTMLCanvasElement.prototype.getContext = originalGetContext;
+    if (originalHiddenDesc) Object.defineProperty(win.document, "hidden", originalHiddenDesc);
+    else delete (win.document as unknown as Record<string, unknown>).hidden;
+    win.document.documentElement.style.removeProperty("--fg-input-bg");
+    win.document.documentElement.style.removeProperty("--fg-elevated-border");
+    win.document.documentElement.style.removeProperty("--fg-text-muted");
+    win.document.documentElement.style.removeProperty("--fg-accent");
     await m.unmount();
   }
 });

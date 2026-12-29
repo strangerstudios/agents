@@ -1283,7 +1283,7 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
                   <div className="flex items-center gap-2">
                     <span aria-hidden className="h-2.5 w-2.5 shrink-0 animate-spin rounded-full border-[1.5px]" style={{ borderColor: "var(--fg-accent)", borderTopColor: "transparent" }} />
                     <span className="min-w-0 truncate">{status === "working" ? (pickLiveLine(liveSource, livePreview, liveLine) || "Working…") : `Getting ${harness} set up…`}</span>
-                    {status === "working" && <span className="shrink-0 text-[11px]" style={{ color: "var(--fg-text-dim)" }}>esc to interrupt</span>}
+                    {status === "working" && <span className="hidden shrink-0 text-[11px] md:inline" style={{ color: "var(--fg-text-dim)" }}>esc to interrupt</span>}
                   </div>
                   {status === "working" && liveDetail && (
                     <div className="truncate pl-4 font-mono text-[11px]" style={{ color: "var(--fg-text-dim)" }}>{liveDetail}</div>
