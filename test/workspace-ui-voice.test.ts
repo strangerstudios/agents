@@ -30,8 +30,10 @@ test("voice-realtime: exposes show_in_workspace tool and instructions ONLY when 
   };
   assert.deepEqual(schema.parameters.properties.action.enum, ["open_file", "show_view"]);
   assert.equal(schema.parameters.properties.path.maxLength, 512);
-  assert.deepEqual(schema.parameters.properties.view.enum, ["files", "artifacts", "changed", "decisions"]);
-  assert.match(rt.buildLiveSessionInstructions({ agentName: "Flint", hasWorkspaceFiles: true }), /show_in_workspace/);
+  assert.deepEqual(schema.parameters.properties.view.enum, ["files", "artifacts", "changed", "decisions", "browser"]);
+  const instructions = rt.buildLiveSessionInstructions({ agentName: "Flint", hasWorkspaceFiles: true });
+  assert.match(instructions, /show_in_workspace/);
+  assert.match(instructions, /'browser'/);
 });
 
 test("LiveToolDispatcher show_in_workspace: enforces pinned-thread guard, hasWorkspaceFiles gate, browser threadId, spoken 404, and direct callback", async () => {
@@ -141,7 +143,7 @@ test("LiveToolDispatcher show_in_workspace: enforces pinned-thread guard, hasWor
   assert.equal(forbiddenRes.message, "I can't open that path in the workspace.");
   assert.equal(applied.length, 1);
 
-  // 7. show_view works and invokes callback
+  // 7. show_view works for changed and browser, and invokes callback
   const viewRes = await dispatcher.dispatchToolCall(
     "call_view_1",
     "show_in_workspace",
@@ -152,4 +154,28 @@ test("LiveToolDispatcher show_in_workspace: enforces pinned-thread guard, hasWor
   assert.equal(applied.length, 2);
   assert.equal(applied[1].action, "show_view");
   assert.equal(applied[1].view, "changed");
+
+  const browserViewRes = await dispatcher.dispatchToolCall(
+    "call_view_browser",
+    "show_in_workspace",
+    JSON.stringify({ action: "show_view", view: "browser" }),
+  );
+  assert.equal(browserViewRes.ok, true);
+  assert.equal(browserViewRes.view, "browser");
+  assert.equal(applied.length, 3);
+  assert.equal(applied[2].action, "show_view");
+  assert.equal(applied[2].view, "browser");
+
+  // 8. UI-only views (terminal, voice-debug) are rejected client-side without hitting server
+  const callsBeforeRejected = calls.length;
+  for (const disallowed of ["terminal", "voice-debug"]) {
+    const badViewRes = await dispatcher.dispatchToolCall(
+      `call_bad_${disallowed}`,
+      "show_in_workspace",
+      JSON.stringify({ action: "show_view", view: disallowed }),
+    );
+    assert.equal(badViewRes.ok, false);
+    assert.equal(badViewRes.error, "invalid_view");
+  }
+  assert.equal(calls.length, callsBeforeRejected, "disallowed views must not hit server");
 });

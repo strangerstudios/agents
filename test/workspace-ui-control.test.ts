@@ -369,11 +369,11 @@ test("POST /api/threads/[id]/ui-action: path normalization, traversal/sensitive 
 // ─── 5. show_view allowlist & id === "current" ───
 
 test("POST /api/threads/[id]/ui-action: validates show_view allowlist and resolves id='current' via headers", async () => {
-  for (const view of ["files", "artifacts", "changed", "decisions"]) {
+  for (const view of ["files", "artifacts", "changed", "decisions", "browser"]) {
     const res = await postUiAction("t-local", { action: "show_view", view }, adminKey);
     assert.equal(res.status, 200, `expected 200 for view ${view}`);
   }
-  for (const badView of ["terminal", "browser", "settings", "", 123]) {
+  for (const badView of ["terminal", "voice-debug", "settings", "", 123]) {
     const res = await postUiAction("t-local", { action: "show_view", view: badView }, adminKey);
     assert.equal(res.status, 400, `expected 400 for view ${String(badView)}`);
   }
@@ -534,6 +534,18 @@ test("createFileTools: exposes show_in_workspace only with workspace, validates 
     const badRes = await withWs.show_in_workspace.execute({ action: "open_file", path: ".env" });
     assert.equal(badRes.ok, false);
     assert.equal(received.length, 1, "rejected path must not publish event");
+
+    const browserRes = await withWs.show_in_workspace.execute({ action: "show_view", view: "browser" });
+    assert.equal(browserRes.ok, true);
+    assert.equal(browserRes.view, "browser");
+    assert.equal(received.length, 2);
+    assert.equal(received[1].view, "browser");
+
+    const terminalRes = await withWs.show_in_workspace.execute({ action: "show_view", view: "terminal" });
+    assert.equal(terminalRes.ok, false);
+    const voiceDebugRes = await withWs.show_in_workspace.execute({ action: "show_view", view: "voice-debug" });
+    assert.equal(voiceDebugRes.ok, false);
+    assert.equal(received.length, 2, "disallowed views must not publish events");
   } finally {
     unsub();
   }
@@ -561,6 +573,7 @@ test("workspace-ui-client: bounded event-ID dedupe and non-destructive apply-vs-
     wsHasPanel: true,
     wsCanFiles: true,
     decisionsViewOn: true,
+    browserViewOn: true,
     centerView: "chat",
     contextEditOpen: false,
     skillEditOpen: false,
@@ -620,6 +633,20 @@ test("workspace-ui-client: bounded event-ID dedupe and non-destructive apply-vs-
     ).kind,
     "ignore",
   );
+  assert.deepEqual(
+    uiClient.decideWorkspaceUiAction(
+      { id: "v4", threadId: "t-1", userId: 1, action: "show_view", view: "browser", ts: 1 },
+      { ...baseState, browserViewOn: true },
+    ),
+    { kind: "apply", target: { kind: "show_view", view: "browser" } },
+  );
+  assert.deepEqual(
+    uiClient.decideWorkspaceUiAction(
+      { id: "v5", threadId: "t-1", userId: 1, action: "show_view", view: "browser", ts: 1 },
+      { ...baseState, browserViewOn: false },
+    ),
+    { kind: "ignore", reason: "browser_unavailable" },
+  );
 
   // Every non-destructive guard condition triggers a prompt instead of stealing focus
   for (const [patch, expectedReason] of [
@@ -644,6 +671,10 @@ test("workspace-ui-client: bounded event-ID dedupe and non-destructive apply-vs-
   assert.equal(
     uiClient.formatWorkspaceUiPromptLabel({ kind: "show_view", view: "changed" }, "Flint"),
     "Flint wants to open Changed",
+  );
+  assert.equal(
+    uiClient.formatWorkspaceUiPromptLabel({ kind: "show_view", view: "browser" }, "Flint"),
+    "Flint wants to open Browser",
   );
 
   // Destructive guard reasons warn about unsaved changes and label the action "Discard & Open"
@@ -716,20 +747,26 @@ test("agents-cli show: builds correct requests for <path>, --view, --thread, and
     await runShow([fileUrl], { HERDR_PANE_ID: "w1:p9" }, join(localRoot, "src"));
     assert.deepEqual(recorded[2].body, { action: "open_file", path: fileUrl });
 
-    // 4. --view with explicit --thread
+    // 4. --view with explicit --thread (decisions and browser)
     await runShow(["--view", "decisions", "--thread", "t_abc123"]);
     assert.equal(recorded[3].path, "/api/threads/t_abc123/ui-action");
     assert.deepEqual(recorded[3].body, { action: "show_view", view: "decisions" });
 
+    await runShow(["--view", "browser", "--thread", "t_abc123"]);
+    assert.equal(recorded[4].path, "/api/threads/t_abc123/ui-action");
+    assert.deepEqual(recorded[4].body, { action: "show_view", view: "browser" });
+
     // 5. <path> with --thread before path
     await runShow(["--thread", "t_xyz", "README.md"], {}, localRoot);
-    assert.equal(recorded[4].path, "/api/threads/t_xyz/ui-action");
-    assert.deepEqual(recorded[4].body, { action: "open_file", path: join(localRoot, "README.md") });
+    assert.equal(recorded[5].path, "/api/threads/t_xyz/ui-action");
+    assert.deepEqual(recorded[5].body, { action: "open_file", path: join(localRoot, "README.md") });
 
-    // 6. Invalid args rejected with non-zero exit
+    // 6. Invalid args rejected with non-zero exit (including UI-only terminal & voice-debug)
     await assert.rejects(() => runShow([]), /Usage: agents-cli show/);
     await assert.rejects(() => runShow(["README.md", "--view", "files"]), /not both/);
     await assert.rejects(() => runShow(["--view", "bogus"]), /Invalid view/);
+    await assert.rejects(() => runShow(["--view", "terminal"]), /Invalid view/);
+    await assert.rejects(() => runShow(["--view", "voice-debug"]), /Invalid view/);
   } finally {
     await new Promise<void>((r) => server.close(() => r()));
   }

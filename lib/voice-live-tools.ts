@@ -343,7 +343,7 @@ export class LiveToolDispatcher {
             return {
               ok: false,
               error: "invalid_view",
-              message: "I can switch to files, artifacts, changed, or decisions.",
+              message: "I can switch to files, artifacts, changed, decisions, or browser.",
             };
           }
           payload.view = view;

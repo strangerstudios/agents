@@ -918,6 +918,7 @@ export function BrewChatWorkspace() {
     };
   }, [currentUser, adminMode, usageSpendEnabled]);
   const wsViewsOn = featureEnabled("workspace.views");
+  const browserViewOn = wsViewsOn && featureEnabled("browser");
   const smartTitlesOn = featureEnabled("chat.smart_titles");
   const teamReadOn = featureEnabled("chat.team_read");
   const orchestratorOn = featureEnabled("orchestrator");
@@ -927,7 +928,14 @@ export function BrewChatWorkspace() {
   const wsStack = wsViewsOn && !isMobile;
   const wsLayoutStore = useWorkspaceLayoutStore(activeThreadId || "none", wsStack, "changed");
   // Switch the single-view pane, and open the same view in the stacked panel (workspace.views).
-  const showWsView = (id: "decisions" | "changed" | "artifacts" | "files") => { setWsView(id); if (wsViewsOn) wsLayoutStore.show(id); };
+  const showWsView = (id: "decisions" | "changed" | "artifacts" | "files" | "browser") => {
+    if (id === "browser") {
+      if (browserViewOn) wsLayoutStore.show("browser");
+      return;
+    }
+    setWsView(id);
+    if (wsViewsOn) wsLayoutStore.show(id);
+  };
   const openDecisionsPane = () => {
     showWsView("decisions");
     if (!isMobile && !layout.artifactOpen) layout.toggleArtifact();
@@ -3570,6 +3578,9 @@ export function BrewChatWorkspace() {
 
   // Single applier for SSE + Live Voice 3rd-column workspace UI actions (deduped by event id, non-destructive when editing/away/mobile).
   applyWorkspaceUiTargetRef.current = (target: WorkspaceUiResolvedTarget, fromPrompt = false) => {
+    if (target.kind === "show_view" && target.view === "browser" && !browserViewOn) {
+      return;
+    }
     if (fromPrompt) {
       if (centerView !== "chat") setCenterView("chat");
       setContextEditTarget(null);
@@ -3597,6 +3608,7 @@ export function BrewChatWorkspace() {
       wsHasPanel,
       wsCanFiles: wsCanFilesEarly,
       decisionsViewOn,
+      browserViewOn,
       centerView,
       contextEditOpen: contextEditTarget !== null,
       skillEditOpen: skillEditTarget !== null,
@@ -5382,7 +5394,7 @@ export function BrewChatWorkspace() {
       const termWorkspaceId = activeThread.workspaceId;
       wsViewSpecs.push({ id: "terminal", label: "Terminal", hint: "A shell in this workspace", render: () => <WorkspaceTerminal key={termWorkspaceId} workspaceId={termWorkspaceId} /> });
     }
-    if (wsViewsOn && featureEnabled("browser")) {
+    if (browserViewOn) {
       wsViewSpecs.push({ id: "browser", label: "Browser", hint: "A shared browser you and the agent both drive", render: () => <BrowserView agentName={activeAgent ? getAgentLabel(activeAgent.name) : undefined} profile={browserProfileFor(activeThread?.workspaceId)} /> });
     }
     if (wsViewsOn) {

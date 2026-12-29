@@ -576,13 +576,13 @@ async function handleDrive(subAction, argv) {
   process.exit(1);
 }
 
-const SHOW_VIEWS = new Set(["files", "artifacts", "changed", "decisions"]);
+const SHOW_VIEWS = new Set(["files", "artifacts", "changed", "decisions", "browser"]);
 const SHOW_VALUE_FLAGS = new Set(["view", "thread", "url", "key", "link-thread"]);
 
 /**
  * Parse `agents-cli show` arguments:
  *   agents-cli show <path> [--thread <id>]
- *   agents-cli show --view <files|artifacts|changed|decisions> [--thread <id>]
+ *   agents-cli show --view <files|artifacts|changed|decisions|browser> [--thread <id>]
  *
  * Requires STRANGER_AGENTS_URL and STRANGER_AGENTS_API_KEY (or --url / --key),
  * matching other agents-cli commands; without --thread, targets `current` and
@@ -612,7 +612,7 @@ function parseShowArgs(argv) {
     return { error: "Pass either a file <path> or --view <view>, not both." };
   }
   if (!flags.view && pos.length === 0) {
-    return { error: "Usage: agents-cli show <path> | --view <files|artifacts|changed|decisions> [--thread <id>]" };
+    return { error: "Usage: agents-cli show <path> | --view <files|artifacts|changed|decisions|browser> [--thread <id>]" };
   }
   if (pos.length > 1) {
     return { error: "Too many positional arguments. Usage: agents-cli show <path> [--thread <id>]" };
@@ -621,7 +621,7 @@ function parseShowArgs(argv) {
   const threadId = flags.thread || "current";
   if (flags.view) {
     if (!SHOW_VIEWS.has(flags.view)) {
-      return { error: `Invalid view "${flags.view}". Expected one of: files, artifacts, changed, decisions.` };
+      return { error: `Invalid view "${flags.view}". Expected one of: files, artifacts, changed, decisions, browser.` };
     }
     return { threadId, body: { action: "show_view", view: flags.view } };
   }
@@ -709,7 +709,7 @@ Drive (Google Drive via AGENTS_GOOGLE_API in workspace sessions):
 
 Show (3rd-column workspace UI control; requires STRANGER_AGENTS_URL + STRANGER_AGENTS_API_KEY):
   show <path> [--thread <id>]                   Open a workspace file in the chat's 3rd column
-  show --view <files|artifacts|changed|decisions> [--thread <id>]
+  show --view <files|artifacts|changed|decisions|browser> [--thread <id>]
                                                 Switch the chat's 3rd-column workspace panel view
 
   Without --thread, targets the current session chat via STRANGER_AGENTS_THREAD_ID

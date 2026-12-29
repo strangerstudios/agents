@@ -580,6 +580,35 @@ test("VoiceDebugPanel renders empty state, pausedAway banner, Standby pill, verd
     await act(async () => { copyBtn.click(); });
     await flushTicks(2);
     assert.match(copiedClipboardText, /private squad callout on ridge/);
+
+    // 5. Layout regression guard: root clips horizontal overflow, Section 3 never compresses/overlaps Section 4,
+    // and Turn Verdicts header + meter readout wrap cleanly on narrow panes.
+    const rootEl = m.container.firstElementChild as HTMLElement | null;
+    assert.ok(rootEl, "expected VoiceDebugPanel root element");
+    assert.equal(rootEl.classList.contains("min-w-0"), true, "root must have min-w-0");
+    assert.equal(rootEl.classList.contains("overflow-x-hidden"), true, "root must have overflow-x-hidden");
+    assert.equal(rootEl.classList.contains("overflow-y-auto"), true, "root must have overflow-y-auto");
+
+    const verdictsSection = m.container.querySelector('[data-voice-debug-section="verdicts"]') as HTMLElement | null;
+    assert.ok(verdictsSection, "expected Turn Verdicts section");
+    assert.equal(verdictsSection.classList.contains("shrink-0"), true, "Section 3 must be shrink-0");
+    assert.equal(verdictsSection.classList.contains("min-w-0"), true, "Section 3 must have min-w-0");
+    assert.equal(verdictsSection.classList.contains("flex-1"), false, "Section 3 must NOT have flex-1 overlap trap");
+    assert.equal(verdictsSection.classList.contains("min-h-0"), false, "Section 3 must NOT have min-h-0 overlap trap");
+
+    const verdictsHeader = verdictsSection.firstElementChild as HTMLElement | null;
+    assert.ok(verdictsHeader, "expected Turn Verdicts header row");
+    assert.equal(verdictsHeader.classList.contains("flex-wrap"), true, "Turn Verdicts header must wrap on narrow panes");
+
+    const verdictsList = verdictsSection.querySelector("ul");
+    assert.ok(verdictsList, "expected Turn Verdicts list");
+    assert.equal(verdictsList.classList.contains("overflow-y-auto"), true, "Verdict list should scroll cleanly");
+
+    const readoutEl = [...m.container.querySelectorAll("span")].find((s) =>
+      (s.textContent || "").includes("floor "),
+    );
+    assert.ok(readoutEl, "expected audio meter readout");
+    assert.equal(readoutEl.classList.contains("truncate"), false, "Meter readout must wrap instead of clipping right edge");
   } finally {
     await m.unmount();
   }

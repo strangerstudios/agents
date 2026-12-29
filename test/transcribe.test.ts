@@ -4,8 +4,15 @@ import assert from "node:assert/strict";
 import type * as TranscribeModule from "../lib/transcribe";
 import type * as DictationModule from "../lib/dictation";
 
-const { DICTATION_MAX_BYTES, DEFAULT_TRANSCRIBE_MODEL, TranscribeError, dictationFileName, transcribeClip }: typeof TranscribeModule =
-  await import("../lib/transcribe" + ".ts");
+const {
+  DICTATION_MAX_BYTES,
+  DEFAULT_TRANSCRIBE_MODEL,
+  MAX_TRANSCRIBE_PROMPT_CHARS,
+  TranscribeError,
+  dictationFileName,
+  sanitizeTranscribePrompt,
+  transcribeClip,
+}: typeof TranscribeModule = await import("../lib/transcribe" + ".ts");
 const { insertTranscript, pickRecorderMimeType, formatElapsed, composerActionMode }: typeof DictationModule = await import("../lib/dictation" + ".ts");
 
 type Captured = { url: string; init: RequestInit };
@@ -55,6 +62,43 @@ test("honors a configured model", async () => {
   const form = captured[0].init.body as FormData;
   assert.equal(form.get("model"), "custom-model");
   assert.equal((form.get("file") as File).name, "dictation.mp4");
+  assert.equal(form.get("prompt"), null);
+});
+
+test("sanitizeTranscribePrompt strips control chars, collapses whitespace, caps at 80 chars, and returns undefined when empty", () => {
+  assert.equal(MAX_TRANSCRIBE_PROMPT_CHARS, 80);
+  assert.equal(sanitizeTranscribePrompt(undefined), undefined);
+  assert.equal(sanitizeTranscribePrompt(null), undefined);
+  assert.equal(sanitizeTranscribePrompt(123), undefined);
+  assert.equal(sanitizeTranscribePrompt(""), undefined);
+  assert.equal(sanitizeTranscribePrompt("   \n\t\r  "), undefined);
+  assert.equal(sanitizeTranscribePrompt("\u0000\u0007\u001b\u007f"), undefined);
+  assert.equal(sanitizeTranscribePrompt("  Flint  "), "Flint");
+  assert.equal(sanitizeTranscribePrompt("Hey\u0000  Flint\n\tnow\u001b!"), "Hey Flint now!");
+  const longPrompt = `Flint ${"a".repeat(120)}`;
+  const sanitized = sanitizeTranscribePrompt(longPrompt);
+  assert.ok(sanitized);
+  assert.equal(sanitized.length, 80);
+  assert.equal(sanitized, `Flint ${"a".repeat(74)}`);
+});
+
+test("transcribeClip appends sanitized prompt to FormData when provided and omits when empty", async () => {
+  const captured: Captured[] = [];
+  await transcribeClip(clip("audio/wav"), {
+    apiKey: "k",
+    prompt: "  Flint\u0000  ",
+    fetchImpl: fakeFetch(Response.json({ text: "Okay, Flint." }), captured),
+  });
+  const formWithPrompt = captured[0].init.body as FormData;
+  assert.equal(formWithPrompt.get("prompt"), "Flint");
+
+  await transcribeClip(clip("audio/wav"), {
+    apiKey: "k",
+    prompt: "   \u0007\n  ",
+    fetchImpl: fakeFetch(Response.json({ text: "hi" }), captured),
+  });
+  const formWithoutPrompt = captured[1].init.body as FormData;
+  assert.equal(formWithoutPrompt.get("prompt"), null);
 });
 
 test("rejects before calling OpenAI when the request can't succeed", async () => {

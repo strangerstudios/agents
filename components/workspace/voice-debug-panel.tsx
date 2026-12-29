@@ -421,11 +421,11 @@ function VoiceDebugPanelInner({
   const peerTone = peerStatusTone(snap.peerStatus);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3 text-xs" style={{ color: "var(--fg-text)" }}>
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2.5 overflow-x-hidden overflow-y-auto p-3 text-xs" style={{ color: "var(--fg-text)" }}>
       {/* 1. Status & Cost Pills Header */}
       {snap.pausedAway && (
         <div
-          className="rounded-md border px-2.5 py-1.5 text-[11px] font-medium"
+          className="shrink-0 min-w-0 rounded-md border px-2.5 py-1.5 text-[11px] font-medium"
           role="status"
           style={{
             borderColor: "rgba(245, 158, 11, 0.4)",
@@ -439,7 +439,7 @@ function VoiceDebugPanelInner({
 
       {isOff && (
         <div
-          className="rounded-md border px-2.5 py-2 text-[11px]"
+          className="shrink-0 min-w-0 rounded-md border px-2.5 py-2 text-[11px]"
           style={{
             borderColor: "var(--fg-elevated-border)",
             background: "var(--fg-elevated)",
@@ -450,7 +450,7 @@ function VoiceDebugPanelInner({
         </div>
       )}
 
-      <div aria-label="Voice status" className="flex flex-wrap items-center gap-1.5">
+      <div aria-label="Voice status" className="flex shrink-0 min-w-0 flex-wrap items-center gap-1.5">
         <span
           className="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
           style={{ background: "var(--fg-accent-subtle-bg)", color: "var(--fg-accent)" }}
@@ -515,10 +515,10 @@ function VoiceDebugPanelInner({
 
       {/* 2. Live Audio & VAD Meter */}
       <div
-        className="flex flex-col gap-1 rounded-md border p-2"
+        className="flex shrink-0 min-w-0 flex-col gap-1 rounded-md border p-2"
         style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-elevated)" }}
       >
-        <div className="flex items-center justify-between gap-2 text-[10px]">
+        <div className="flex min-w-0 items-center justify-between gap-2 text-[10px]">
           <span className="font-semibold uppercase tracking-wider" style={{ color: "var(--fg-text-muted)" }}>
             Audio &amp; VAD Meter
           </span>
@@ -533,12 +533,12 @@ function VoiceDebugPanelInner({
         <canvas
           ref={canvasRef}
           aria-label="Live audio and VAD meter"
-          className="h-16 w-full rounded"
+          className="block h-16 w-full max-w-full rounded"
           height={64}
           width={320}
         />
-        <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
-          <span className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
+          <span className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1">
               <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "#22c55e" }} />
               Mic
@@ -559,29 +559,29 @@ function VoiceDebugPanelInner({
               </span>
             )}
           </span>
-          <span ref={readoutRef} className="truncate font-mono text-[10px]">
+          <span ref={readoutRef} className="min-w-0 max-w-full break-words font-mono text-[10px] leading-tight">
             in 0.000 · out 0.000 · floor 0.000
           </span>
         </div>
       </div>
 
       {/* 3. Turn Verdict & Latency Feed */}
-      <div className="flex min-h-0 flex-1 flex-col gap-1.5">
-        <div className="flex items-center justify-between gap-2">
+      <div className="flex shrink-0 min-w-0 flex-col gap-1.5" data-voice-debug-section="verdicts">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
           <span className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: "var(--fg-text-muted)" }}>
             Turn Verdicts
           </span>
-          <span className="text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
+          <span className="min-w-0 text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
             {snap.acceptedTurns} ok · {snap.droppedTurns} drop · {snap.wakeMatches} wake · {snap.toolCalls} tool
           </span>
         </div>
 
         {latestLatency && (
           <div
-            className="flex items-center justify-between rounded px-2 py-1 text-[10px] tabular-nums"
+            className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 rounded px-2 py-1 text-[10px] tabular-nums"
             style={{ background: "var(--fg-elevated)", color: "var(--fg-text-muted)" }}
           >
-            <span>
+            <span className="min-w-0">
               Latest: <strong style={{ color: "var(--fg-text)" }}>{latestLatency.label}</strong>{" "}
               ({latestLatency.latencyMs}ms)
             </span>
@@ -597,16 +597,16 @@ function VoiceDebugPanelInner({
             No turn verdicts yet.
           </div>
         ) : (
-          <ul className="flex flex-col gap-1">
+          <ul className="flex max-h-60 min-w-0 flex-col gap-1 overflow-y-auto">
             {verdictEvents.map((ev) => {
               const badge = verdictBadge(ev);
               return (
                 <li
                   key={ev.id}
-                  className="flex flex-col gap-0.5 rounded-md border px-2 py-1.5"
+                  className="flex shrink-0 min-w-0 flex-col gap-0.5 rounded-md border px-2 py-1.5"
                   style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-elevated)" }}
                 >
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex min-w-0 items-center gap-1.5">
                     <span
                       className="shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wide"
                       style={{ background: badge.bg, color: badge.color }}
@@ -632,12 +632,12 @@ function VoiceDebugPanelInner({
                     )}
                   </div>
                   {ev.text && (
-                    <div className="truncate text-[11px]" style={{ color: "var(--fg-text-muted)" }}>
+                    <div className="min-w-0 truncate text-[11px]" style={{ color: "var(--fg-text-muted)" }}>
                       &ldquo;{ev.text}&rdquo;
                     </div>
                   )}
                   {ev.detail && (
-                    <div className="truncate text-[10px]" style={{ color: "var(--fg-text-dim)" }}>
+                    <div className="min-w-0 truncate text-[10px]" style={{ color: "var(--fg-text-dim)" }}>
                       {ev.detail}
                     </div>
                   )}
@@ -650,7 +650,7 @@ function VoiceDebugPanelInner({
 
       {/* 4. Collapsible Event Log + Controls */}
       <div
-        className="flex flex-col gap-2 border-t pt-2"
+        className="flex shrink-0 min-w-0 flex-col gap-2 border-t pt-2"
         style={{ borderColor: "var(--fg-elevated-border)" }}
       >
         <div className="flex flex-wrap items-center gap-1.5">
@@ -672,29 +672,29 @@ function VoiceDebugPanelInner({
           </button>
         </div>
 
-        <label className="flex cursor-pointer items-center gap-1.5 text-[10px]" style={{ color: "var(--fg-text-dim)" }}>
+        <label className="flex min-w-0 cursor-pointer items-center gap-1.5 text-[10px]" style={{ color: "var(--fg-text-dim)" }}>
           <input
             checked={includeRedactedChatter}
-            className="h-3 w-3 rounded"
+            className="h-3 w-3 shrink-0 rounded"
             onChange={(e) => setIncludeRedactedChatter(e.target.checked)}
             type="checkbox"
           />
-          <span>Include unredacted standby chatter in export</span>
+          <span className="min-w-0">Include unredacted standby chatter in export</span>
         </label>
 
-        <details className="rounded-md border" style={{ borderColor: "var(--fg-elevated-border)" }}>
+        <details className="min-w-0 rounded-md border" style={{ borderColor: "var(--fg-elevated-border)" }}>
           <summary
             className="cursor-pointer select-none px-2 py-1.5 text-[10px] font-semibold uppercase tracking-wider"
             style={{ color: "var(--fg-text-muted)" }}
           >
             Event Log ({reverseEvents.length})
           </summary>
-          <div className="max-h-48 overflow-y-auto border-t px-2 py-1 font-mono text-[10px]" style={{ borderColor: "var(--fg-elevated-border)" }}>
+          <div className="max-h-48 min-w-0 overflow-x-hidden overflow-y-auto border-t px-2 py-1 font-mono text-[10px]" style={{ borderColor: "var(--fg-elevated-border)" }}>
             {reverseEvents.length === 0 ? (
               <div className="py-1" style={{ color: "var(--fg-text-dim)" }}>No events recorded.</div>
             ) : (
               reverseEvents.map((ev) => (
-                <div key={ev.id} className="flex items-baseline gap-1.5 py-0.5 leading-tight">
+                <div key={ev.id} className="flex min-w-0 items-baseline gap-1.5 py-0.5 leading-tight">
                   <span className="shrink-0 tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
                     {formatClockTime(ev.ts)}
                   </span>

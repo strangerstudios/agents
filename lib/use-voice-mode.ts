@@ -548,6 +548,7 @@ export function useVoiceMode({
 
   const transcribeWavBlob = useCallback(async (clip: Blob, signal: AbortSignal): Promise<string> => {
     const fileName = clip.type.includes("wav") ? "voice.wav" : "voice";
+    const wakePrompt = isAmbientGatingActive() ? getActiveAmbientWakePhrase() : null;
     let lastErr: Error | null = null;
 
     // One bounded retry on transient 5xx/429/408 or network errors before surfacing failure.
@@ -559,6 +560,9 @@ export function useVoiceMode({
       try {
         const form = new FormData();
         form.append("file", clip, fileName);
+        if (wakePrompt) {
+          form.append("prompt", wakePrompt);
+        }
         const res = await fetch("/api/transcribe", {
           method: "POST",
           body: form,
@@ -582,7 +586,7 @@ export function useVoiceMode({
     }
 
     throw lastErr ?? new Error("Transcription failed.");
-  }, []);
+  }, [getActiveAmbientWakePhrase, isAmbientGatingActive]);
 
   const getOrCreateStreamingAdapter = useCallback((): StreamingSttAdapter => {
     if (streamingAdapterRef.current) return streamingAdapterRef.current;
@@ -1179,9 +1183,23 @@ export function useVoiceMode({
         initialUserText: wake.bareWake ? undefined : wake.strippedText,
         wakeClipSeq: clipSeq,
       });
-    } catch {
+    } catch (err) {
       dictateSpeechStoppedPerfRef.current = null;
-      // Ignore transient/aborted standby transcription errors silently without breaking standby.
+      const isAbort =
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof Error && err.name === "AbortError");
+      if (!isAbort) {
+        const msg = err instanceof Error ? err.message : String(err || "Transcription failed");
+        debugBus.emit({
+          kind: "standby",
+          code: "standby_error",
+          label: "Standby transcribe error",
+          detail: msg.slice(0, 80),
+          turnId,
+        });
+      }
+      // Ignore transient/aborted standby transcription errors without breaking standby.
     } finally {
       ambientLiveStandbyControllersRef.current.delete(controller);
     }

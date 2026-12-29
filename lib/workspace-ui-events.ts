@@ -7,7 +7,7 @@
  * Single-process by design, matching lib/inbox-events.ts.
  */
 
-export const WORKSPACE_UI_VIEWS = ["files", "artifacts", "changed", "decisions"] as const;
+export const WORKSPACE_UI_VIEWS = ["files", "artifacts", "changed", "decisions", "browser"] as const;
 export type WorkspaceUiView = (typeof WORKSPACE_UI_VIEWS)[number];
 export type WorkspaceUiActionSource = "api" | "chat" | "voice";
 

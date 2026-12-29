@@ -22,6 +22,7 @@ import {
   type VoiceLiveMinutesLimiter,
   type VoiceUserRateLimiter,
 } from "./voice-rate-limit";
+import { WORKSPACE_UI_VIEWS } from "./workspace-ui-events";
 
 export { resolveLiveTurnDetection, type LiveTurnDetectionConfig };
 
@@ -359,7 +360,7 @@ export function buildLiveSessionTools(
       type: "function",
       name: "show_in_workspace",
       description:
-        "Open a file or switch the workspace panel view (files, artifacts, changed, decisions) on the user's screen in this chat thread.",
+        "Open a file or switch the workspace panel view (files, artifacts, changed, decisions, browser) on the user's screen in this chat thread.",
       parameters: {
         type: "object",
         properties: {
@@ -375,7 +376,7 @@ export function buildLiveSessionTools(
           },
           view: {
             type: "string",
-            enum: ["files", "artifacts", "changed", "decisions"],
+            enum: [...WORKSPACE_UI_VIEWS],
             description: "Workspace panel view when action is show_view.",
           },
         },
@@ -479,7 +480,7 @@ export function buildLiveSessionInstructions(ctx: LiveSessionContext = {}): stri
 
   if (ctx.hasWorkspaceFiles) {
     ruleLines.push(
-      "- Use show_in_workspace to open a workspace file (action: 'open_file', path) or switch the workspace panel view (action: 'show_view', view: 'files' | 'artifacts' | 'changed' | 'decisions') on screen when asked to show a file or panel view.",
+      "- Use show_in_workspace to open a workspace file (action: 'open_file', path) or switch the workspace panel view (action: 'show_view', view: 'files' | 'artifacts' | 'changed' | 'decisions' | 'browser') on screen when asked to show a file or panel view.",
     );
   }
 

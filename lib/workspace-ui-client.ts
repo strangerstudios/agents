@@ -48,6 +48,7 @@ export type WorkspaceUiClientState = {
   wsHasPanel: boolean;
   wsCanFiles: boolean;
   decisionsViewOn: boolean;
+  browserViewOn?: boolean;
   centerView: string;
   contextEditOpen: boolean;
   skillEditOpen: boolean;
@@ -77,6 +78,7 @@ const VIEW_LABELS: Record<WorkspaceUiView, string> = {
   artifacts: "Artifacts",
   changed: "Changed",
   decisions: "Decisions",
+  browser: "Browser",
 };
 
 /**
@@ -120,6 +122,11 @@ export function decideWorkspaceUiAction(
       target = { kind: "show_view", view: state.wsCanFiles ? "files" : "artifacts" };
     } else if (ev.view === "changed") {
       target = { kind: "show_view", view: "changed" };
+    } else if (ev.view === "browser") {
+      if (!state.browserViewOn) {
+        return { kind: "ignore", reason: "browser_unavailable" };
+      }
+      target = { kind: "show_view", view: "browser" };
     } else {
       return { kind: "ignore", reason: "invalid_view" };
     }

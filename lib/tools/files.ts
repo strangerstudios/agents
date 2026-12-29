@@ -193,7 +193,7 @@ export function createFileTools(opts: FileToolsOpts = {}) {
       }),
       show_in_workspace: tool({
         description:
-          "Open a workspace file or switch the 3rd-column workspace panel view (files, artifacts, changed, decisions) in the user's browser for this chat.",
+          "Open a workspace file or switch the 3rd-column workspace panel view (files, artifacts, changed, decisions, browser) in the user's browser for this chat.",
         inputSchema: z.object({
           action: z.enum(["open_file", "show_view"]).describe("Whether to open a file or switch to a workspace panel view"),
           path: z
