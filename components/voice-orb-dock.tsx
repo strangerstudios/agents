@@ -10,16 +10,24 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import { Icons } from "./nav/icons";
 import type { ComposerVoice, VoiceState } from "@/lib/use-voice-mode";
 import {
+  ALLOWED_VOICE_OVERRIDES,
+  ALLOWED_VOICE_SPEECH_RATES,
   AMBIENT_WAKE_WORD_MAX_CHARS,
+  clampVoiceOutputVolume,
+  clampVoiceSpeechRate,
+  DEFAULT_VOICE_PREFS,
   getAmbientWakeDisplayName,
   isAmbientAgentNameSupported,
   isCustomAmbientWakeWordInvalid,
   resolveAmbientWakePhrase,
   shouldHandleAmbientWakeHotkey,
+  shouldHandleVoiceMuteHotkey,
+  VOICE_CUSTOM_STYLE_NOTE_MAX_CHARS,
   type VoiceCadence,
   type VoiceDictateEngine,
   type VoiceLiveSensitivity,
   type VoiceResponseStyle,
+  type VoiceTonePreset,
 } from "@/lib/voice";
 
 const micOnIcon = (
@@ -90,6 +98,18 @@ const RESPONSE_STYLE_OPTIONS: ReadonlyArray<{ id: VoiceResponseStyle; label: str
   { id: "conversational", label: "Conversational" },
   { id: "direct", label: "Direct" },
 ];
+
+const TONE_PRESET_OPTIONS: ReadonlyArray<{ id: VoiceTonePreset; label: string }> = [
+  { id: "default", label: "Default" },
+  { id: "concise", label: "Concise" },
+  { id: "direct", label: "Direct" },
+  { id: "conversational", label: "Conversational" },
+  { id: "detailed", label: "Detailed" },
+];
+
+function formatVoiceLabel(voiceId: string): string {
+  return voiceId ? voiceId[0].toUpperCase() + voiceId.slice(1) : "";
+}
 
 function sampleLevel(analyser: AnalyserNode | null, buf: Uint8Array<ArrayBuffer> | null): { level: number; buf: Uint8Array<ArrayBuffer> | null } {
   if (!analyser) return { level: 0, buf };
@@ -310,16 +330,33 @@ function VoiceOrbDockActive({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [wakeWordDraft, setWakeWordDraft] = useState(() => voice.prefs.ambientWakeWord ?? "");
   const [wakeWordFocused, setWakeWordFocused] = useState(false);
+  const [styleNoteDraft, setStyleNoteDraft] = useState(() => voice.prefs.customStyleNote ?? "");
+  const [styleNoteFocused, setStyleNoteFocused] = useState(false);
   const wakeWordDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const styleNoteDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const draftScrollRef = useRef<HTMLDivElement | null>(null);
+  const settingsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const settingsDialogRef = useRef<HTMLDivElement | null>(null);
+  const restoreFocusOnCloseRef = useRef(false);
+  const prevSettingsOpenRef = useRef(false);
   const popoverVisible = settingsOpen;
   const displayedWakeWord = wakeWordFocused ? wakeWordDraft : (voice.prefs.ambientWakeWord ?? "");
+  const displayedStyleNote = styleNoteFocused ? styleNoteDraft : (voice.prefs.customStyleNote ?? "");
+
+  const closeSettings = (restoreFocus: boolean) => {
+    restoreFocusOnCloseRef.current = restoreFocus;
+    setSettingsOpen(false);
+  };
 
   useEffect(() => () => {
     if (wakeWordDebounceRef.current !== null) {
       clearTimeout(wakeWordDebounceRef.current);
       wakeWordDebounceRef.current = null;
+    }
+    if (styleNoteDebounceRef.current !== null) {
+      clearTimeout(styleNoteDebounceRef.current);
+      styleNoteDebounceRef.current = null;
     }
   }, []);
 
@@ -335,22 +372,52 @@ function VoiceOrbDockActive({
     }
   };
 
+  const commitStyleNote = (raw: string) => {
+    if (styleNoteDebounceRef.current !== null) {
+      clearTimeout(styleNoteDebounceRef.current);
+      styleNoteDebounceRef.current = null;
+    }
+    const trimmed = raw.trim().slice(0, VOICE_CUSTOM_STYLE_NOTE_MAX_CHARS);
+    setStyleNoteDraft(trimmed);
+    if (trimmed !== (voice.prefs.customStyleNote ?? "")) {
+      voice.updatePrefs({ customStyleNote: trimmed });
+    }
+  };
+
   useEffect(() => {
     const el = draftScrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [voice.draftText, voice.interimText, voice.transcribingDraft]);
 
+  // Manage settings popover open/close focus restoration cleanly.
+  useEffect(() => {
+    const wasOpen = prevSettingsOpenRef.current;
+    prevSettingsOpenRef.current = popoverVisible;
+    if (!wasOpen && popoverVisible) {
+      const dialog = settingsDialogRef.current;
+      if (dialog) {
+        const firstFocusable = dialog.querySelector<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        (firstFocusable ?? dialog).focus();
+      }
+    } else if (wasOpen && !popoverVisible && restoreFocusOnCloseRef.current) {
+      restoreFocusOnCloseRef.current = false;
+      settingsTriggerRef.current?.focus();
+    }
+  }, [popoverVisible]);
+
   useEffect(() => {
     if (!popoverVisible) return;
     const onPointerDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setSettingsOpen(false);
+        closeSettings(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
-        setSettingsOpen(false);
+        closeSettings(true);
       }
     };
     document.addEventListener("mousedown", onPointerDown);
@@ -374,13 +441,26 @@ function VoiceOrbDockActive({
   const ambientStandby = Boolean(ambientGatingActive && voice.ambientStandby);
   const ambientFollowUpRemainingSec = ambientGatingActive ? (voice.ambientFollowUpRemainingSec ?? 0) : 0;
 
-  // Optional Alt+Shift+V hotkey toggles wake/standby when the browser window is focused (never grabs inputs or dialogs).
+  // Global keyboard shortcuts when browser is focused (never grabs inputs or dialogs):
+  // - Alt+Shift+V: immediately stop active speech (bargeIn), or toggle ambient wake/standby when idle.
+  // - Alt+Shift+M: toggle microphone mute.
   useEffect(() => {
-    if (!ambientGatingActive || voice.muted) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!shouldHandleAmbientWakeHotkey(e, typeof document !== "undefined" ? document.activeElement : null)) {
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      if (shouldHandleVoiceMuteHotkey(e, activeEl)) {
+        e.preventDefault();
+        voice.toggleMute();
         return;
       }
+      if (!shouldHandleAmbientWakeHotkey(e, activeEl)) {
+        return;
+      }
+      if (voice.state === "speaking") {
+        e.preventDefault();
+        voice.bargeIn();
+        return;
+      }
+      if (!ambientGatingActive || voice.muted) return;
       e.preventDefault();
       if (voice.ambientStandby) {
         voice.wakeAmbient();
@@ -391,6 +471,94 @@ function VoiceOrbDockActive({
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [ambientGatingActive, voice]);
+
+  // Discrete screen-reader status announcement (updates live-region DOM node directly, never announces streaming deltas).
+  const srLiveRef = useRef<HTMLDivElement | null>(null);
+  const prevSrRef = useRef<{
+    state: VoiceState;
+    muted: boolean;
+    ambientStandby: boolean;
+    liveConnected: boolean;
+    pendingDecisionId: string | null;
+    toast: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    const current = {
+      state: voice.state,
+      muted: voice.muted,
+      ambientStandby,
+      liveConnected: Boolean(voice.liveConnected),
+      pendingDecisionId: voice.pendingDecision?.decisionId ?? null,
+      toast: voice.voiceToast ?? null,
+    };
+    const prev = prevSrRef.current;
+    prevSrRef.current = current;
+    if (!prev || !srLiveRef.current) return;
+
+    let announcement = "";
+    if (current.toast && current.toast !== prev.toast) {
+      announcement = current.toast;
+    } else if (current.muted !== prev.muted) {
+      announcement = current.muted ? "Mic muted" : "Mic unmuted";
+    } else if (current.pendingDecisionId && current.pendingDecisionId !== prev.pendingDecisionId) {
+      announcement = "Decision confirmation waiting";
+    } else if (current.liveConnected && !prev.liveConnected) {
+      announcement = "Live voice connected";
+    } else if (current.ambientStandby !== prev.ambientStandby) {
+      announcement = current.ambientStandby ? `Standing by — say ${wakeDisplayName}` : "Voice listening";
+    } else if (current.state !== prev.state) {
+      if (prev.state === "speaking" && current.state === "listening") {
+        announcement = "Stopped speaking";
+      } else if (current.state === "listening") {
+        announcement = "Voice listening";
+      } else if (current.state === "blocked") {
+        announcement = "Waiting for your choice";
+      }
+    }
+    if (announcement) {
+      srLiveRef.current.textContent = announcement;
+    }
+  }, [voice.state, voice.muted, ambientStandby, voice.liveConnected, voice.pendingDecision?.decisionId, voice.voiceToast, wakeDisplayName]);
+
+  const effectiveSpeechRate = clampVoiceSpeechRate(voice.prefs.speechRate ?? 1.0);
+  const effectiveVolume = clampVoiceOutputVolume(voice.prefs.outputVolume ?? 1.0);
+  const effectiveTone: VoiceTonePreset = voice.prefs.tonePreset ?? "default";
+  const effectiveVoiceOverride = voice.prefs.voiceOverride ?? null;
+  const effectiveStyleNote = voice.prefs.customStyleNote ?? "";
+  const hasOutputOverrides =
+    effectiveVoiceOverride !== null ||
+    effectiveSpeechRate !== 1.0 ||
+    effectiveTone !== "default" ||
+    effectiveVolume < 1.0 ||
+    effectiveStyleNote.length > 0;
+  const outputOverrideParts: string[] = [];
+  if (effectiveVoiceOverride) outputOverrideParts.push(formatVoiceLabel(effectiveVoiceOverride));
+  if (effectiveSpeechRate !== 1.0) outputOverrideParts.push(`${effectiveSpeechRate}×`);
+  if (effectiveTone !== "default") {
+    const toneOpt = TONE_PRESET_OPTIONS.find((t) => t.id === effectiveTone);
+    if (toneOpt) outputOverrideParts.push(toneOpt.label);
+  }
+  if (effectiveVolume < 1.0) outputOverrideParts.push(`${Math.round(effectiveVolume * 100)}%`);
+  const outputOverrideChipLabel = outputOverrideParts.join(" · ") || (effectiveStyleNote ? "Custom style" : "");
+  const liveVoiceNeedsReconnect =
+    isLive &&
+    Boolean(voice.liveConnected) &&
+    effectiveVoiceOverride !== null &&
+    Boolean(voice.liveVoice) &&
+    effectiveVoiceOverride !== voice.liveVoice;
+
+  const resetVoiceOutputDefaults = () => {
+    setStyleNoteFocused(false);
+    setStyleNoteDraft("");
+    voice.updatePrefs({
+      voiceOverride: DEFAULT_VOICE_PREFS.voiceOverride,
+      speechRate: DEFAULT_VOICE_PREFS.speechRate,
+      tonePreset: DEFAULT_VOICE_PREFS.tonePreset,
+      customStyleNote: DEFAULT_VOICE_PREFS.customStyleNote,
+      outputVolume: DEFAULT_VOICE_PREFS.outputVolume,
+    });
+  };
 
   const hasDraft = !isLive && voice.draftText.length > 0;
   const interimText = !isLive ? (voice.interimText || "") : "";
@@ -457,15 +625,18 @@ function VoiceOrbDockActive({
 
   return (
     <div ref={rootRef} className="relative mx-auto mb-2 max-w-3xl">
+      <div ref={srLiveRef} aria-atomic="true" aria-live="polite" className="sr-only" />
       {popoverVisible && (
         <div
+          ref={settingsDialogRef}
           aria-label="Voice settings"
-          className="absolute bottom-full right-0 z-30 mb-2 max-h-[70vh] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-2xl border p-3.5 shadow-lg"
+          className="absolute bottom-full right-0 z-30 mb-2 max-h-[70vh] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-2xl border p-3.5 shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
           role="dialog"
           style={{
             background: "var(--fg-panel)",
             borderColor: "var(--fg-panel-border)",
           }}
+          tabIndex={-1}
         >
           <div className="mb-2.5 flex items-center justify-between gap-2">
             <span className="text-xs font-semibold tracking-wide" style={{ color: "var(--fg-text)" }}>
@@ -473,8 +644,8 @@ function VoiceOrbDockActive({
             </span>
             <button
               aria-label="Close voice settings"
-              className="rounded-full p-1 transition hover:opacity-75"
-              onClick={() => setSettingsOpen(false)}
+              className="rounded-full p-1 transition hover:opacity-75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+              onClick={() => closeSettings(true)}
               style={{ color: "var(--fg-text-muted)" }}
               type="button"
             >
@@ -756,6 +927,221 @@ function VoiceOrbDockActive({
             )}
 
             <div
+              className="rounded-xl border px-2.5 py-2.5"
+              style={{
+                background: "var(--fg-elevated)",
+                borderColor: "var(--fg-panel-border)",
+              }}
+            >
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold" style={{ color: "var(--fg-text)" }}>
+                  Voice output
+                </span>
+                {hasOutputOverrides && (
+                  <button
+                    aria-label="Reset voice output defaults"
+                    className="text-[10px] font-medium underline-offset-2 transition hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                    onClick={resetVoiceOutputDefaults}
+                    style={{ color: "var(--fg-accent)" }}
+                    type="button"
+                  >
+                    Reset defaults
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-2.5">
+                <div>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <label
+                      className="text-[10px] font-medium"
+                      htmlFor="fg-voice-output-voice"
+                      style={{ color: "var(--fg-text-muted)" }}
+                    >
+                      Voice
+                    </label>
+                    {liveVoiceNeedsReconnect && (
+                      <button
+                        className="text-[10px] font-medium underline-offset-2 transition hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                        onClick={() => { void voice.reconnectLive?.(); }}
+                        style={{ color: "var(--fg-accent)" }}
+                        type="button"
+                      >
+                        Reconnect to apply
+                      </button>
+                    )}
+                  </div>
+                  <select
+                    aria-label="Voice"
+                    className="w-full rounded-lg border px-2 py-1 text-xs transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                    id="fg-voice-output-voice"
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      voice.updatePrefs({ voiceOverride: val ? val : null });
+                    }}
+                    style={{
+                      background: "var(--fg-panel)",
+                      borderColor: "var(--fg-panel-border)",
+                      color: "var(--fg-text)",
+                    }}
+                    value={effectiveVoiceOverride ?? ""}
+                  >
+                    <option value="">
+                      Auto{voice.liveVoice ? ` (${formatVoiceLabel(voice.liveVoice)})` : " (agent default)"}
+                    </option>
+                    {ALLOWED_VOICE_OVERRIDES.map((voiceId) => (
+                      <option key={voiceId} value={voiceId}>
+                        {formatVoiceLabel(voiceId)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-medium" style={{ color: "var(--fg-text-muted)" }}>
+                      Speed
+                    </span>
+                    <span className="font-mono text-[10px]" style={{ color: "var(--fg-text-dim)" }}>
+                      {effectiveSpeechRate}×
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1" role="group" aria-label="Speech speed">
+                    {ALLOWED_VOICE_SPEECH_RATES.map((rate) => {
+                      const selected = effectiveSpeechRate === rate;
+                      return (
+                        <button
+                          key={rate}
+                          aria-pressed={selected}
+                          className="rounded-lg border px-1.5 py-1 text-[11px] font-medium transition hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                          onClick={() => voice.updatePrefs({ speechRate: rate })}
+                          style={
+                            selected
+                              ? { background: "var(--fg-accent)", borderColor: "var(--fg-accent)", color: "var(--fg-accent-text)" }
+                              : { background: "var(--fg-panel)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
+                          }
+                          type="button"
+                        >
+                          {rate}×
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1 text-[10px] font-medium" style={{ color: "var(--fg-text-muted)" }}>
+                    Tone
+                  </div>
+                  <div className="flex flex-wrap gap-1" role="group" aria-label="Voice tone">
+                    {TONE_PRESET_OPTIONS.map((opt) => {
+                      const selected = effectiveTone === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          aria-pressed={selected}
+                          className="rounded-lg border px-2 py-1 text-[11px] font-medium transition hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                          onClick={() => voice.updatePrefs({ tonePreset: opt.id })}
+                          style={
+                            selected
+                              ? { background: "var(--fg-accent)", borderColor: "var(--fg-accent)", color: "var(--fg-accent-text)" }
+                              : { background: "var(--fg-panel)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
+                          }
+                          type="button"
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    className="mb-1 block text-[10px] font-medium"
+                    htmlFor="fg-voice-style-note"
+                    style={{ color: "var(--fg-text-muted)" }}
+                  >
+                    Style note (optional)
+                  </label>
+                  <input
+                    aria-label="Voice style note"
+                    className="w-full rounded-lg border px-2 py-1 text-xs transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                    id="fg-voice-style-note"
+                    maxLength={VOICE_CUSTOM_STYLE_NOTE_MAX_CHARS}
+                    onBlur={() => {
+                      setStyleNoteFocused(false);
+                      commitStyleNote(styleNoteDraft);
+                    }}
+                    onChange={(e) => {
+                      const raw = e.target.value.slice(0, VOICE_CUSTOM_STYLE_NOTE_MAX_CHARS);
+                      setStyleNoteDraft(raw);
+                      if (styleNoteDebounceRef.current !== null) {
+                        clearTimeout(styleNoteDebounceRef.current);
+                      }
+                      styleNoteDebounceRef.current = setTimeout(() => {
+                        styleNoteDebounceRef.current = null;
+                        const trimmed = raw.trim().slice(0, VOICE_CUSTOM_STYLE_NOTE_MAX_CHARS);
+                        if (trimmed !== (voice.prefs.customStyleNote ?? "")) {
+                          voice.updatePrefs({ customStyleNote: trimmed });
+                        }
+                      }, 500);
+                    }}
+                    onFocus={() => {
+                      setStyleNoteDraft(voice.prefs.customStyleNote ?? "");
+                      setStyleNoteFocused(true);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitStyleNote(styleNoteDraft);
+                      }
+                    }}
+                    placeholder="e.g. bottom line first, crisp pacing"
+                    style={{
+                      background: "var(--fg-panel)",
+                      borderColor: "var(--fg-panel-border)",
+                      color: "var(--fg-text)",
+                    }}
+                    type="text"
+                    value={displayedStyleNote}
+                  />
+                </div>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <label
+                      className="text-[10px] font-medium"
+                      htmlFor="fg-voice-output-volume"
+                      style={{ color: "var(--fg-text-muted)" }}
+                    >
+                      Volume
+                    </label>
+                    <span className="font-mono text-[10px]" style={{ color: "var(--fg-text-dim)" }}>
+                      {Math.round(effectiveVolume * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    aria-label="Output volume"
+                    className="w-full accent-[var(--fg-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                    id="fg-voice-output-volume"
+                    max={100}
+                    min={20}
+                    onChange={(e) => {
+                      const pct = Number(e.target.value);
+                      if (Number.isFinite(pct)) {
+                        voice.updatePrefs({ outputVolume: clampVoiceOutputVolume(pct / 100) });
+                      }
+                    }}
+                    step={5}
+                    type="range"
+                    value={Math.round(effectiveVolume * 100)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div
               className="rounded-xl border px-2.5 py-2"
               style={{
                 background: "var(--fg-elevated)",
@@ -828,7 +1214,7 @@ function VoiceOrbDockActive({
                 </div>
                 <input
                   aria-label="Wake word"
-                  className="w-full rounded-lg border px-2 py-1 text-xs outline-none transition focus:border-[var(--fg-accent)]"
+                  className="w-full rounded-lg border px-2 py-1 text-xs transition focus:border-[var(--fg-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
                   id="fg-ambient-wake-word"
                   maxLength={AMBIENT_WAKE_WORD_MAX_CHARS}
                   onBlur={() => {
@@ -884,8 +1270,8 @@ function VoiceOrbDockActive({
                     sleep after 75s idle.
                   </p>
                   <p style={{ color: "var(--fg-text-dim)" }}>
-                    Shortcut: <kbd className="font-mono">Alt+Shift+V</kbd> toggles wake/standby when the browser window is
-                    focused (saying &ldquo;{wakeDisplayName}&rdquo; works hands-free while focused in a game).
+                    Shortcuts: <kbd className="font-mono">Alt+Shift+V</kbd> stops speech or toggles wake/standby;{" "}
+                    <kbd className="font-mono">Alt+Shift+M</kbd> mutes mic.
                   </p>
                   {voice.prefs.ambientMode && voice.prefs.cadence === "manual" && (
                     <p style={{ color: "var(--fg-accent)" }}>
@@ -979,7 +1365,6 @@ function VoiceOrbDockActive({
             </div>
             <div
               ref={draftScrollRef}
-              aria-live="polite"
               className="max-h-24 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed"
               style={{ color: hasDraft ? "var(--fg-text)" : "var(--fg-text-muted)" }}
             >
@@ -1019,7 +1404,7 @@ function VoiceOrbDockActive({
                 </span>
               )}
             </div>
-            <div aria-live="polite" className="max-h-24 space-y-1 overflow-y-auto text-xs leading-relaxed">
+            <div className="max-h-24 space-y-1 overflow-y-auto text-xs leading-relaxed">
               {liveUserText && (
                 <p style={{ color: "var(--fg-text-muted)" }}>
                   <span className="font-semibold" style={{ color: "var(--fg-text-secondary)" }}>You: </span>
@@ -1042,7 +1427,7 @@ function VoiceOrbDockActive({
             className="flex flex-wrap items-center justify-between gap-2.5 border-b px-3.5 py-2.5 md:px-4"
             role="status"
             style={{
-              background: "var(--fg-accent-subtle, var(--fg-elevated))",
+              background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
               borderColor: "var(--fg-accent)",
             }}
           >
@@ -1119,7 +1504,7 @@ function VoiceOrbDockActive({
                 >
                   <button
                     aria-pressed={!isLive}
-                    className="rounded-full px-2 py-0.5 text-[10px] font-semibold leading-none transition"
+                    className="min-h-[26px] rounded-full px-2.5 py-1 text-[11px] font-semibold leading-none transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
                     onClick={() => voice.updatePrefs({ mode: "dictate" })}
                     style={
                       !isLive
@@ -1132,7 +1517,7 @@ function VoiceOrbDockActive({
                   </button>
                   <button
                     aria-pressed={isLive}
-                    className="flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold leading-none transition"
+                    className="flex min-h-[26px] items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold leading-none transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
                     onClick={() => voice.updatePrefs({ mode: "live" })}
                     style={
                       isLive
@@ -1150,6 +1535,35 @@ function VoiceOrbDockActive({
                     <span>Live</span>
                   </button>
                 </div>
+                {hasOutputOverrides && outputOverrideChipLabel && (
+                  <button
+                    aria-label={`Voice output overrides: ${outputOverrideChipLabel}. Open voice settings`}
+                    className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none transition hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                    onClick={() => setSettingsOpen(true)}
+                    style={{
+                      background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
+                      borderColor: "var(--fg-accent)",
+                      color: "var(--fg-accent)",
+                    }}
+                    title="Active voice output overrides — click to adjust"
+                    type="button"
+                  >
+                    {outputOverrideChipLabel}
+                  </button>
+                )}
+                {voice.voiceToast && (
+                  <span
+                    className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold leading-none"
+                    role="status"
+                    style={{
+                      background: "var(--fg-accent)",
+                      borderColor: "var(--fg-accent)",
+                      color: "var(--fg-accent-text)",
+                    }}
+                  >
+                    {voice.voiceToast}
+                  </span>
+                )}
                 {showBatchBadge && (
                   <span
                     className="shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none"
@@ -1181,7 +1595,7 @@ function VoiceOrbDockActive({
                             color: "var(--fg-text-muted)",
                           }
                         : {
-                            background: "var(--fg-accent-subtle, var(--fg-elevated))",
+                            background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
                             borderColor: "var(--fg-accent)",
                             color: "var(--fg-accent)",
                           }
@@ -1195,7 +1609,7 @@ function VoiceOrbDockActive({
                     aria-label={`${voice.ambientPendingUpdatesCount} ${voice.ambientPendingUpdatesCount === 1 ? "update" : "updates"} waiting`}
                     className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none"
                     style={{
-                      background: "var(--fg-accent-subtle, var(--fg-elevated))",
+                      background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
                       borderColor: "var(--fg-accent)",
                       color: "var(--fg-accent)",
                     }}
@@ -1211,7 +1625,7 @@ function VoiceOrbDockActive({
                   {voice.error}
                 </p>
               ) : (
-                <p aria-live="polite" className="mt-0.5 truncate text-xs" style={{ color: "var(--fg-text-muted)" }} title={voice.caption || undefined}>
+                <p className="mt-0.5 truncate text-xs" style={{ color: "var(--fg-text-muted)" }} title={voice.caption || undefined}>
                   {voice.caption || defaultCaption}
                 </p>
               )}
@@ -1251,11 +1665,18 @@ function VoiceOrbDockActive({
               </button>
 
               <button
+                ref={settingsTriggerRef}
                 aria-expanded={popoverVisible}
                 aria-haspopup="dialog"
                 aria-label="Voice settings"
-                className="flex h-9 w-9 items-center justify-center rounded-full border transition hover:opacity-80 sm:h-8 sm:w-8"
-                onClick={() => setSettingsOpen((open) => !open)}
+                className="flex h-9 w-9 items-center justify-center rounded-full border transition hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)] sm:h-8 sm:w-8"
+                onClick={() => {
+                  if (popoverVisible) {
+                    closeSettings(true);
+                  } else {
+                    setSettingsOpen(true);
+                  }
+                }}
                 style={
                   popoverVisible
                     ? { background: "var(--fg-accent)", borderColor: "var(--fg-accent)", color: "var(--fg-accent-text)" }
@@ -1269,9 +1690,9 @@ function VoiceOrbDockActive({
 
               <button
                 aria-label="End voice chat"
-                className="flex h-9 w-9 items-center justify-center rounded-full border transition hover:opacity-80 sm:h-8 sm:w-8"
+                className="flex h-9 w-9 items-center justify-center rounded-full border transition hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)] sm:h-8 sm:w-8"
                 onClick={() => {
-                  setSettingsOpen(false);
+                  closeSettings(false);
                   voice.stop();
                 }}
                 style={{
@@ -1331,7 +1752,7 @@ function VoiceOrbDockActive({
                   onClick={voice.draftPaused ? voice.resumeRamble : voice.pauseRamble}
                   style={
                     voice.draftPaused
-                      ? { background: "var(--fg-accent-subtle, var(--fg-elevated))", borderColor: "var(--fg-accent)", color: "var(--fg-text)" }
+                      ? { background: "var(--fg-accent-subtle-bg, var(--fg-elevated))", borderColor: "var(--fg-accent)", color: "var(--fg-text)" }
                       : { background: "var(--fg-elevated)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
                   }
                   title={voice.draftPaused ? "Resume and keep appending to draft" : "Pause ramble without sending"}

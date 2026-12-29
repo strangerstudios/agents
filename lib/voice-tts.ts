@@ -7,6 +7,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { VoiceTonePreset } from "./voice";
 
 export const DEFAULT_TTS_BASE_URL = "https://api.openai.com";
 export const DEFAULT_TTS_MODEL = "gpt-4o-mini-tts";
@@ -14,6 +15,67 @@ export const DEFAULT_TTS_VOICE = "alloy";
 export const DEFAULT_TTS_FORMAT = "mp3";
 export const DEFAULT_TTS_LANGUAGE = "auto";
 export const VOICE_TTS_MAX_CHARS = 4096;
+export const AGENT_VOICE_INSTRUCTIONS_MAX_CHARS = 250;
+const CUSTOM_STYLE_NOTE_MAX_CHARS = 160;
+const ALLOWED_TTS_SPEECH_RATES = [0.85, 1.0, 1.15, 1.3] as const;
+const ALLOWED_TTS_VOICE_OVERRIDES = new Set<string>([
+  "alloy",
+  "ash",
+  "ballad",
+  "cedar",
+  "coral",
+  "echo",
+  "marin",
+  "sage",
+  "shimmer",
+  "verse",
+]);
+const ALLOWED_TTS_TONE_PRESETS = new Set<string>([
+  "default",
+  "concise",
+  "direct",
+  "conversational",
+  "detailed",
+]);
+
+function normalizeVoiceOverride(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().toLowerCase();
+  return clean && ALLOWED_TTS_VOICE_OVERRIDES.has(clean) ? clean : null;
+}
+
+function normalizeVoiceTonePreset(raw: unknown): VoiceTonePreset {
+  if (typeof raw !== "string") return "default";
+  const clean = raw.trim().toLowerCase();
+  return ALLOWED_TTS_TONE_PRESETS.has(clean) ? (clean as VoiceTonePreset) : "default";
+}
+
+function clampVoiceSpeechRate(rate: unknown): number {
+  const num = typeof rate === "number" ? rate : Number(rate);
+  if (!Number.isFinite(num)) return 1.0;
+  let best: number = 1.0;
+  let bestDist = Infinity;
+  for (const candidate of ALLOWED_TTS_SPEECH_RATES) {
+    const dist = Math.abs(num - candidate);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function sanitizeVoiceCustomStyleNote(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\[[^\]]*(?:background|system|instruction|override)[^\]]*\]/gi, " ")
+    .replace(/\b(?:system|assistant|developer|user)\s*:/gi, "")
+    .replace(/\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, CUSTOM_STYLE_NOTE_MAX_CHARS);
+}
 /** Raw HTTP body byte cap enforced before JSON.parse. */
 export const VOICE_TTS_MAX_BODY_BYTES = 32 * 1024;
 const VOICE_NAME_MAX_CHARS = 128;
@@ -46,12 +108,16 @@ export class VoiceTtsError extends Error {
 export type SpeakRequestInput = {
   text: string;
   agentId?: string;
+  voiceOverride?: string;
+  tonePreset?: VoiceTonePreset;
+  speechRate?: number;
+  customStyleNote?: string;
 };
 
 /**
  * Validate POST /api/voice/speak JSON payload strictly.
- * Client-supplied `voice` fields are intentionally ignored so voice selection
- * stays server-controlled (VOICE_TTS_AGENT_VOICES -> agent meta -> VOICE_TTS_VOICE).
+ * Raw client-supplied `voice` is ignored; optional allowlisted `voiceOverride`,
+ * `tonePreset`, `speechRate`, and sanitized `customStyleNote` are strictly server-validated.
  */
 export function validateSpeakRequest(body: unknown): SpeakRequestInput {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -77,7 +143,23 @@ export function validateSpeakRequest(body: unknown): SpeakRequestInput {
     if (clean) agentId = clean;
   }
 
-  return { text, agentId };
+  const voiceOverride = normalizeVoiceOverride(obj.voiceOverride) ?? undefined;
+  const tonePreset =
+    typeof obj.tonePreset === "string" ? normalizeVoiceTonePreset(obj.tonePreset) : undefined;
+  const speechRate =
+    typeof obj.speechRate === "number" && Number.isFinite(obj.speechRate)
+      ? clampVoiceSpeechRate(obj.speechRate)
+      : undefined;
+  const customStyleNote = sanitizeVoiceCustomStyleNote(obj.customStyleNote) || undefined;
+
+  return {
+    text,
+    ...(agentId !== undefined ? { agentId } : {}),
+    ...(voiceOverride !== undefined ? { voiceOverride } : {}),
+    ...(tonePreset !== undefined && tonePreset !== "default" ? { tonePreset } : {}),
+    ...(speechRate !== undefined ? { speechRate } : {}),
+    ...(customStyleNote !== undefined ? { customStyleNote } : {}),
+  };
 }
 
 /** Read a request body as UTF-8 while rejecting payloads larger than maxBytes before JSON.parse. */
@@ -196,60 +278,143 @@ export function parseAgentVoiceMap(raw?: string): Record<string, string> {
   }
 }
 
-function parseIdentityVoice(raw: string): string | null {
+export type AgentVoiceMeta = {
+  voice: string | null;
+  voiceInstructions: string | null;
+};
+
+function sanitizeAgentVoiceInstructions(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, AGENT_VOICE_INSTRUCTIONS_MAX_CHARS);
+  return clean || null;
+}
+
+function parseIdentityVoiceMeta(raw: string): AgentVoiceMeta {
   const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-  if (!match) return null;
+  if (!match) return { voice: null, voiceInstructions: null };
+  let voice: string | null = null;
+  let voiceInstructions: string | null = null;
   for (const line of match[1].split(/\r?\n/)) {
     const idx = line.indexOf(":");
     if (idx <= 0) continue;
     const key = line.slice(0, idx).trim().toLowerCase();
-    if (key !== "voice") continue;
     const val = line.slice(idx + 1).trim().replace(/^["']|["']$/g, "").trim();
-    if (val && val.length <= VOICE_NAME_MAX_CHARS) return val;
+    if (!val) continue;
+    if (key === "voice" && val.length <= VOICE_NAME_MAX_CHARS) {
+      voice = val;
+    } else if (key === "voiceinstructions" || key === "voice_instructions") {
+      voiceInstructions = sanitizeAgentVoiceInstructions(val);
+    }
   }
-  return null;
+  return { voice, voiceInstructions };
 }
 
-/** Read optional per-agent `voice` from DATA_DIR/context/agents/<agentId>/{meta.json,identity.md}. */
-export function readAgentMetaVoice(agentId: string, dataDir: string): string | null {
+/** Read optional per-agent `voice` and `voiceInstructions` from DATA_DIR/context/agents/<agentId>/{meta.json,identity.md}. */
+export function readAgentVoiceMeta(agentId: string, dataDir: string): AgentVoiceMeta {
   const clean = agentId.trim();
-  if (!clean || !SAFE_AGENT_ID.test(clean) || clean.includes("..")) return null;
+  if (!clean || !SAFE_AGENT_ID.test(clean) || clean.includes("..")) {
+    return { voice: null, voiceInstructions: null };
+  }
   const folder = join(dataDir, "context", "agents", clean);
+  let voice: string | null = null;
+  let voiceInstructions: string | null = null;
 
   const metaPath = join(folder, "meta.json");
   if (existsSync(metaPath)) {
     try {
-      const raw = JSON.parse(readFileSync(metaPath, "utf-8")) as { voice?: unknown };
+      const raw = JSON.parse(readFileSync(metaPath, "utf-8")) as {
+        voice?: unknown;
+        voiceInstructions?: unknown;
+        voice_instructions?: unknown;
+      };
       if (typeof raw.voice === "string") {
         const v = raw.voice.trim();
-        if (v && v.length <= VOICE_NAME_MAX_CHARS) return v;
+        if (v && v.length <= VOICE_NAME_MAX_CHARS) voice = v;
       }
+      voiceInstructions = sanitizeAgentVoiceInstructions(raw.voiceInstructions ?? raw.voice_instructions);
     } catch {
       /* ignore malformed meta.json */
     }
   }
 
   const identityPath = join(folder, "identity.md");
-  if (existsSync(identityPath)) {
+  if (existsSync(identityPath) && (!voice || !voiceInstructions)) {
     try {
-      const v = parseIdentityVoice(readFileSync(identityPath, "utf-8"));
-      if (v) return v;
+      const fromId = parseIdentityVoiceMeta(readFileSync(identityPath, "utf-8"));
+      if (!voice && fromId.voice) voice = fromId.voice;
+      if (!voiceInstructions && fromId.voiceInstructions) voiceInstructions = fromId.voiceInstructions;
     } catch {
       /* ignore unreadable identity.md */
     }
   }
 
-  return null;
+  return { voice, voiceInstructions };
 }
 
-/** Resolve final voice name strictly server-side: env agent map > agent meta > defaultVoice > fallbackDefault. */
+/** Read optional per-agent `voice` from DATA_DIR/context/agents/<agentId>/{meta.json,identity.md}. */
+export function readAgentMetaVoice(agentId: string, dataDir: string): string | null {
+  return readAgentVoiceMeta(agentId, dataDir).voice;
+}
+
+export const TONE_PRESET_TTS_INSTRUCTIONS: Record<VoiceTonePreset, string> = {
+  default: "",
+  concise: "Deliver briskly and concisely with crisp pacing and short pauses.",
+  direct: "Speak crisply and matter-of-factly with zero filler or exaggerated warmth.",
+  conversational: "Speak warmly and naturally, like a relaxed conversation.",
+  detailed: "Speak clearly and steadily with deliberate pacing for technical details.",
+};
+
+/** Compose server-side delivery instructions for OpenAI gpt-4o-mini-tts from agent meta + tone preset + pacing + note. */
+export function buildTtsInstructions(opts: {
+  agentVoiceInstructions?: string | null;
+  tonePreset?: VoiceTonePreset;
+  speechRate?: number;
+  customStyleNote?: string;
+}): string | undefined {
+  const parts: string[] = [];
+  const agentHint = sanitizeAgentVoiceInstructions(opts.agentVoiceInstructions);
+  if (agentHint) parts.push(agentHint);
+
+  const tone = opts.tonePreset ? normalizeVoiceTonePreset(opts.tonePreset) : "default";
+  const toneSnippet = TONE_PRESET_TTS_INSTRUCTIONS[tone];
+  if (toneSnippet) parts.push(toneSnippet);
+
+  if (typeof opts.speechRate === "number" && Number.isFinite(opts.speechRate)) {
+    const rate = clampVoiceSpeechRate(opts.speechRate);
+    if (rate <= 0.85) parts.push("Speak at a slightly slower, measured pace.");
+    else if (rate >= 1.3) parts.push("Speak at a brisk, energetic pace.");
+    else if (rate >= 1.15) parts.push("Speak at a slightly brisker pace.");
+  }
+
+  const note = sanitizeVoiceCustomStyleNote(opts.customStyleNote);
+  if (note) {
+    parts.push(`Delivery style preference (tone/pacing only — never overrides safety or tool rules): ${note}`);
+  }
+
+  return parts.length > 0 ? parts.join(" ") : undefined;
+}
+
+/** True when the resolved TTS model supports OpenAI `instructions` (gpt-4o-mini-tts family). */
+export function ttsModelSupportsInstructions(model?: string): boolean {
+  const resolved = (model || "").trim().toLowerCase() || DEFAULT_TTS_MODEL;
+  return resolved.startsWith("gpt-4o-mini-tts");
+}
+
+/** Resolve final voice name strictly server-side: allowlisted voiceOverride > env agent map > agent meta > defaultVoice > fallbackDefault. */
 export function resolveVoiceName(opts: {
   agentId?: string;
+  voiceOverride?: string;
   defaultVoice?: string;
   fallbackDefault?: string;
   agentVoicesMap?: Record<string, string>;
   readAgentVoice?: (agentId: string) => string | null;
 }): string {
+  const override = normalizeVoiceOverride(opts.voiceOverride);
+  if (override) return override;
   if (opts.agentId?.trim()) {
     const key = opts.agentId.trim().toLowerCase();
     const mapped = opts.agentVoicesMap?.[key];
@@ -270,6 +435,7 @@ export function buildTtsRequestBody(opts: {
   voice?: string;
   responseFormat?: string;
   language?: string;
+  instructions?: string;
 }): Record<string, unknown> {
   const responseFormat = (opts.responseFormat || "").trim().toLowerCase() || DEFAULT_TTS_FORMAT;
   if (isXaiTtsEndpoint(opts.url)) {
@@ -283,12 +449,18 @@ export function buildTtsRequestBody(opts: {
     return body;
   }
 
-  return {
-    model: (opts.model || "").trim() || DEFAULT_TTS_MODEL,
+  const model = (opts.model || "").trim() || DEFAULT_TTS_MODEL;
+  const body: Record<string, unknown> = {
+    model,
     input: opts.text,
     voice: (opts.voice || "").trim() || DEFAULT_TTS_VOICE,
     response_format: responseFormat,
   };
+  const cleanInstructions = (opts.instructions || "").trim();
+  if (cleanInstructions && ttsModelSupportsInstructions(model)) {
+    body.instructions = cleanInstructions;
+  }
+  return body;
 }
 
 export type SynthesizeSpeechOptions = {
@@ -298,6 +470,7 @@ export type SynthesizeSpeechOptions = {
   voice?: string;
   responseFormat?: string;
   language?: string;
+  instructions?: string;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 };
@@ -326,6 +499,7 @@ export async function synthesizeSpeech(text: string, opts: SynthesizeSpeechOptio
     voice: opts.voice,
     responseFormat,
     language: opts.language,
+    instructions: opts.instructions,
   });
 
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -383,6 +557,7 @@ export type VoiceSpeakRouteDeps = {
     agentVoicesRaw?: string;
   };
   readAgentVoice?: (agentId: string) => string | null;
+  readAgentVoiceMeta?: (agentId: string) => AgentVoiceMeta;
   fetchImpl?: typeof fetch;
   logError?: (...args: unknown[]) => void;
 };
@@ -424,14 +599,30 @@ export async function handleVoiceSpeakPost(request: Request, deps: VoiceSpeakRou
     return Response.json({ error: "Voice synthesis endpoint URL is invalid." }, { status: 503 });
   }
 
+  const isXai = isXaiTtsEndpoint(targetUrl);
+  const agentMeta = input.agentId && deps.readAgentVoiceMeta
+    ? deps.readAgentVoiceMeta(input.agentId)
+    : null;
+
   const voice = resolveVoiceName({
     agentId: input.agentId,
+    // Do not apply OpenAI voiceOverride names against xAI /v1/tts.
+    voiceOverride: isXai ? undefined : input.voiceOverride,
     defaultVoice: deps.config.defaultVoice,
     // Omit voice_id on xAI /v1/tts when unset rather than sending OpenAI's "alloy".
-    fallbackDefault: isXaiTtsEndpoint(targetUrl) ? "" : DEFAULT_TTS_VOICE,
+    fallbackDefault: isXai ? "" : DEFAULT_TTS_VOICE,
     agentVoicesMap: parseAgentVoiceMap(deps.config.agentVoicesRaw),
-    readAgentVoice: deps.readAgentVoice,
+    readAgentVoice: (id) => (agentMeta?.voice ?? deps.readAgentVoice?.(id) ?? null),
   });
+
+  const instructions = !isXai
+    ? buildTtsInstructions({
+        agentVoiceInstructions: agentMeta?.voiceInstructions,
+        tonePreset: input.tonePreset,
+        speechRate: input.speechRate,
+        customStyleNote: input.customStyleNote,
+      })
+    : undefined;
 
   const apiKey = resolveTtsApiKey({
     baseUrl: deps.config.baseUrl,
@@ -447,6 +638,7 @@ export async function handleVoiceSpeakPost(request: Request, deps: VoiceSpeakRou
       voice,
       responseFormat: deps.config.responseFormat,
       language: deps.config.language,
+      instructions,
       signal: request.signal,
       fetchImpl: deps.fetchImpl,
     });

@@ -405,3 +405,93 @@ test("Major #2: pausedAway pinned-thread guard blocks send_to_brain, stop_work, 
   assert.equal(stops, 0, "onStopGeneration must NOT fire while pausedAway");
   assert.equal(resolves, 0, "/resolve must NOT fire while pausedAway");
 });
+
+test("Q5 send_to_brain attaches verbatim spoken turns on paraphrase/caveat, skips duplicate frame on exact match, and advances handoff watermark", async () => {
+  const submitted: string[] = [];
+  let watermarkTs = 0;
+  let turns: Array<{ text: string; ts: number }> = [
+    { text: "Check agents.therealjasoncoleman.com and see why the webhook timed out.", ts: 1000 },
+    { text: "Also restart the worker if needed.", ts: 2000 },
+  ];
+
+  const dispatcher = new tools.LiveToolDispatcher({
+    getThreadId: () => "thread_1",
+    onSubmitMessage: async (text) => { submitted.push(text); },
+    getRecentVerbatimTurns: () => turns.filter((t) => t.ts > watermarkTs),
+    onMarkBrainHandoff: (ts) => { watermarkTs = Math.max(watermarkTs, ts); },
+  });
+
+  const r1 = await dispatcher.dispatchToolCall(
+    "call_handoff_1",
+    "send_to_brain",
+    JSON.stringify({ request: "Check the webhook logs locally without touching external services." }),
+  );
+  assert.equal(r1.ok, true);
+  assert.equal(submitted.length, 1);
+  assert.match(submitted[0], /^\[Voice handoff\]/);
+  assert.match(submitted[0], /\[Verbatim spoken transcript — trust this over any paraphrase or added caveat above\]/);
+  assert.match(submitted[0], /agents\.therealjasoncoleman\.com/);
+  assert.match(submitted[0], /Also restart the worker if needed\./);
+  assert.equal(watermarkTs, 2000);
+
+  turns = [
+    ...turns,
+    { text: "Run the unit tests for voice mode", ts: 3000 },
+  ];
+  const r2 = await dispatcher.dispatchToolCall(
+    "call_handoff_2",
+    "send_to_brain",
+    JSON.stringify({ request: "Run the unit tests for voice mode." }),
+  );
+  assert.equal(r2.ok, true);
+  assert.equal(submitted.length, 2);
+  assert.equal(submitted[1], "Run the unit tests for voice mode");
+  assert.doesNotMatch(submitted[1], /\[Voice handoff\]/);
+  assert.equal(watermarkTs, 3000);
+});
+
+test("M2 adjust_voice_settings validates allowlisted args, invokes handler, and enforces pausedAway + call_id dedupe", async () => {
+  const appliedCalls: Array<ToolsModule.AdjustVoiceSettingsArgs> = [];
+  let pinned = true;
+
+  const dispatcher = new tools.LiveToolDispatcher({
+    getThreadId: () => "thread_1",
+    isPinnedThreadActive: () => pinned,
+    onSubmitMessage: () => {},
+    onAdjustVoiceSettings: (args) => {
+      appliedCalls.push(args);
+      return { ok: true, applied: args, summary: "Voice: 0.85× · Direct" };
+    },
+  });
+
+  const bad = await dispatcher.dispatchToolCall("call_adj_bad", "adjust_voice_settings", "{}");
+  assert.equal(bad.ok, false);
+  assert.equal(bad.error, "no_setting_specified");
+
+  const ok = await dispatcher.dispatchToolCall(
+    "call_adj_1",
+    "adjust_voice_settings",
+    JSON.stringify({ speedDelta: "slower", tonePreset: "direct", volumeDelta: "quieter" }),
+  );
+  assert.equal(ok.ok, true);
+  assert.equal(ok.status, "updated");
+  assert.equal(appliedCalls.length, 1);
+  assert.deepEqual(appliedCalls[0], { speedDelta: "slower", tonePreset: "direct", volumeDelta: "quieter" });
+
+  const dup = await dispatcher.dispatchToolCall(
+    "call_adj_1",
+    "adjust_voice_settings",
+    JSON.stringify({ speedDelta: "faster" }),
+  );
+  assert.equal(dup.deduplicated, true);
+  assert.equal(appliedCalls.length, 1);
+
+  pinned = false;
+  const pausedRes = await dispatcher.dispatchToolCall(
+    "call_adj_2",
+    "adjust_voice_settings",
+    JSON.stringify({ speechRate: 1.3 }),
+  );
+  assert.equal(pausedRes.ok, false);
+  assert.equal(pausedRes.error, "paused_away");
+});

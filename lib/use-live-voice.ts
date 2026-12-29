@@ -49,20 +49,30 @@ import {
 } from "./voice-live-tools";
 import type { WorkspaceUiActionEvent } from "./workspace-ui-events";
 import {
+  buildLiveOutputSessionUpdateEvent,
   buildLiveSessionUpdateEvent,
+  clampVoiceOutputVolume,
+  clampVoiceSpeechRate,
+  formatVoiceOutputSummary,
   isGestureHoldActive,
   matchWakeWord,
   playVoiceEarcon,
   resolveAmbientWakePhrase,
+  stepVoiceSpeechRate,
   type GestureHoldState,
   type VoiceAssistantMessage,
   type VoiceCadence,
   type VoiceLiveSensitivity,
+  type VoicePrefs,
+  type VoiceTonePreset,
 } from "./voice";
 
 export const LIVE_GATED_HANGUP_MS = 60_000;
 export const LIVE_IDLE_HANGUP_MS = 5 * 60_000;
 export const LIVE_AMBIENT_IDLE_HANGUP_MS = 75_000;
+export const LIVE_AMBIENT_INTERRUPT_SILENCE_MS = 500;
+export const LIVE_VERBATIM_MAX_TURNS = 10;
+export const LIVE_VERBATIM_WINDOW_MS = 120_000;
 export { LIVE_BARGE_CONFIRM_MS };
 export const LIVE_PROGRESS_FIRST_MS = 10_000;
 export const LIVE_PROGRESS_EVERY_MS = 15_000;
@@ -101,8 +111,15 @@ export type UseLiveVoiceOptions = {
   voiceBargeIn?: boolean;
   ambientMode?: boolean;
   ambientWakeWord?: string;
+  voiceOverride?: string | null;
+  speechRate?: number;
+  tonePreset?: VoiceTonePreset;
+  customStyleNote?: string;
+  outputVolume?: number;
   earconsEnabled: boolean;
   onSubmitMessage: (text: string) => void | Promise<void>;
+  onUpdatePrefs?: (patch: Partial<VoicePrefs>) => void;
+  onVoiceToast?: (message: string) => void;
   onStopGeneration?: () => void;
   onSendChatMessage?: (text: string) => void | Promise<void>;
   onRefreshDecisions?: () => void;
@@ -229,6 +246,23 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   const pendingManualSpeechStartMsRef = useRef<number | null>(null);
   const activeResponseUserInitiatedRef = useRef(false);
 
+  // Q5: Rolling verbatim buffer of accepted user turns (max 10 turns / 120s) + ASR echo vocab terms
+  const recentUserTurnsRef = useRef<Array<{ id: string; text: string; ts: number }>>([]);
+  const lastBrainHandoffTsRef = useRef<number>(0);
+  const asrVocabTermsRef = useRef<Set<string>>(new Set());
+
+  // M1: Dynamic 500ms interrupt VAD state while Ambient Live is actively speaking
+  const ambientInterruptVadActiveRef = useRef(false);
+
+  // M2: Between-turn buffered output updates (speed + server-rendered full instructions)
+  const pendingOutputUpdateRef = useRef<{ speed?: number; instructions?: string } | null>(null);
+  const lastAppliedOutputRef = useRef<{
+    speechRate: number;
+    tonePreset: VoiceTonePreset;
+    customStyleNote: string;
+  } | null>(null);
+  const instructionsFetchGenRef = useRef(0);
+
   // Local mic RMS rolling history & barge-in watcher
   const rmsFramesRef = useRef<RmsFrame[]>([]);
   const rmsSampleBufRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
@@ -349,6 +383,34 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     }
   }, []);
 
+  const recordVerbatimUserTurn = useCallback((id: string, text: string, ts: number = Date.now()) => {
+    const clean = text.trim();
+    if (!clean) return;
+    const cutoff = ts - LIVE_VERBATIM_WINDOW_MS;
+    const list = recentUserTurnsRef.current;
+    while (list.length > 0 && list[0].ts < cutoff) {
+      list.shift();
+    }
+    list.push({ id, text: clean, ts });
+    if (list.length > LIVE_VERBATIM_MAX_TURNS) {
+      list.splice(0, list.length - LIVE_VERBATIM_MAX_TURNS);
+    }
+  }, []);
+
+  const flushPendingOutputUpdate = useCallback(() => {
+    const client = clientRef.current;
+    const queue = responseQueueRef.current;
+    const pending = pendingOutputUpdateRef.current;
+    if (!connectedRef.current || !client || !pending) return;
+    // OpenAI Realtime GA rejects speed/instruction mutations mid-response; flush strictly between turns.
+    if (queue?.isActive || playbackStartedAtRef.current !== null) return;
+    const ev = buildLiveOutputSessionUpdateEvent(pending);
+    pendingOutputUpdateRef.current = null;
+    if (ev) {
+      client.send(ev);
+    }
+  }, []);
+
   const ensureDispatcher = useCallback((): LiveToolDispatcher => {
     if (!dispatcherRef.current) {
       dispatcherRef.current = new LiveToolDispatcher({
@@ -359,6 +421,49 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         onSubmitMessage: async (text) => {
           brainSubmittedAtRef.current = Date.now();
           await optsRef.current.onSubmitMessage(text);
+        },
+        getRecentVerbatimTurns: () => {
+          const cutoff = Date.now() - LIVE_VERBATIM_WINDOW_MS;
+          const afterTs = lastBrainHandoffTsRef.current;
+          return recentUserTurnsRef.current
+            .filter((t) => t.ts >= cutoff && t.ts > afterTs)
+            .map(({ text, ts }) => ({ text, ts }));
+        },
+        onMarkBrainHandoff: (tsMs) => {
+          if (tsMs > lastBrainHandoffTsRef.current) {
+            lastBrainHandoffTsRef.current = tsMs;
+          }
+        },
+        onAdjustVoiceSettings: (args) => {
+          const curRate = clampVoiceSpeechRate(optsRef.current.speechRate ?? 1.0);
+          const curVol = clampVoiceOutputVolume(optsRef.current.outputVolume ?? 1.0);
+          const patch: Partial<VoicePrefs> = {};
+          if (args.speechRate !== undefined) {
+            patch.speechRate = clampVoiceSpeechRate(args.speechRate);
+          } else if (args.speedDelta) {
+            patch.speechRate = stepVoiceSpeechRate(curRate, args.speedDelta);
+          }
+          if (args.tonePreset) {
+            patch.tonePreset = args.tonePreset;
+          }
+          if (args.volumeDelta === "quieter") {
+            patch.outputVolume = clampVoiceOutputVolume(curVol - 0.2);
+          } else if (args.volumeDelta === "louder") {
+            patch.outputVolume = clampVoiceOutputVolume(curVol + 0.2);
+          } else if (args.volumeDelta === "normal") {
+            patch.outputVolume = 1.0;
+          }
+          if (Object.keys(patch).length === 0) {
+            return { ok: false, error: "no_setting_specified" };
+          }
+          if (patch.outputVolume !== undefined && remoteAudioElRef.current) {
+            remoteAudioElRef.current.volume = patch.outputVolume;
+          }
+          optsRef.current.onUpdatePrefs?.(patch);
+          const summary = formatVoiceOutputSummary(patch);
+          optsRef.current.onVoiceToast?.(summary);
+          playVoiceEarcon(audioCtxRef.current, "ready", { enabled: optsRef.current.earconsEnabled });
+          return { ok: true, applied: patch, summary };
         },
         onStopGeneration: () => {
           brainSubmittedAtRef.current = null;
@@ -442,6 +547,13 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     manualBufferWindowStartMsRef.current = null;
     pendingManualSpeechStartMsRef.current = null;
     activeResponseUserInitiatedRef.current = false;
+    recentUserTurnsRef.current = [];
+    lastBrainHandoffTsRef.current = 0;
+    asrVocabTermsRef.current.clear();
+    ambientInterruptVadActiveRef.current = false;
+    pendingOutputUpdateRef.current = null;
+    lastAppliedOutputRef.current = null;
+    instructionsFetchGenRef.current += 1;
     brainSubmittedAtRef.current = null;
     streamRef.current = null;
     audioCtxRef.current = null;
@@ -509,8 +621,19 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     }, timeoutMs);
   }, [ambientIdleHangupMs, disconnect, idleHangupMs, isAmbientGatingActive]);
 
+  const restoreAmbientInterruptVad = useCallback(() => {
+    if (!ambientInterruptVadActiveRef.current) return;
+    ambientInterruptVadActiveRef.current = false;
+    const client = clientRef.current;
+    if (!connectedRef.current || !client) return;
+    const activeCadence = lastSentSessionConfigRef.current?.cadence ?? optsRef.current.cadence ?? "normal";
+    const activeSensitivity = lastSentSessionConfigRef.current?.sensitivity ?? optsRef.current.liveSensitivity ?? "headset";
+    client.send(buildLiveSessionUpdateEvent(activeCadence, activeSensitivity));
+  }, []);
+
   const triggerBargeIn = useCallback(() => {
     stopBargeWatch();
+    restoreAmbientInterruptVad();
     const hadDeferredTurn = pendingTurnAfterPlaybackRef.current;
     pendingTurnAfterPlaybackRef.current = false;
     pendingManualCommitRef.current = false;
@@ -532,6 +655,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     for (const ev of events) {
       client.send(ev);
     }
+    playVoiceEarcon(audioCtxRef.current, "stopped", { enabled: optsRef.current.earconsEnabled });
     playbackStartedAtRef.current = null;
     activeAssistantItemIdRef.current = null;
     queue?.dropProgressAsides();
@@ -549,7 +673,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       return;
     }
     optsRef.current.onStateChange("listening");
-  }, [stopBargeWatch]);
+  }, [restoreAmbientInterruptVad, stopBargeWatch]);
 
   const startBargeWatch = useCallback((startedAtMs: number) => {
     stopBargeWatch();
@@ -646,6 +770,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       audio.autoplay = true;
       audio.setAttribute("playsinline", "");
       audio.muted = gatedRef.current;
+      audio.volume = clampVoiceOutputVolume(optsRef.current.outputVolume ?? 1.0);
       audio.style.display = "none";
       audio.srcObject = stream;
       document.body?.appendChild(audio);
@@ -804,6 +929,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         const jv = junkVerdict(transcript, logprobs, {
           assistantSpeaking: overSpeech,
           agentName: optsRef.current.ambientMode && ambientWakePhrase ? ambientWakePhrase : optsRef.current.agentName,
+          vocabTerms: asrVocabTermsRef.current.size > 0 ? asrVocabTermsRef.current : undefined,
         });
         if (jv.code !== "ok") {
           lastSpeechStoppedPerfRef.current = null;
@@ -985,7 +1111,8 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           return;
         }
 
-        // Only real, accepted turns reset the idle timer (and refresh the ambient follow-up window).
+        // Only real, accepted turns reset the idle timer, record to the verbatim buffer, and refresh ambient follow-up.
+        recordVerbatimUserTurn(itemId || `turn_${Date.now()}`, transcript, Date.now());
         lastTurnAcceptedPerfRef.current = nowPerf;
         lastTurnIdRef.current = itemId || undefined;
         optsRef.current.debugBus?.emit({
@@ -1079,6 +1206,20 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         resetIdleTimer();
         ensureMicRmsSampler();
         playbackStartedAtRef.current = Date.now();
+        // M1: Temporarily drop Ambient Live silence_duration_ms to 500ms while speaking so "Stop"/"Flint" interrupts fast.
+        if (isAmbientGatingActive() && !ambientInterruptVadActiveRef.current) {
+          const activeCadence = lastSentSessionConfigRef.current?.cadence ?? optsRef.current.cadence ?? "normal";
+          const activeSensitivity = lastSentSessionConfigRef.current?.sensitivity ?? optsRef.current.liveSensitivity ?? "headset";
+          if (
+            client.send(
+              buildLiveSessionUpdateEvent(activeCadence, activeSensitivity, {
+                silenceDurationMsOverride: LIVE_AMBIENT_INTERRUPT_SILENCE_MS,
+              }),
+            )
+          ) {
+            ambientInterruptVadActiveRef.current = true;
+          }
+        }
         const evRespId = typeof ev.response_id === "string" ? ev.response_id : null;
         const isAsideAudio = evRespId !== null && asideResponseIdsRef.current.has(evRespId);
         const refPerf = lastSpeechStoppedPerfRef.current ?? lastTurnAcceptedPerfRef.current;
@@ -1112,6 +1253,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       case "output_audio_buffer.stopped": {
         playbackStartedAtRef.current = null;
         stopBargeWatch();
+        restoreAmbientInterruptVad();
         const stoppedAt = Date.now();
         // Major #1(c): mark proposal read-back finished ONLY when this proposal's audio actually finished playing.
         const evRespId = typeof ev.response_id === "string" ? ev.response_id : null;
@@ -1133,6 +1275,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         }
         if (pendingTurnAfterPlaybackRef.current) {
           pendingTurnAfterPlaybackRef.current = false;
+          flushPendingOutputUpdate();
           optsRef.current.onStateChange("thinking");
           queue.enqueue({
             kind: "user_turn",
@@ -1141,6 +1284,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           break;
         }
         if (!queue.isActive) {
+          flushPendingOutputUpdate();
           stopMicRmsSampler();
           if (activeResponseUserInitiatedRef.current) {
             activeResponseUserInitiatedRef.current = false;
@@ -1154,12 +1298,14 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       case "output_audio_buffer.cleared": {
         playbackStartedAtRef.current = null;
         stopBargeWatch();
+        restoreAmbientInterruptVad();
         if (proposalReadbackStateRef.current === "playing") {
           proposalReadbackStateRef.current = "idle";
           activeProposalResponseIdRef.current = null;
         }
         if (pendingTurnAfterPlaybackRef.current) {
           pendingTurnAfterPlaybackRef.current = false;
+          flushPendingOutputUpdate();
           optsRef.current.onStateChange("thinking");
           queue.enqueue({
             kind: "user_turn",
@@ -1168,6 +1314,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           break;
         }
         if (!queue.isActive) {
+          flushPendingOutputUpdate();
           stopMicRmsSampler();
           if (activeResponseUserInitiatedRef.current) {
             activeResponseUserInitiatedRef.current = false;
@@ -1278,6 +1425,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         }
         queue.onResponseDone();
         if (!queue.isActive && playbackStartedAtRef.current === null) {
+          flushPendingOutputUpdate();
           stopBargeWatch();
           stopMicRmsSampler();
           if (activeResponseUserInitiatedRef.current) {
@@ -1311,6 +1459,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           optsRef.current.onStateChange("listening");
         }
         if (msg) {
+          playVoiceEarcon(audioCtxRef.current, "error", { enabled: optsRef.current.earconsEnabled });
           optsRef.current.onErrorChange(msg);
         }
         break;
@@ -1322,11 +1471,14 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   }, [
     ensureDispatcher,
     ensureMicRmsSampler,
+    flushPendingOutputUpdate,
     getActiveAmbientWakePhrase,
     injectBackgroundUpdate,
     isAmbientGatingActive,
     isAmbientLoudnessBargeSuppressed,
+    recordVerbatimUserTurn,
     resetIdleTimer,
+    restoreAmbientInterruptVad,
     startBargeWatch,
     stopBargeWatch,
     stopMicRmsSampler,
@@ -1383,6 +1535,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     const clean = text.trim();
     const queue = responseQueueRef.current;
     if (!clean || !connectedRef.current || !queue || gatedRef.current) return false;
+    recordVerbatimUserTurn(`text_${Date.now()}`, clean, Date.now());
     setLiveUserTranscript(clean);
     optsRef.current.onCaptionChange(`You: ${clean}`);
     optsRef.current.onStateChange("thinking");
@@ -1404,7 +1557,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         { type: "response.create" },
       ],
     });
-  }, [isAmbientGatingActive, resetIdleTimer]);
+  }, [isAmbientGatingActive, recordVerbatimUserTurn, resetIdleTimer]);
 
   const connect = useCallback(async (connectOpts: {
     threadId: string;
@@ -1431,8 +1584,13 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
     let negotiatedModel: string | null = null;
     let negotiatedVoice: string | null = null;
+    let negotiatedAsrVocabTerms: string[] = [];
     const initialCadence: VoiceCadence = optsRef.current.cadence ?? "normal";
     const initialSensitivity: VoiceLiveSensitivity = optsRef.current.liveSensitivity ?? "headset";
+    const initialVoiceOverride = optsRef.current.voiceOverride ?? null;
+    const initialSpeechRate = clampVoiceSpeechRate(optsRef.current.speechRate ?? 1.0);
+    const initialTonePreset: VoiceTonePreset = optsRef.current.tonePreset ?? "default";
+    const initialCustomStyleNote = (optsRef.current.customStyleNote ?? "").trim();
 
     try {
       const client = await connectWebRtcRef.current({
@@ -1449,6 +1607,10 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
               sdp: offerSdp,
               pace: initialCadence,
               sensitivity: initialSensitivity,
+              ...(initialVoiceOverride ? { voiceOverride: initialVoiceOverride } : {}),
+              ...(initialSpeechRate !== 1.0 ? { speechRate: initialSpeechRate } : {}),
+              ...(initialTonePreset !== "default" ? { tonePreset: initialTonePreset } : {}),
+              ...(initialCustomStyleNote ? { customStyleNote: initialCustomStyleNote } : {}),
             }),
             signal,
           });
@@ -1458,6 +1620,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
             maxDurationMs?: number;
             model?: string;
             voice?: string;
+            asrVocabTerms?: string[];
             error?: string;
           };
           if (!res.ok || !data.sdp) {
@@ -1469,6 +1632,9 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           }
           negotiatedModel = data.model ?? null;
           negotiatedVoice = data.voice ?? null;
+          negotiatedAsrVocabTerms = Array.isArray(data.asrVocabTerms)
+            ? data.asrVocabTerms.filter((t): t is string => typeof t === "string" && t.length > 0)
+            : [];
           return {
             sdp: data.sdp,
             callId: data.callId,
@@ -1487,6 +1653,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           if (gen !== connectGenRef.current) return;
           if (rtcState === "failed" || rtcState === "disconnected") {
             if (connectedRef.current) {
+              playVoiceEarcon(audioCtxRef.current, "error", { enabled: optsRef.current.earconsEnabled });
               setSuspended(true);
               disconnect({ keepalive: true, preserveSuspended: true });
               optsRef.current.onStateChange("listening");
@@ -1515,6 +1682,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       clientRef.current = client;
       callIdRef.current = client.callId;
       lastSentSessionConfigRef.current = { cadence: initialCadence, sensitivity: initialSensitivity };
+      lastAppliedOutputRef.current = {
+        speechRate: initialSpeechRate,
+        tonePreset: initialTonePreset,
+        customStyleNote: initialCustomStyleNote,
+      };
+      asrVocabTermsRef.current = new Set(negotiatedAsrVocabTerms);
       manualBufferWindowStartMsRef.current = nowGated ? null : Date.now();
       pendingManualSpeechStartMsRef.current = null;
       responseQueueRef.current = new LiveResponseQueue((ev) => client.send(ev), {
@@ -1526,6 +1699,9 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         onDispatch: (kind, userInitiated) => {
           activeResponseUserInitiatedRef.current =
             kind === "user_turn" || kind === "tool_output" || Boolean(userInitiated);
+        },
+        onBeforeFlushNext: () => {
+          flushPendingOutputUpdate();
         },
       });
       connectedRef.current = true;
@@ -1555,6 +1731,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
       const initialText = connectOpts.initialUserText?.trim() || "";
       if (initialText) {
+        recordVerbatimUserTurn(`init_${Date.now()}`, initialText, Date.now());
         setLiveUserTranscript(initialText);
         optsRef.current.onCaptionChange(`You: ${initialText}`);
         optsRef.current.onStateChange("thinking");
@@ -1595,7 +1772,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         connectAbortRef.current = null;
       }
     }
-  }, [attachRemoteTrack, disconnect, handleRealtimeEvent, resetIdleTimer, seedWatermarks, setGated]);
+  }, [attachRemoteTrack, disconnect, flushPendingOutputUpdate, handleRealtimeEvent, recordVerbatimUserTurn, resetIdleTimer, seedWatermarks, setGated]);
 
   const updateSessionConfig = useCallback((cadence: VoiceCadence, sensitivity: VoiceLiveSensitivity): boolean => {
     const client = clientRef.current;
@@ -1612,6 +1789,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     }
     const ok = client.send(buildLiveSessionUpdateEvent(cadence, sensitivity));
     if (ok) {
+      ambientInterruptVadActiveRef.current = false;
       lastSentSessionConfigRef.current = { cadence, sensitivity };
       pendingManualCommitRef.current = false;
       if (cadence === "manual") {
@@ -1665,6 +1843,89 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     if (!connected) return;
     updateSessionConfig(opts.cadence ?? "normal", opts.liveSensitivity ?? "headset");
   }, [connected, opts.cadence, opts.liveSensitivity, updateSessionConfig]);
+
+  // Apply playback outputVolume immediately to the remote WebRTC <audio> element.
+  useEffect(() => {
+    const el = remoteAudioElRef.current;
+    if (el) {
+      el.volume = clampVoiceOutputVolume(opts.outputVolume ?? 1.0);
+    }
+  }, [opts.outputVolume]);
+
+  // Buffer and flush between-turn output speed & server-composed full instructions updates.
+  useEffect(() => {
+    if (!connected) return;
+    const prev = lastAppliedOutputRef.current;
+    const nextRate = clampVoiceSpeechRate(opts.speechRate ?? 1.0);
+    const nextTone: VoiceTonePreset = opts.tonePreset ?? "default";
+    const nextNote = (opts.customStyleNote ?? "").trim();
+
+    if (!prev) {
+      lastAppliedOutputRef.current = {
+        speechRate: nextRate,
+        tonePreset: nextTone,
+        customStyleNote: nextNote,
+      };
+      return;
+    }
+
+    const rateChanged = prev.speechRate !== nextRate;
+    const styleChanged = prev.tonePreset !== nextTone || prev.customStyleNote !== nextNote;
+    if (!rateChanged && !styleChanged) return;
+
+    lastAppliedOutputRef.current = {
+      speechRate: nextRate,
+      tonePreset: nextTone,
+      customStyleNote: nextNote,
+    };
+
+    if (rateChanged) {
+      pendingOutputUpdateRef.current = {
+        ...(pendingOutputUpdateRef.current ?? {}),
+        speed: nextRate,
+      };
+      if (!styleChanged) {
+        flushPendingOutputUpdate();
+      }
+    }
+
+    if (styleChanged) {
+      const threadId = optsRef.current.voiceThreadIdRef.current ?? optsRef.current.activeThreadId;
+      if (!threadId) {
+        flushPendingOutputUpdate();
+        return;
+      }
+      const fetchGen = ++instructionsFetchGenRef.current;
+      void (async () => {
+        try {
+          const res = await fetchImplRef.current("/api/voice/realtime/instructions", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              threadId,
+              tonePreset: nextTone,
+              customStyleNote: nextNote,
+            }),
+          });
+          if (!res.ok) {
+            if (fetchGen === instructionsFetchGenRef.current) flushPendingOutputUpdate();
+            return;
+          }
+          const data = (await res.json().catch(() => ({}))) as { instructions?: unknown };
+          if (fetchGen !== instructionsFetchGenRef.current || !connectedRef.current) return;
+          if (typeof data.instructions === "string" && data.instructions.trim()) {
+            pendingOutputUpdateRef.current = {
+              ...(pendingOutputUpdateRef.current ?? {}),
+              instructions: data.instructions,
+            };
+          }
+          flushPendingOutputUpdate();
+        } catch {
+          if (fetchGen === instructionsFetchGenRef.current) flushPendingOutputUpdate();
+        }
+      })();
+    }
+  }, [connected, opts.speechRate, opts.tonePreset, opts.customStyleNote, flushPendingOutputUpdate]);
 
   // Immediately stop any active barge-in watch when automatic voice interrupt is disabled or ambient mode is on.
   useEffect(() => {

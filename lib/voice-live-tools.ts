@@ -13,6 +13,11 @@
 
 import type { ManagedWorker, OrchestratorDecision } from "./orchestrator/store";
 import { resolveDecisionClient } from "./orchestrator/resolve-client";
+import {
+  clampVoiceSpeechRate,
+  normalizeVoiceTonePreset,
+  type VoiceTonePreset,
+} from "./voice";
 import { isStrictVoiceConfirmation } from "./voice-live";
 import {
   WORKSPACE_UI_VIEWS,
@@ -21,6 +26,7 @@ import {
 } from "./workspace-ui-events";
 
 export const MAX_SEND_TO_BRAIN_CHARS = 4_000;
+export const MAX_VERBATIM_HANDOFF_CHARS = 1_500;
 export const MAX_LIVE_WORKSPACE_PATH_CHARS = 512;
 export const LIVE_DECISION_CONFIRM_TTL_MS = 20_000;
 /** Upper bound while awaiting fixed proposal read-back playback to finish before TTL starts. */
@@ -29,11 +35,112 @@ export const LIVE_DECISION_READBACK_GRACE_MS = 15_000;
 export const ALLOWED_LIVE_TOOLS = new Set<string>([
   "send_to_brain",
   "stop_work",
+  "adjust_voice_settings",
   "show_in_workspace",
   "check_work_status",
   "list_decisions",
   "resolve_decision",
 ]);
+
+export type VerbatimVoiceTurn = {
+  text: string;
+  ts: number;
+};
+
+export type AdjustVoiceSettingsArgs = {
+  speedDelta?: "slower" | "faster" | "normal";
+  speechRate?: number;
+  tonePreset?: VoiceTonePreset;
+  volumeDelta?: "quieter" | "louder" | "normal";
+};
+
+export type AdjustVoiceSettingsResult = {
+  ok: boolean;
+  applied?: Record<string, unknown>;
+  summary?: string;
+  error?: string;
+};
+
+function normalizeOverlapTokens(text: string): string[] {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[^\p{L}\p{N}'\s.-]/gu, " ")
+    .split(/\s+/)
+    .map((tok) => tok.replace(/^[.'-]+|[.'-]+$/g, ""))
+    .filter(Boolean);
+}
+
+function isSubstantialSingleTurnMatch(request: string, verbatim: string): boolean {
+  const a = normalizeOverlapTokens(request);
+  const b = normalizeOverlapTokens(verbatim);
+  if (a.length === 0 || b.length === 0) return false;
+  if (a.join(" ") === b.join(" ")) return true;
+  const setA = new Set(a);
+  const setB = new Set(b);
+  let shared = 0;
+  for (const token of setA) {
+    if (setB.has(token)) shared += 1;
+  }
+  const maxUnique = Math.max(setA.size, setB.size);
+  const overlap = shared / maxUnique;
+  const lenRatio = Math.min(a.length, b.length) / Math.max(a.length, b.length);
+  return overlap >= 0.9 && lenRatio >= 0.85;
+}
+
+/**
+ * Combine the Realtime model's `send_to_brain` request with the user's verbatim spoken
+ * turns since the last handoff so dropped nouns, URLs, or hallucinated caveats never
+ * override what the user actually said.
+ */
+export function formatBrainHandoffMessage(
+  request: string,
+  verbatimTurns: ReadonlyArray<VerbatimVoiceTurn>,
+): string {
+  const cleanRequest = request.trim().slice(0, MAX_SEND_TO_BRAIN_CHARS);
+  const turns = verbatimTurns
+    .map((t) => t.text.trim())
+    .filter((t) => t.length > 0);
+
+  if (turns.length === 0) {
+    return cleanRequest;
+  }
+
+  if (turns.length === 1 && isSubstantialSingleTurnMatch(cleanRequest, turns[0])) {
+    return turns[0].slice(0, MAX_SEND_TO_BRAIN_CHARS);
+  }
+
+  // Keep the most recent verbatim turns within MAX_VERBATIM_HANDOFF_CHARS.
+  const selectedLines: string[] = [];
+  let verbatimChars = 0;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const line = `- "${turns[i]}"`;
+    const added = (selectedLines.length > 0 ? 1 : 0) + line.length;
+    if (selectedLines.length > 0 && verbatimChars + added > MAX_VERBATIM_HANDOFF_CHARS) {
+      break;
+    }
+    const clippedLine =
+      line.length > MAX_VERBATIM_HANDOFF_CHARS
+        ? `- "${turns[i].slice(0, MAX_VERBATIM_HANDOFF_CHARS - 6)}…"`
+        : line;
+    selectedLines.unshift(clippedLine);
+    verbatimChars += (selectedLines.length > 1 ? 1 : 0) + clippedLine.length;
+  }
+
+  const verbatimBlock =
+    `[Verbatim spoken transcript — trust this over any paraphrase or added caveat above]\n` +
+    selectedLines.join("\n");
+  const header = `[Voice handoff]\n`;
+  const separator = `\n\n`;
+  const maxRequestLen = Math.max(
+    120,
+    MAX_SEND_TO_BRAIN_CHARS - header.length - separator.length - verbatimBlock.length,
+  );
+  const clippedRequest =
+    cleanRequest.length > maxRequestLen ? `${cleanRequest.slice(0, maxRequestLen - 1)}…` : cleanRequest;
+
+  return `${header}${clippedRequest}${separator}${verbatimBlock}`.slice(0, MAX_SEND_TO_BRAIN_CHARS);
+}
 
 const ALLOWED_UI_VIEWS = new Set<string>(WORKSPACE_UI_VIEWS);
 
@@ -56,6 +163,14 @@ export type LiveToolDispatcherDeps = {
   isPinnedThreadActive?: () => boolean;
   /** Submit a request to the main smart-brain chat/session on the pinned thread. */
   onSubmitMessage: (text: string) => void | Promise<void>;
+  /** Return recent accepted verbatim user turns since the last send_to_brain handoff. */
+  getRecentVerbatimTurns?: () => ReadonlyArray<VerbatimVoiceTurn>;
+  /** Advance the last handoff watermark timestamp after send_to_brain submits. */
+  onMarkBrainHandoff?: (tsMs: number) => void;
+  /** Apply verbal voice output adjustments (speed, tone, volume) immediately. */
+  onAdjustVoiceSettings?: (
+    args: AdjustVoiceSettingsArgs,
+  ) => AdjustVoiceSettingsResult | Promise<AdjustVoiceSettingsResult>;
   /** Stop the currently running generation/turn on the pinned thread only. */
   onStopGeneration?: () => void;
   /** Plain-chat delivery callback for resolving decisions when no harness session is live. */
@@ -289,11 +404,64 @@ export class LiveToolDispatcher {
         if (!this.isPinnedActive()) {
           return { ok: false, error: "paused_away" };
         }
-        await this.deps.onSubmitMessage(text);
+        const verbatimTurns = this.deps.getRecentVerbatimTurns?.() ?? [];
+        const finalMessage = formatBrainHandoffMessage(text, verbatimTurns);
+        await this.deps.onSubmitMessage(finalMessage);
+        const lastTurnTs =
+          verbatimTurns.length > 0 ? verbatimTurns[verbatimTurns.length - 1].ts : this.now();
+        this.deps.onMarkBrainHandoff?.(lastTurnTs);
         return {
           ok: true,
           status: "submitted",
           note: "Submitted to the main workspace. Briefly acknowledge and stay responsive while it runs.",
+        };
+      }
+
+      case "adjust_voice_settings": {
+        if (!this.isPinnedActive()) {
+          return { ok: false, error: "paused_away" };
+        }
+        const cleanArgs: AdjustVoiceSettingsArgs = {};
+        if (args.speedDelta === "slower" || args.speedDelta === "faster" || args.speedDelta === "normal") {
+          cleanArgs.speedDelta = args.speedDelta;
+        }
+        if (typeof args.speechRate === "number" && Number.isFinite(args.speechRate)) {
+          cleanArgs.speechRate = clampVoiceSpeechRate(args.speechRate);
+        }
+        if (
+          typeof args.tonePreset === "string" &&
+          (args.tonePreset === "default" ||
+            args.tonePreset === "concise" ||
+            args.tonePreset === "direct" ||
+            args.tonePreset === "conversational" ||
+            args.tonePreset === "detailed")
+        ) {
+          cleanArgs.tonePreset = normalizeVoiceTonePreset(args.tonePreset);
+        }
+        if (args.volumeDelta === "quieter" || args.volumeDelta === "louder" || args.volumeDelta === "normal") {
+          cleanArgs.volumeDelta = args.volumeDelta;
+        }
+        if (
+          !cleanArgs.speedDelta &&
+          cleanArgs.speechRate === undefined &&
+          !cleanArgs.tonePreset &&
+          !cleanArgs.volumeDelta
+        ) {
+          return { ok: false, error: "no_setting_specified" };
+        }
+        if (!this.deps.onAdjustVoiceSettings) {
+          return { ok: false, error: "voice_settings_unavailable" };
+        }
+        const res = await this.deps.onAdjustVoiceSettings(cleanArgs);
+        if (!res.ok) {
+          return { ok: false, error: res.error || "adjust_failed" };
+        }
+        return {
+          ok: true,
+          status: "updated",
+          ...(res.applied ? { applied: res.applied } : {}),
+          ...(res.summary ? { summary: res.summary } : {}),
+          note: "Voice settings updated. Confirm briefly in the new style.",
         };
       }
 

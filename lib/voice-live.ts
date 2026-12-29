@@ -615,6 +615,8 @@ export type LiveResponseQueueOptions = {
   onWatchdogReset?: () => void;
   /** Optional callback fired right before a queued task dispatches (used to track user-initiated vs background responses). */
   onDispatch?: (kind: QueuedResponseKind, userInitiated?: boolean) => void;
+  /** Optional callback fired strictly between responses (after active ends, before the next queued task dispatches). */
+  onBeforeFlushNext?: () => void;
 };
 
 /**
@@ -631,6 +633,7 @@ export class LiveResponseQueue {
   private readonly watchdogMs: number;
   private readonly onWatchdogReset?: () => void;
   private readonly onDispatch?: (kind: QueuedResponseKind, userInitiated?: boolean) => void;
+  private readonly onBeforeFlushNext?: () => void;
   private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -641,6 +644,7 @@ export class LiveResponseQueue {
     this.watchdogMs = Math.max(0, opts.watchdogMs ?? DEFAULT_RESPONSE_WATCHDOG_MS);
     this.onWatchdogReset = opts.onWatchdogReset;
     this.onDispatch = opts.onDispatch;
+    this.onBeforeFlushNext = opts.onBeforeFlushNext;
   }
 
   get isActive(): boolean {
@@ -769,6 +773,9 @@ export class LiveResponseQueue {
 
   private flushNext(): void {
     if (this.active) return;
+    if (this.queue.length > 0) {
+      this.onBeforeFlushNext?.();
+    }
     while (this.queue.length > 0) {
       const next = this.queue.shift()!;
       if (this.dispatch(next)) return;
