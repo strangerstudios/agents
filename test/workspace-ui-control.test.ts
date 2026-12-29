@@ -645,6 +645,21 @@ test("workspace-ui-client: bounded event-ID dedupe and non-destructive apply-vs-
     uiClient.formatWorkspaceUiPromptLabel({ kind: "show_view", view: "changed" }, "Flint"),
     "Flint wants to open Changed",
   );
+
+  // Destructive guard reasons warn about unsaved changes and label the action "Discard & Open"
+  for (const destructiveReason of ["files_dirty", "context_edit", "skill_edit"] as const) {
+    assert.equal(uiClient.isDestructiveUiGuardReason(destructiveReason), true);
+    const meta = uiClient.formatWorkspaceUiPromptMeta({ kind: "open_file", path: "src/app.ts" }, destructiveReason, "Flint");
+    assert.equal(meta.title, "Flint wants to show src/app.ts");
+    assert.equal(meta.warning, "Unsaved changes will be lost.");
+    assert.equal(meta.openLabel, "Discard & Open");
+  }
+  for (const nonDestructiveReason of ["away_from_chat", "mobile"] as const) {
+    assert.equal(uiClient.isDestructiveUiGuardReason(nonDestructiveReason), false);
+    const meta = uiClient.formatWorkspaceUiPromptMeta({ kind: "show_view", view: "changed" }, nonDestructiveReason, "Flint");
+    assert.equal(meta.warning, null);
+    assert.equal(meta.openLabel, "Open");
+  }
 });
 
 // ─── 9. CLI `agents-cli show` end-to-end ───
@@ -670,8 +685,9 @@ test("agents-cli show: builds correct requests for <path>, --view, --thread, and
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   try {
-    const runShow = (args: string[], extraEnv: Record<string, string> = {}) =>
+    const runShow = (args: string[], extraEnv: Record<string, string> = {}, cwd: string = localRoot) =>
       execFileAsync(process.execPath, [cliPath, "show", ...args], {
+        cwd,
         env: {
           ...process.env,
           STRANGER_AGENTS_URL: baseUrl,
@@ -682,26 +698,35 @@ test("agents-cli show: builds correct requests for <path>, --view, --thread, and
         },
       });
 
-    // 1. Default current thread via HERDR_PANE_ID
-    const r1 = await runShow(["src/index.ts"], { HERDR_PANE_ID: "w1:p9" });
+    // 1. Default current thread via HERDR_PANE_ID — resolves relative path against process.cwd()
+    const r1 = await runShow(["src/index.ts"], { HERDR_PANE_ID: "w1:p9" }, localRoot);
     assert.equal(JSON.parse(r1.stdout).ok, true);
     assert.equal(recorded[0].method, "POST");
     assert.equal(recorded[0].path, "/api/threads/current/ui-action");
-    assert.deepEqual(recorded[0].body, { action: "open_file", path: "src/index.ts" });
+    assert.deepEqual(recorded[0].body, { action: "open_file", path: join(localRoot, "src", "index.ts") });
     assert.equal(recorded[0].headers["x-agents-pane"], "w1:p9");
     assert.equal(recorded[0].headers["authorization"], "Bearer fg_test_key");
 
-    // 2. --view with explicit --thread
+    // 2. Relative path from a project subfolder resolves against that subfolder's cwd
+    await runShow(["index.ts"], { HERDR_PANE_ID: "w1:p9" }, join(localRoot, "src"));
+    assert.deepEqual(recorded[1].body, { action: "open_file", path: join(localRoot, "src", "index.ts") });
+
+    // 3. file:// URL is preserved without cwd prefixing
+    const fileUrl = `file://${join(localRoot, "README.md")}`;
+    await runShow([fileUrl], { HERDR_PANE_ID: "w1:p9" }, join(localRoot, "src"));
+    assert.deepEqual(recorded[2].body, { action: "open_file", path: fileUrl });
+
+    // 4. --view with explicit --thread
     await runShow(["--view", "decisions", "--thread", "t_abc123"]);
-    assert.equal(recorded[1].path, "/api/threads/t_abc123/ui-action");
-    assert.deepEqual(recorded[1].body, { action: "show_view", view: "decisions" });
+    assert.equal(recorded[3].path, "/api/threads/t_abc123/ui-action");
+    assert.deepEqual(recorded[3].body, { action: "show_view", view: "decisions" });
 
-    // 3. <path> with --thread before path
-    await runShow(["--thread", "t_xyz", "README.md"]);
-    assert.equal(recorded[2].path, "/api/threads/t_xyz/ui-action");
-    assert.deepEqual(recorded[2].body, { action: "open_file", path: "README.md" });
+    // 5. <path> with --thread before path
+    await runShow(["--thread", "t_xyz", "README.md"], {}, localRoot);
+    assert.equal(recorded[4].path, "/api/threads/t_xyz/ui-action");
+    assert.deepEqual(recorded[4].body, { action: "open_file", path: join(localRoot, "README.md") });
 
-    // 4. Invalid args rejected with non-zero exit
+    // 6. Invalid args rejected with non-zero exit
     await assert.rejects(() => runShow([]), /Usage: agents-cli show/);
     await assert.rejects(() => runShow(["README.md", "--view", "files"]), /not both/);
     await assert.rejects(() => runShow(["--view", "bogus"]), /Invalid view/);

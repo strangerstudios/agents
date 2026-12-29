@@ -626,7 +626,9 @@ function parseShowArgs(argv) {
     return { threadId, body: { action: "show_view", view: flags.view } };
   }
 
-  return { threadId, body: { action: "open_file", path: pos[0] } };
+  const rawPath = pos[0];
+  const resolvedPath = /^file:\/\//i.test(rawPath) ? rawPath : resolve(process.cwd(), rawPath);
+  return { threadId, body: { action: "open_file", path: resolvedPath } };
 }
 
 const [,, resource, action, ...rest] = process.argv;

@@ -136,6 +136,11 @@ export function decideWorkspaceUiAction(
   return { kind: "apply", target };
 }
 
+/** True when opening the requested file/view immediately would discard unsaved edits in an open editor. */
+export function isDestructiveUiGuardReason(reason: WorkspaceUiGuardReason): boolean {
+  return reason === "files_dirty" || reason === "context_edit" || reason === "skill_edit";
+}
+
 /** Human-readable label for the non-destructive prompt banner. */
 export function formatWorkspaceUiPromptLabel(
   target: WorkspaceUiResolvedTarget,
@@ -146,4 +151,18 @@ export function formatWorkspaceUiPromptLabel(
     return `${actor} wants to show ${target.path}`;
   }
   return `${actor} wants to open ${VIEW_LABELS[target.view]}`;
+}
+
+/** Banner copy and primary action label accounting for whether opening discards unsaved edits. */
+export function formatWorkspaceUiPromptMeta(
+  target: WorkspaceUiResolvedTarget,
+  reason: WorkspaceUiGuardReason,
+  agentName?: string | null,
+): { title: string; warning: string | null; openLabel: string } {
+  const destructive = isDestructiveUiGuardReason(reason);
+  return {
+    title: formatWorkspaceUiPromptLabel(target, agentName),
+    warning: destructive ? "Unsaved changes will be lost." : null,
+    openLabel: destructive ? "Discard & Open" : "Open",
+  };
 }

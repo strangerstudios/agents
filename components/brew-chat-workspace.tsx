@@ -113,8 +113,9 @@ import { useVoiceMode, type ComposerVoice } from "@/lib/use-voice-mode";
 import { isVoiceModeAllowed, isWorkspaceVoicePending, type VoiceAssistantMessage, type VoiceBlockedState } from "@/lib/voice";
 import {
   decideWorkspaceUiAction,
-  formatWorkspaceUiPromptLabel,
+  formatWorkspaceUiPromptMeta,
   WorkspaceUiEventDeduper,
+  type WorkspaceUiGuardReason,
   type WorkspaceUiResolvedTarget,
 } from "@/lib/workspace-ui-client";
 import type { WorkspaceUiActionEvent } from "@/lib/workspace-ui-events";
@@ -682,6 +683,7 @@ export function BrewChatWorkspace() {
   const [pendingUiAction, setPendingUiAction] = useState<{
     event: WorkspaceUiActionEvent;
     target: WorkspaceUiResolvedTarget;
+    reason: WorkspaceUiGuardReason;
   } | null>(null);
   const applyWorkspaceUiTargetRef = useRef<(target: WorkspaceUiResolvedTarget, fromPrompt?: boolean) => void>(() => {});
   const handleWorkspaceUiActionRef = useRef<(ev: WorkspaceUiActionEvent) => void>(() => {});
@@ -3601,7 +3603,7 @@ export function BrewChatWorkspace() {
     });
     if (decision.kind === "ignore") return;
     if (decision.kind === "prompt") {
-      setPendingUiAction({ event: ev, target: decision.target });
+      setPendingUiAction({ event: ev, target: decision.target, reason: decision.reason });
       return;
     }
     setPendingUiAction(null);
@@ -5659,38 +5661,50 @@ export function BrewChatWorkspace() {
   return (
     <main className="relative h-full min-h-0 flex-1 overflow-hidden" style={{ background: "var(--fg-page-bg)", color: "var(--fg-text)" }}>
       {appUpdate.visible && <UpdateBanner onDismiss={appUpdate.dismiss} onReload={appUpdate.reload} />}
-      {pendingUiAction && pendingUiAction.event.threadId === activeThreadId && (
-        <div
-          aria-live="polite"
-          className="pointer-events-auto fixed bottom-4 right-4 z-50 flex max-w-md items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs shadow-lg"
-          role="status"
-          style={{ background: "var(--fg-elevated)", borderColor: "var(--fg-elevated-border)", color: "var(--fg-text)" }}
-        >
-          <span className="min-w-0 flex-1 truncate">
-            {formatWorkspaceUiPromptLabel(pendingUiAction.target, activeAgent?.name ?? branding.appName)}
-          </span>
-          <button
-            className="shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium transition hover:opacity-90"
-            onClick={() => {
-              const pending = pendingUiAction;
-              setPendingUiAction(null);
-              applyWorkspaceUiTargetRef.current(pending.target, true);
-            }}
-            style={{ background: "var(--fg-accent)", color: "var(--fg-accent-text)" }}
-            type="button"
+      {pendingUiAction && pendingUiAction.event.threadId === activeThreadId && (() => {
+        const promptMeta = formatWorkspaceUiPromptMeta(
+          pendingUiAction.target,
+          pendingUiAction.reason,
+          activeAgent?.name ?? branding.appName,
+        );
+        return (
+          <div
+            aria-live="polite"
+            className="pointer-events-auto fixed bottom-24 inset-x-3 z-50 flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs shadow-lg sm:inset-x-auto sm:bottom-4 sm:right-4 sm:max-w-md"
+            role="status"
+            style={{ background: "var(--fg-elevated)", borderColor: "var(--fg-elevated-border)", color: "var(--fg-text)" }}
           >
-            Open
-          </button>
-          <button
-            className="shrink-0 rounded-lg border px-2.5 py-1 text-xs font-medium transition hover:opacity-80"
-            onClick={() => setPendingUiAction(null)}
-            style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" }}
-            type="button"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
+            <div className="min-w-0 flex-1">
+              <div className="truncate">{promptMeta.title}</div>
+              {promptMeta.warning && (
+                <div className="mt-0.5 text-[11px]" style={{ color: "var(--fg-state-attention, rgb(245, 158, 11))" }}>
+                  {promptMeta.warning}
+                </div>
+              )}
+            </div>
+            <button
+              className="shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium transition hover:opacity-90"
+              onClick={() => {
+                const pending = pendingUiAction;
+                setPendingUiAction(null);
+                applyWorkspaceUiTargetRef.current(pending.target, true);
+              }}
+              style={{ background: "var(--fg-accent)", color: "var(--fg-accent-text)" }}
+              type="button"
+            >
+              {promptMeta.openLabel}
+            </button>
+            <button
+              className="shrink-0 rounded-lg border px-2.5 py-1 text-xs font-medium transition hover:opacity-80"
+              onClick={() => setPendingUiAction(null)}
+              style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" }}
+              type="button"
+            >
+              Dismiss
+            </button>
+          </div>
+        );
+      })()}
       {/* Mobile backdrop — tap to close the right pane overlay */}
       {isMobile && rightPaneOpen && (
         <div
