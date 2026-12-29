@@ -540,7 +540,7 @@ export function matchWakeWord(text: string, wakePhrase?: string): WakeWordMatch 
     const canonical = words[0].toLowerCase();
     const candidates = [canonical, ...(WAKE_WORD_ALIASES[canonical] ?? [])];
     const namesPattern = candidates.join("|");
-    corePattern = `(?:(?:hey|hi|yo|okay|ok|hello|alright|all\\s+right|um|uh|oh|so)(?:[,!?:;.\\u2014\\u2013\\-]*\\s+|[,!?:;\\u2014\\u2013]+\\s*))?(?:${namesPattern})`;
+    corePattern = `(?:(?:hey|hi|yo|okay|ok|hello|alright|all\\s+right|um|uh)(?:[,!?:;.\\u2014\\u2013\\-]*\\s+|[,!?:;\\u2014\\u2013]+\\s*))?(?:${namesPattern})`;
   } else {
     corePattern = words
       .map((w) => w.toLowerCase())

@@ -369,6 +369,8 @@ export function useVoiceMode({
   const ambientRawSlotTextsRef = useRef<Map<number, { text: string; playChunkEarcon: boolean }>>(new Map());
   const ambientLiveStandbyActiveRef = useRef(false);
   const ambientLiveStandbyControllersRef = useRef<Set<AbortController>>(new Set());
+  const ambientStandbyClipSeqRef = useRef(0);
+  const ambientLiveWakeMinSeqRef = useRef(0);
   const ambientLiveConnectingRef = useRef(false);
   const ambientLivePendingPostConnectTextsRef = useRef<string[]>([]);
   const prevAmbientPendingUpdatesRef = useRef(0);
@@ -908,6 +910,7 @@ export function useVoiceMode({
       }
       ambientLiveStandbyControllersRef.current.clear();
       ambientLivePendingPostConnectTextsRef.current = [];
+      ambientLiveWakeMinSeqRef.current = 0;
     }
     stopRecorder("discard");
     workletCaptureRef.current?.setPaused(true);
@@ -942,7 +945,7 @@ export function useVoiceMode({
 
   const handleAmbientLiveStandbyClipRef = useRef<(clip: Blob) => Promise<void>>(async () => {});
 
-  const connectLiveFromAmbientStandby = useCallback(async (opts?: { initialUserText?: string }): Promise<boolean> => {
+  const connectLiveFromAmbientStandby = useCallback(async (opts?: { initialUserText?: string; wakeClipSeq?: number }): Promise<boolean> => {
     if (
       !activeSessionRef.current ||
       pausedAwayRef.current ||
@@ -959,6 +962,8 @@ export function useVoiceMode({
     if (!threadId || !stream) return false;
 
     const hasInitialCommand = Boolean(opts?.initialUserText?.trim());
+    // Record wake cutoff sequence so any older in-flight pre-wake chatter clip resolving late is discarded.
+    ambientLiveWakeMinSeqRef.current = opts?.wakeClipSeq ?? ambientStandbyClipSeqRef.current;
     ambientLiveConnectingRef.current = true;
     ambientLivePendingPostConnectTextsRef.current = [];
     // M2: on bare wake ("Hey Flint"), keep local capture hot during the 1-2s Live connect so follow-up speech is buffered and forwarded instead of dropped.
@@ -1029,6 +1034,7 @@ export function useVoiceMode({
       return;
     }
 
+    const clipSeq = ++ambientStandbyClipSeqRef.current;
     const controller = new AbortController();
     ambientLiveStandbyControllersRef.current.add(controller);
     try {
@@ -1047,8 +1053,9 @@ export function useVoiceMode({
       const wakePhrase = getActiveAmbientWakePhrase();
       const wake = wakePhrase ? matchWakeWord(trimmed, wakePhrase) : { matched: false, bareWake: false, strippedText: "" };
 
-      // M2: If a clip finishes while wake-connect is in flight, buffer it to forward immediately on connect!
+      // M2: If a clip finishes while wake-connect is in flight, buffer it ONLY if it started after the wake cutoff.
       if (ambientLiveConnectingRef.current) {
+        if (clipSeq <= ambientLiveWakeMinSeqRef.current) return;
         const clean = wake.matched ? wake.strippedText : trimmed;
         if (clean) {
           ambientLivePendingPostConnectTextsRef.current.push(clean);
@@ -1056,8 +1063,9 @@ export function useVoiceMode({
         return;
       }
 
-      // M2: If Live connected while this buffered clip was transcribing, forward its text straight into the Live session!
+      // M2: If Live connected while this clip was transcribing, forward ONLY post-wake clips (never stale pre-wake chatter).
       if (liveVoiceRef.current.isConnected()) {
+        if (clipSeq <= ambientLiveWakeMinSeqRef.current) return;
         const clean = wake.matched ? wake.strippedText : trimmed;
         if (clean) {
           liveVoiceRef.current.sendUserText(clean);
@@ -1072,6 +1080,7 @@ export function useVoiceMode({
       }
       void connectLiveFromAmbientStandby({
         initialUserText: wake.bareWake ? undefined : wake.strippedText,
+        wakeClipSeq: clipSeq,
       });
     } catch {
       // Ignore transient/aborted standby transcription errors silently without breaking standby.

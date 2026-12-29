@@ -292,7 +292,7 @@ test("Ambient pure helpers: isAmbientAgentNameSupported, resolveAmbientWakePhras
     strippedText: "check tests",
   });
 
-  // m7: Optional leading filler words ("um", "uh", "oh", "so") before single-word wake
+  // m7: Optional leading filler words ("um", "uh") match; "so" and "oh" do NOT false-wake
   assert.deepEqual(voice.matchWakeWord("Um, Flint, check logs", "Flint"), {
     matched: true,
     bareWake: false,
@@ -303,15 +303,15 @@ test("Ambient pure helpers: isAmbientAgentNameSupported, resolveAmbientWakePhras
     bareWake: false,
     strippedText: "what's the status?",
   });
-  assert.deepEqual(voice.matchWakeWord("Oh, Flint! Pull up the plan", "Flint"), {
-    matched: true,
+  assert.deepEqual(voice.matchWakeWord("So Flint was saying that", "Flint"), {
+    matched: false,
     bareWake: false,
-    strippedText: "Pull up the plan",
+    strippedText: "",
   });
-  assert.deepEqual(voice.matchWakeWord("So Flint, ready?", "Flint"), {
-    matched: true,
+  assert.deepEqual(voice.matchWakeWord("Oh Flint is so slow", "Flint"), {
+    matched: false,
     bareWake: false,
-    strippedText: "ready?",
+    strippedText: "",
   });
 
   // Bare wake words
@@ -1394,16 +1394,24 @@ test("Advisor R1 M2: Live standby does not split on chunkPauseMs and forwards sp
   const endSilence = voice.stepVad(vad, 0.002, 4050, standbyVadCfg);
   assert.equal(endSilence.shouldCommit, true);
 
-  // Now verify mounted bare-wake connect buffering: Clip 1 = "Hey Flint" starts slow Live connect; Clip 2 = "what's on my calendar?" arrives while connect is in flight -> forwarded via input_text + response.create once connected!
+  // Now verify mounted bare-wake connect buffering + Advisor R2 sequence gate:
+  // Clip 0 (pre-wake chatter "pull the boss left") starts BEFORE wake and resolves LATE after connect -> MUST BE DISCARDED!
+  // Clip 1 ("Hey Flint") starts slow bare-wake Live connect; Clip 2 ("what's on my calendar?") arrives AFTER wake during connect -> forwarded via input_text + response.create!
+  let resolvePreWakeChatter!: (s: string) => void;
   let resolveLiveConnect!: () => void;
   let activeClient!: { sent: Array<Record<string, unknown>>; emitEvent: (ev: Record<string, unknown>) => void };
-  const transcribeQueue = ["Hey Flint", "what's on my calendar?"];
+  const transcribeQueue: Array<() => Promise<string>> = [
+    () => new Promise<string>((r) => { resolvePreWakeChatter = r; }),
+    async () => "Hey Flint",
+    async () => "what's on my calendar?",
+  ];
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = (init?.method || "GET").toUpperCase();
     if (url.endsWith("/api/transcribe")) {
-      return Response.json({ text: transcribeQueue.shift() ?? "" });
+      const next = transcribeQueue.shift();
+      return Response.json({ text: next ? await next() : "" });
     }
     if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
       return Response.json({ sdp: "v=0\r\n", callId: "rtc_m2_buf", model: "gpt-realtime-2.1-mini", voice: "marin" });
@@ -1446,6 +1454,12 @@ test("Advisor R1 M2: Live standby does not split on chunkPauseMs and forwards sp
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
 
+    // Clip 0 (pre-wake chatter) starts transcribing slowly BEFORE the wake!
+    const rec0 = activeRecorders[activeRecorders.length - 1];
+    assert.ok(rec0 && rec0.state === "recording");
+    await act(async () => { rec0.stop(); });
+    await flushTicks(2);
+
     // Clip 1 ("Hey Flint") triggers bare-wake Live connect (still in flight)
     const rec1 = activeRecorders[activeRecorders.length - 1];
     assert.ok(rec1 && rec1.state === "recording");
@@ -1453,19 +1467,22 @@ test("Advisor R1 M2: Live standby does not split on chunkPauseMs and forwards sp
     await flushTicks(4);
     assert.equal(latestVoice.state, "connecting");
 
-    // While Live connect is still in flight, Clip 2 ("what's on my calendar?") commits!
+    // While Live connect is still in flight, Clip 2 ("what's on my calendar?") commits AFTER wake!
     const rec2 = activeRecorders[activeRecorders.length - 1];
     assert.ok(rec2 && rec2.state === "recording", "bare-wake connect must keep local capture active to buffer follow-up speech");
     await act(async () => { rec2.stop(); });
     await flushTicks(4);
 
-    // Now finish Live WebRTC connect -> buffered text is immediately injected via conversation.item.create + response.create!
+    // Now finish Live WebRTC connect AND resolve the stale pre-wake chatter clip late!
     await act(async () => { resolveLiveConnect(); });
+    await flushTicks(4);
+    await act(async () => { resolvePreWakeChatter("pull the boss left"); });
     await flushTicks(6);
 
     assert.equal(latestVoice.liveConnected, true);
-    const createItem = activeClient.sent.find((e) => e.type === "conversation.item.create");
-    assert.deepEqual(createItem, {
+    const createdItems = activeClient.sent.filter((e) => e.type === "conversation.item.create");
+    assert.equal(createdItems.length, 1, "stale pre-wake chatter clip resolving late must be discarded by sequence gate");
+    assert.deepEqual(createdItems[0], {
       type: "conversation.item.create",
       item: {
         type: "message",
