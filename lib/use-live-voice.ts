@@ -760,6 +760,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       case "conversation.item.input_audio_transcription.failed": {
         pendingManualCommitRef.current = false;
         pendingManualSpeechStartMsRef.current = null;
+        lastSpeechStoppedPerfRef.current = null;
         if (!queue.isActive && playbackStartedAtRef.current === null) {
           optsRef.current.onStateChange("listening");
         }
@@ -805,6 +806,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           agentName: optsRef.current.ambientMode && ambientWakePhrase ? ambientWakePhrase : optsRef.current.agentName,
         });
         if (jv.code !== "ok") {
+          lastSpeechStoppedPerfRef.current = null;
           optsRef.current.debugBus?.emit({
             kind: "verdict",
             code: jv.code,
@@ -843,6 +845,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
         // Ambient mode gate: check wake-word / follow-up window BEFORE shouldIgnoreTurn so bare "Hey Flint" isn't dropped.
         if (ambientGating && !inFollowUp && !wake?.matched && !canConfirmByVoice) {
+          lastSpeechStoppedPerfRef.current = null;
           optsRef.current.debugBus?.emit({
             kind: "verdict",
             code: "no_wake_word",
@@ -961,6 +964,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           wakeMatched: Boolean(wake?.matched),
         });
         if (ignoreVerdict.ignore) {
+          lastSpeechStoppedPerfRef.current = null;
           optsRef.current.debugBus?.emit({
             kind: "verdict",
             code: ignoreVerdict.code,
@@ -1038,22 +1042,25 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         resetIdleTimer();
         queue.onResponseCreated();
         ensureMicRmsSampler();
-        const nowPerf = perfNow();
-        const refPerf = lastSpeechStoppedPerfRef.current ?? lastTurnAcceptedPerfRef.current;
-        optsRef.current.debugBus?.emit({
-          kind: "latency",
-          code: "response_created",
-          label: "Response created",
-          turnId: lastTurnIdRef.current,
-          latencyMs: refPerf !== null ? Math.max(0, Math.round(nowPerf - refPerf)) : undefined,
-          perfMs: nowPerf,
-        });
         const resp = ev.response as { id?: unknown; metadata?: { kind?: unknown } } | undefined;
-        if (typeof resp?.id === "string" && resp.metadata?.kind) {
+        const isAside = Boolean(resp?.metadata?.kind);
+        if (typeof resp?.id === "string" && isAside) {
           asideResponseIdsRef.current.add(resp.id);
-          if (resp.metadata.kind === "decision_proposal") {
+          if (resp.metadata?.kind === "decision_proposal") {
             activeProposalResponseIdRef.current = resp.id;
           }
+        }
+        const refPerf = lastSpeechStoppedPerfRef.current ?? lastTurnAcceptedPerfRef.current;
+        if (!isAside && refPerf !== null) {
+          const nowPerf = perfNow();
+          optsRef.current.debugBus?.emit({
+            kind: "latency",
+            code: "response_created",
+            label: "Response created",
+            turnId: lastTurnIdRef.current,
+            latencyMs: Math.max(0, Math.round(nowPerf - refPerf)),
+            perfMs: nowPerf,
+          });
         }
         break;
       }
@@ -1072,8 +1079,10 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         resetIdleTimer();
         ensureMicRmsSampler();
         playbackStartedAtRef.current = Date.now();
+        const evRespId = typeof ev.response_id === "string" ? ev.response_id : null;
+        const isAsideAudio = evRespId !== null && asideResponseIdsRef.current.has(evRespId);
         const refPerf = lastSpeechStoppedPerfRef.current ?? lastTurnAcceptedPerfRef.current;
-        if (refPerf !== null) {
+        if (!isAsideAudio && refPerf !== null) {
           const nowPerf = perfNow();
           optsRef.current.debugBus?.emit({
             kind: "latency",
@@ -1089,7 +1098,6 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         if (typeof ev.item_id === "string") {
           activeAssistantItemIdRef.current = ev.item_id;
         }
-        const evRespId = typeof ev.response_id === "string" ? ev.response_id : null;
         if (
           proposalReadbackStateRef.current === "queued" &&
           activeProposalResponseIdRef.current !== null &&

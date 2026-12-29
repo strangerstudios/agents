@@ -1102,7 +1102,10 @@ export function useVoiceMode({
         perfMs: donePerf,
       });
       const trimmed = text.trim();
-      if (!trimmed) return;
+      if (!trimmed) {
+        dictateSpeechStoppedPerfRef.current = null;
+        return;
+      }
 
       const wakePhrase = getActiveAmbientWakePhrase();
       const wake = wakePhrase ? matchWakeWord(trimmed, wakePhrase) : { matched: false, bareWake: false, strippedText: "" };
@@ -1144,6 +1147,7 @@ export function useVoiceMode({
       if (!ambientLiveStandbyActiveRef.current) return;
       if (!wake.matched) {
         // Silently discard unaddressed room chatter in Ambient Live Standby.
+        dictateSpeechStoppedPerfRef.current = null;
         debugBus.emit({
           kind: "verdict",
           code: "no_wake_word",
@@ -1155,6 +1159,9 @@ export function useVoiceMode({
           counters: { droppedTurns: 1 },
         });
         return;
+      }
+      if (wake.bareWake) {
+        dictateSpeechStoppedPerfRef.current = null;
       }
       debugBus.emit({
         kind: "verdict",
@@ -1173,6 +1180,7 @@ export function useVoiceMode({
         wakeClipSeq: clipSeq,
       });
     } catch {
+      dictateSpeechStoppedPerfRef.current = null;
       // Ignore transient/aborted standby transcription errors silently without breaking standby.
     } finally {
       ambientLiveStandbyControllersRef.current.delete(controller);
@@ -2112,6 +2120,7 @@ export function useVoiceMode({
             resolvedText = "";
             playChunk = false;
             ambientDroppedInTurnRef.current = true;
+            dictateSpeechStoppedPerfRef.current = null;
             if (entry.text.trim()) {
               debugBus.emit({
                 kind: "verdict",
@@ -2127,6 +2136,7 @@ export function useVoiceMode({
             resolvedText = "";
             playChunk = false;
             ambientBareWakeInTurnRef.current = true;
+            dictateSpeechStoppedPerfRef.current = null;
             debugBus.emit({
               kind: "verdict",
               code: "bare_wake",
@@ -2468,10 +2478,16 @@ export function useVoiceMode({
       while (segmentPromisesRef.current.size > 0) {
         const pending = [...segmentPromisesRef.current.values()];
         await Promise.all(pending);
-        if (gen !== draftGenRef.current || !activeSessionRef.current || pausedAwayRef.current) return;
+        if (gen !== draftGenRef.current || !activeSessionRef.current || pausedAwayRef.current) {
+          dictateSpeechStoppedPerfRef.current = null;
+          return;
+        }
       }
 
-      if (gen !== draftGenRef.current || !activeSessionRef.current || pausedAwayRef.current) return;
+      if (gen !== draftGenRef.current || !activeSessionRef.current || pausedAwayRef.current) {
+        dictateSpeechStoppedPerfRef.current = null;
+        return;
+      }
 
       const failedCount = segmentErrorsRef.current.size;
       const firstErr = segmentErrorsRef.current.values().next().value as Error | undefined;
@@ -2480,6 +2496,7 @@ export function useVoiceMode({
 
       // Handle total transcription failure or empty clip inline without self-cancelling via draftGenRef bump.
       if (!text) {
+        dictateSpeechStoppedPerfRef.current = null;
         resetDraft();
         if (commitTokenRef.current === commitToken) {
           committingDraftRef.current = false;
@@ -2502,6 +2519,7 @@ export function useVoiceMode({
 
       // Never silently submit truncated partial text when one or more segments failed after retry.
       if (failedCount > 0) {
+        dictateSpeechStoppedPerfRef.current = null;
         segmentErrorsRef.current.clear();
         draftPausedRef.current = true;
         setDraftPaused(true);
@@ -2566,6 +2584,7 @@ export function useVoiceMode({
       }
       syncReplyGuard();
     } catch (err) {
+      dictateSpeechStoppedPerfRef.current = null;
       if (!activeSessionRef.current) return;
       if (phase === "transcribe" && gen !== draftGenRef.current) return;
       if (phase === "submit" && armedGen !== null && ttsGenRef.current !== armedGen) return;
@@ -3647,6 +3666,7 @@ export function useVoiceMode({
     const wasCommitting = committingDraftRef.current;
     commitTokenRef.current += 1;
     committingDraftRef.current = false;
+    dictateSpeechStoppedPerfRef.current = null;
     transcribeAbortRef.current?.abort();
     transcribeAbortRef.current = null;
     closeStreamingGate({ clearBuffer: true, clearRing: true });
@@ -3811,26 +3831,10 @@ export function useVoiceMode({
       state !== "speaking" ||
       muted ||
       pausedAway ||
+      !prefs.voiceBargeIn ||
+      (prefs.ambientMode && ambientSupported) ||
       !activeSessionRef.current
     ) {
-      return;
-    }
-    if (!prefs.voiceBargeIn) {
-      debugBus.emit({
-        kind: "barge",
-        code: "barge_suppressed",
-        label: "Barge-in suppressed",
-        detail: "disabled",
-      });
-      return;
-    }
-    if (prefs.ambientMode && ambientSupported) {
-      debugBus.emit({
-        kind: "barge",
-        code: "barge_suppressed",
-        label: "Barge-in suppressed",
-        detail: "ambient",
-      });
       return;
     }
     const analyser = inputAnalyserRef.current;

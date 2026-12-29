@@ -171,7 +171,15 @@ export function WorkspaceViewMenu({
         );
       })}
       {overflow.length > 0 && (
-        <div className="relative flex" ref={wrapRef}>
+        <div
+          className="relative flex"
+          onBlur={(e) => {
+            if (menuOpen && !wrapRef.current?.contains(e.relatedTarget as Node | null)) {
+              setMenuOpen(false);
+            }
+          }}
+          ref={wrapRef}
+        >
           <button
             ref={triggerRef}
             aria-expanded={effectiveMenuOpen}
@@ -204,10 +212,8 @@ export function WorkspaceViewMenu({
               aria-label="More views"
               className="absolute right-0 top-full z-40 mt-1 min-w-[14rem] max-w-[18rem] rounded-lg border p-1 shadow-lg"
               onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  closeMenu(true);
+                if (e.key === "Tab") {
+                  setMenuOpen(false);
                   return;
                 }
                 const items = itemRefs.current.slice(0, overflow.length).filter((el): el is HTMLButtonElement => el !== null);

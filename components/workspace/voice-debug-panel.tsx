@@ -233,8 +233,19 @@ function VoiceDebugPanelInner({
       const ctx = canvas.getContext?.("2d");
       if (!ctx) return;
 
-      const w = canvas.width;
-      const h = canvas.height;
+      const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+      const cssW = canvas.clientWidth || 320;
+      const cssH = canvas.clientHeight || 64;
+      const targetW = Math.max(1, Math.round(cssW * dpr));
+      const targetH = Math.max(1, Math.round(cssH * dpr));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      ctx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
+
+      const w = cssW;
+      const h = cssH;
       ctx.clearRect(0, 0, w, h);
 
       // Subtle background grid

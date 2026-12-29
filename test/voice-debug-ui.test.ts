@@ -201,15 +201,33 @@ test("useVoiceMode + useLiveVoice emit structured verdicts for Live low_confiden
       });
     });
 
-    // 2. Live ambient no_wake_word drop (redactable: true)
+    // 2. Live ambient no_wake_word drop (redactable: true) — also clears stale speech_stopped ref!
     await act(async () => {
+      onLiveEvent!({ type: "input_audio_buffer.speech_stopped" });
       onLiveEvent!({
         type: "conversation.item.input_audio_transcription.completed",
         item_id: "item_nowake",
         transcript: "guys rotate to the left flank",
         logprobs: [{ logprob: -0.15 }],
       });
+      // A progress aside or unsolicited response arriving after a dropped turn must NOT emit stale latency.
+      onLiveEvent!({ type: "response.created", response: { id: "resp_aside", metadata: { kind: "progress" } } });
+      onLiveEvent!({ type: "output_audio_buffer.started", item_id: "asst_aside", response_id: "resp_aside" });
+      onLiveEvent!({ type: "output_audio_buffer.stopped", response_id: "resp_aside" });
+      onLiveEvent!({ type: "response.done", response: { id: "resp_aside" } });
     });
+
+    const snapAfterDrop = latestVoice.debugBus.getSnapshot();
+    assert.equal(
+      snapAfterDrop.events.filter((e) => e.code === "response_created").length,
+      0,
+      "aside/post-drop response.created must not emit stale latency",
+    );
+    assert.equal(
+      snapAfterDrop.events.filter((e) => e.code === "first_audio").length,
+      0,
+      "aside/post-drop audio must not emit stale first_audio latency",
+    );
 
     // 3. Live accepted turn (with wake word)
     await act(async () => {
@@ -406,6 +424,15 @@ test("WorkspaceViewMenu `⋯` popover handles Escape preventDefault + focus retu
     assert.equal(windowSawUnpreventedEscape, false, "window handler must not see unprevented Escape");
     assert.equal(m.container.querySelector('[role="menu"]'), null, "menu should close on Escape");
     assert.equal(win.document.activeElement, trigger, "focus should return to `⋯` trigger on Escape");
+
+    // Re-open and verify Tab closes the menu cleanly
+    await act(async () => { trigger.click(); });
+    const tabItems = [...m.container.querySelectorAll('[role="menuitemcheckbox"]')] as HTMLButtonElement[];
+    assert.equal(tabItems.length, 2);
+    await act(async () => {
+      tabItems[0].dispatchEvent(new win.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    });
+    assert.equal(m.container.querySelector('[role="menu"]'), null, "Tab should close menu");
 
     // Re-open and verify outside pointerdown closes the menu
     await act(async () => { trigger.click(); });
