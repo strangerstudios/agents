@@ -576,6 +576,59 @@ async function handleDrive(subAction, argv) {
   process.exit(1);
 }
 
+const SHOW_VIEWS = new Set(["files", "artifacts", "changed", "decisions"]);
+const SHOW_VALUE_FLAGS = new Set(["view", "thread", "url", "key", "link-thread"]);
+
+/**
+ * Parse `agents-cli show` arguments:
+ *   agents-cli show <path> [--thread <id>]
+ *   agents-cli show --view <files|artifacts|changed|decisions> [--thread <id>]
+ *
+ * Requires STRANGER_AGENTS_URL and STRANGER_AGENTS_API_KEY (or --url / --key),
+ * matching other agents-cli commands; without --thread, targets `current` and
+ * relies on X-Agents-Thread (STRANGER_AGENTS_THREAD_ID) / X-Agents-Pane (HERDR_PANE_ID).
+ */
+function parseShowArgs(argv) {
+  const pos = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg.startsWith("--")) {
+      const key = arg.slice(2);
+      if (SHOW_VALUE_FLAGS.has(key)) {
+        if (i + 1 >= argv.length || argv[i + 1].startsWith("--")) {
+          return { error: `Flag --${key} requires a value.` };
+        }
+        flags[key] = argv[++i];
+      } else {
+        return { error: `Unknown flag for show: ${arg}` };
+      }
+    } else {
+      pos.push(arg);
+    }
+  }
+
+  if (flags.view && pos.length > 0) {
+    return { error: "Pass either a file <path> or --view <view>, not both." };
+  }
+  if (!flags.view && pos.length === 0) {
+    return { error: "Usage: agents-cli show <path> | --view <files|artifacts|changed|decisions> [--thread <id>]" };
+  }
+  if (pos.length > 1) {
+    return { error: "Too many positional arguments. Usage: agents-cli show <path> [--thread <id>]" };
+  }
+
+  const threadId = flags.thread || "current";
+  if (flags.view) {
+    if (!SHOW_VIEWS.has(flags.view)) {
+      return { error: `Invalid view "${flags.view}". Expected one of: files, artifacts, changed, decisions.` };
+    }
+    return { threadId, body: { action: "show_view", view: flags.view } };
+  }
+
+  return { threadId, body: { action: "open_file", path: pos[0] } };
+}
+
 const [,, resource, action, ...rest] = process.argv;
 const positional = rest.filter((a, i) => !a.startsWith("--") && (i === 0 || !rest[i - 1]?.startsWith("--")));
 
@@ -599,6 +652,7 @@ Resources:
   jobs                  Background jobs: types, list, get, enqueue <type> --input JSON, cancel
   models                List available models
   chat                  Stream a chat message
+  show                  Open a file or switch the 3rd-column workspace panel view in the active chat
   feeds                 Manage per-agent feed subscriptions + research
   drive                 Browse, download (cached), upload, move, and Trash Google Drive files (uses AGENTS_GOOGLE_API)
   health tools          Which chat tools are hidden for missing config (admin; exit 2 if any)
@@ -650,6 +704,14 @@ Drive (Google Drive via AGENTS_GOOGLE_API in workspace sessions):
   drive mkdir <name> [--folder <id>]            Create a folder
   drive mv <fileId> [--name <n>] [--to <id>]    Rename and/or move a file
   drive trash <fileId> / restore <fileId>       Move to or restore from Trash (no permanent delete)
+
+Show (3rd-column workspace UI control; requires STRANGER_AGENTS_URL + STRANGER_AGENTS_API_KEY):
+  show <path> [--thread <id>]                   Open a workspace file in the chat's 3rd column
+  show --view <files|artifacts|changed|decisions> [--thread <id>]
+                                                Switch the chat's 3rd-column workspace panel view
+
+  Without --thread, targets the current session chat via STRANGER_AGENTS_THREAD_ID
+  or HERDR_PANE_ID (sent as X-Agents-Thread / X-Agents-Pane to /api/threads/current/ui-action).
 
 Environment:
   STRANGER_AGENTS_URL      Base URL (default: http://localhost:3017)
@@ -971,6 +1033,12 @@ Flags:
     case "chat": {
       if (!action || !positional[0]) { console.error("Usage: agents-cli chat <thread-id> \"message\" [--model X]"); process.exit(1); }
       await streamChat(action, positional[0], getFlag("model") || "auto");
+      break;
+    }
+    case "show": {
+      const parsed = parseShowArgs(process.argv.slice(3));
+      if (parsed.error) { console.error(parsed.error); process.exit(1); }
+      out(await api("POST", `/api/threads/${encodeURIComponent(parsed.threadId)}/ui-action`, parsed.body));
       break;
     }
     case "drive": {

@@ -616,6 +616,7 @@ function WorkspaceFiles({
   readOnly = false,
   isAdmin = false,
   onRefreshingChange,
+  onDirtyChange,
 }: {
   workspace: Workspace;
   refreshNonce: number;
@@ -631,6 +632,7 @@ function WorkspaceFiles({
   readOnly?: boolean;
   isAdmin?: boolean;
   onRefreshingChange?: (refreshing: boolean) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [filePath, setFilePath] = useState<string | null>(null);
   const [openPublished, setOpenPublished] = useState<SmartPublishedItem | null>(null);
@@ -667,6 +669,14 @@ function WorkspaceFiles({
   useEffect(() => {
     onRefreshingChange?.(treeRefreshing || smartFiles.loading);
   }, [treeRefreshing, smartFiles.loading, onRefreshingChange]);
+
+  useEffect(() => {
+    onDirtyChange?.(dirty && filePath !== null);
+  }, [dirty, filePath, onDirtyChange]);
+
+  useEffect(() => () => {
+    onDirtyChange?.(false);
+  }, [onDirtyChange]);
 
   // Reset per-thread transient preview/navigation state when switching threads.
   useEffect(() => {
@@ -2248,6 +2258,7 @@ export function WorkspacePane({
   threadReadOnly = false,
   isAdmin = false,
   onRefreshingChange,
+  onDirtyChange,
 }: {
   workspaceId: string | null;
   onWorkspaceChange: (id: string | null) => void;
@@ -2270,6 +2281,8 @@ export function WorkspacePane({
   threadReadOnly?: boolean;
   isAdmin?: boolean;
   onRefreshingChange?: (refreshing: boolean) => void;
+  /** Reports whether the file editor inside this pane currently has unsaved changes. */
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -2324,6 +2337,7 @@ export function WorkspacePane({
           headerInCard={headerInCard}
           isAdmin={isAdmin}
           onBreadcrumb={onBreadcrumb}
+          onDirtyChange={onDirtyChange}
           onRefreshingChange={onRefreshingChange}
           onShowAllFiles={onShowAllFiles}
           openPath={openPath}

@@ -48,7 +48,7 @@ function buildDynamicGroup(
   }
   // Workspace sessions re-root file + shell tools to the workspace dir.
   if (groupName === "files" && ctx.workspace) {
-    return createFileTools({ workspace: ctx.workspace, threadId: ctx.threadId }) as ToolMap;
+    return createFileTools({ workspace: ctx.workspace, threadId: ctx.threadId, user: ctx.user }) as ToolMap;
   }
   if (groupName === "shell" && ctx.workspace) {
     return createShellTools({ workspace: ctx.workspace }) as ToolMap;

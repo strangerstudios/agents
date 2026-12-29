@@ -14,8 +14,14 @@
 import type { ManagedWorker, OrchestratorDecision } from "./orchestrator/store";
 import { resolveDecisionClient } from "./orchestrator/resolve-client";
 import { isStrictVoiceConfirmation } from "./voice-live";
+import {
+  WORKSPACE_UI_VIEWS,
+  type WorkspaceUiActionEvent,
+  type WorkspaceUiView,
+} from "./workspace-ui-events";
 
 export const MAX_SEND_TO_BRAIN_CHARS = 4_000;
+export const MAX_LIVE_WORKSPACE_PATH_CHARS = 512;
 export const LIVE_DECISION_CONFIRM_TTL_MS = 20_000;
 /** Upper bound while awaiting fixed proposal read-back playback to finish before TTL starts. */
 export const LIVE_DECISION_READBACK_GRACE_MS = 15_000;
@@ -23,10 +29,13 @@ export const LIVE_DECISION_READBACK_GRACE_MS = 15_000;
 export const ALLOWED_LIVE_TOOLS = new Set<string>([
   "send_to_brain",
   "stop_work",
+  "show_in_workspace",
   "check_work_status",
   "list_decisions",
   "resolve_decision",
 ]);
+
+const ALLOWED_UI_VIEWS = new Set<string>(WORKSPACE_UI_VIEWS);
 
 export type PendingVoiceDecision = {
   decisionId: string;
@@ -57,6 +66,10 @@ export type LiveToolDispatcherDeps = {
   onPendingDecisionChange?: (pending: PendingVoiceDecision | null) => void;
   /** Trigger decisions panel refresh after a voice resolve. */
   onDecisionsRefresh?: () => void;
+  /** Optional gate reflecting whether the pinned thread has a local workspace panel. */
+  hasWorkspaceFiles?: () => boolean;
+  /** Direct local applier callback (deduplicated with SSE by server-returned event id). */
+  onWorkspaceUiAction?: (ev: WorkspaceUiActionEvent) => void;
   /** Optional custom fetch implementation (for tests). */
   fetchImpl?: typeof fetch;
   /** Optional clock override (for deterministic TTL tests). */
@@ -293,6 +306,112 @@ export class LiveToolDispatcher {
           ok: true,
           status: "stopped",
           note: "Stopped the active turn on this thread.",
+        };
+      }
+
+      case "show_in_workspace": {
+        if (this.deps.hasWorkspaceFiles && !this.deps.hasWorkspaceFiles()) {
+          return {
+            ok: false,
+            error: "workspace_ui_unavailable",
+            message: "This chat does not have a workspace panel.",
+          };
+        }
+        const action = args.action;
+        if (action !== "open_file" && action !== "show_view") {
+          return {
+            ok: false,
+            error: "invalid_action",
+            message: "Tell me whether to open a file or switch to a workspace view.",
+          };
+        }
+
+        const payload: Record<string, unknown> = { action, source: "voice" };
+        if (action === "open_file") {
+          const rawPath = typeof args.path === "string" ? args.path.trim() : "";
+          if (!rawPath || rawPath.length > MAX_LIVE_WORKSPACE_PATH_CHARS) {
+            return {
+              ok: false,
+              error: "invalid_path",
+              message: "I need a valid workspace file path to open.",
+            };
+          }
+          payload.path = rawPath;
+        } else {
+          const view = typeof args.view === "string" ? args.view.trim() : "";
+          if (!ALLOWED_UI_VIEWS.has(view)) {
+            return {
+              ok: false,
+              error: "invalid_view",
+              message: "I can switch to files, artifacts, changed, or decisions.",
+            };
+          }
+          payload.view = view;
+        }
+
+        const res = await this.fetchImpl(
+          `/api/threads/${encodeURIComponent(threadId)}/ui-action`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          },
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          id?: string;
+          threadId?: string;
+          action?: "open_file" | "show_view";
+          path?: string;
+          view?: WorkspaceUiView;
+          delivered?: number;
+          error?: string;
+        };
+
+        if (!this.isPinnedActive()) {
+          return { ok: false, error: "paused_away" };
+        }
+
+        if (!res.ok || !data.ok) {
+          let spoken = "I couldn't update the workspace panel right now.";
+          if (res.status === 404) {
+            spoken = "I couldn't find that file in the workspace.";
+          } else if (res.status === 403) {
+            spoken = "I can't open that path in the workspace.";
+          } else if (res.status === 409) {
+            spoken = "This chat doesn't have an available workspace panel.";
+          } else if (res.status === 400) {
+            spoken = action === "open_file"
+              ? "That isn't a file I can open in the workspace."
+              : "I couldn't switch to that workspace view.";
+          }
+          return {
+            ok: false,
+            error: data.error || `HTTP ${res.status}`,
+            status: res.status,
+            message: spoken,
+          };
+        }
+
+        const ev: WorkspaceUiActionEvent = {
+          id: typeof data.id === "string" && data.id ? data.id : `voice-${this.now()}`,
+          threadId: typeof data.threadId === "string" && data.threadId ? data.threadId : threadId,
+          userId: 0,
+          action: data.action === "show_view" ? "show_view" : "open_file",
+          ...(typeof data.path === "string" ? { path: data.path } : {}),
+          ...(data.view && ALLOWED_UI_VIEWS.has(data.view) ? { view: data.view } : {}),
+          source: "voice",
+          ts: this.now(),
+        };
+        this.deps.onWorkspaceUiAction?.(ev);
+
+        return {
+          ok: true,
+          id: ev.id,
+          action: ev.action,
+          ...(ev.path ? { path: ev.path } : {}),
+          ...(ev.view ? { view: ev.view } : {}),
+          delivered: typeof data.delivered === "number" ? data.delivered : 0,
         };
       }
 

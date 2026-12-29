@@ -24,8 +24,14 @@ import {
 } from "@/lib/workspaces";
 import { writeWorkspaceDiskFile, patchWorkspaceDiskFile } from "./artifact";
 import { workspaceLocalDiskBlock } from "@/lib/workspace-locality";
+import { executeWorkspaceUiAction } from "@/lib/workspace-ui-actions";
+import { WORKSPACE_UI_VIEWS } from "@/lib/workspace-ui-events";
 
-type FileToolsOpts = { workspace?: DbWorkspace | null; threadId?: string | null };
+type FileToolsOpts = {
+  workspace?: DbWorkspace | null;
+  threadId?: string | null;
+  user?: { userId?: number; email: string; role: string; capabilities?: string[] } | null;
+};
 
 /** Resolve a read path. Returns the absolute path to read, or null if denied. */
 function resolveReadPath(path: string, ws: DbWorkspace | null): string | null {
@@ -184,6 +190,46 @@ export function createFileTools(opts: FileToolsOpts = {}) {
         }),
         execute: async ({ path, operations }, options) =>
           patchWorkspaceDiskFile(ws, path, operations, { threadId: opts.threadId, toolCallId: options?.toolCallId }),
+      }),
+      show_in_workspace: tool({
+        description:
+          "Open a workspace file or switch the 3rd-column workspace panel view (files, artifacts, changed, decisions) in the user's browser for this chat.",
+        inputSchema: z.object({
+          action: z.enum(["open_file", "show_view"]).describe("Whether to open a file or switch to a workspace panel view"),
+          path: z
+            .string()
+            .max(512)
+            .optional()
+            .describe("Workspace-relative (or in-workspace absolute) file path when action is 'open_file'"),
+          view: z
+            .enum(WORKSPACE_UI_VIEWS)
+            .optional()
+            .describe("Panel view to show when action is 'show_view'"),
+        }),
+        execute: async ({ action, path, view }) => {
+          if (!opts.threadId) {
+            return { ok: false, error: "No active chat thread for workspace UI action." };
+          }
+          if (typeof opts.user?.userId !== "number") {
+            return { ok: false, error: "User authentication context is required." };
+          }
+          const result = await executeWorkspaceUiAction({
+            threadId: opts.threadId,
+            caller: { userId: opts.user.userId, isAdmin: opts.user.role === "admin" },
+            input: { action, path, view },
+            source: "chat",
+          });
+          if (!result.ok) {
+            return { ok: false, error: result.error };
+          }
+          return {
+            ok: true,
+            id: result.event.id,
+            ...(result.event.path ? { path: result.event.path } : {}),
+            ...(result.event.view ? { view: result.event.view } : {}),
+            delivered: result.delivered,
+          };
+        },
       }),
     } : {}),
 

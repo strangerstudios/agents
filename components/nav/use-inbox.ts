@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { WorkspaceUiActionEvent } from "@/lib/workspace-ui-events";
 
 export type InboxStateRow = {
   id: string;
@@ -63,8 +64,10 @@ export function useInbox(opts: {
   onNewReply?: (row: InboxStateRow, before: InboxStateRow | undefined) => void;
   /** Called for every row change on the stream (not for snapshot rows), with the row as it was before. */
   onRowChange?: (row: InboxStateRow, before: InboxStateRow | undefined) => void;
+  /** Called for agent-initiated 3rd-column workspace UI actions on cookie streams. */
+  onUiAction?: (ev: WorkspaceUiActionEvent) => void;
 }) {
-  const { enabled, viewingThreadId, listenWhileHidden = false, onNewReply, onRowChange } = opts;
+  const { enabled, viewingThreadId, listenWhileHidden = false, onNewReply, onRowChange, onUiAction } = opts;
   const [states, setStates] = useState<Map<string, InboxStateRow>>(new Map());
   const [loaded, setLoaded] = useState(false);
   const [serverBuildId, setServerBuildId] = useState<string | null>(null);
@@ -77,6 +80,8 @@ export function useInbox(opts: {
   useEffect(() => { onNewReplyRef.current = onNewReply; }, [onNewReply]);
   const onRowChangeRef = useRef(onRowChange);
   useEffect(() => { onRowChangeRef.current = onRowChange; }, [onRowChange]);
+  const onUiActionRef = useRef(onUiAction);
+  useEffect(() => { onUiActionRef.current = onUiAction; }, [onUiAction]);
   useEffect(() => {
     if (viewingRef.current && viewingRef.current !== viewingThreadId) keepUnread.current.delete(viewingRef.current);
     viewingRef.current = viewingThreadId;
@@ -127,6 +132,14 @@ export function useInbox(opts: {
           for (const row of rows) next.set(row.id, row);
           return next;
         });
+      });
+      source.addEventListener("ui_action", (e) => {
+        try {
+          const payload = JSON.parse((e as MessageEvent).data) as WorkspaceUiActionEvent;
+          if (payload && typeof payload === "object" && typeof payload.id === "string") {
+            onUiActionRef.current?.(payload);
+          }
+        } catch { /* ignore malformed ui_action frame */ }
       });
     };
     const close = () => { source?.close(); source = null; };

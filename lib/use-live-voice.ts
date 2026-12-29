@@ -44,6 +44,7 @@ import {
   LiveToolDispatcher,
   type PendingVoiceDecision,
 } from "./voice-live-tools";
+import type { WorkspaceUiActionEvent } from "./workspace-ui-events";
 import {
   buildLiveSessionUpdateEvent,
   isGestureHoldActive,
@@ -91,6 +92,8 @@ export type UseLiveVoiceOptions = {
   onStopGeneration?: () => void;
   onSendChatMessage?: (text: string) => void | Promise<void>;
   onRefreshDecisions?: () => void;
+  hasWorkspaceFiles?: boolean;
+  onWorkspaceUiAction?: (ev: WorkspaceUiActionEvent) => void;
   onStateChange: LiveVoiceStateCallback;
   onCaptionChange: (caption: string) => void;
   onErrorChange: (error: string | null) => void;
@@ -324,6 +327,8 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         getOnSendChatMessage: () => optsRef.current.onSendChatMessage,
         onPendingDecisionChange: (pending) => syncPendingDecisionUi(pending),
         onDecisionsRefresh: () => optsRef.current.onRefreshDecisions?.(),
+        hasWorkspaceFiles: () => optsRef.current.hasWorkspaceFiles !== false,
+        onWorkspaceUiAction: (ev) => optsRef.current.onWorkspaceUiAction?.(ev),
         fetchImpl: (...args) => fetchImplRef.current(...args),
       });
     }

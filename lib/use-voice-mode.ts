@@ -23,6 +23,7 @@ import {
 } from "@/lib/voice-live-transcribe";
 import { useLiveVoice } from "@/lib/use-live-voice";
 import type { PendingVoiceDecision } from "@/lib/voice-live-tools";
+import type { WorkspaceUiActionEvent } from "@/lib/workspace-ui-events";
 import type { ConnectRealtimeWebRtcOptions, RealtimeWebRtcClient } from "@/lib/webrtc-realtime";
 import {
   buildDraftText,
@@ -193,6 +194,8 @@ export function useVoiceMode({
   onStopGeneration,
   onSendChatMessage,
   onRefreshDecisions,
+  hasWorkspaceFiles,
+  onWorkspaceUiAction,
   liveConnectWebRtc,
   liveGatedHangupMs,
   liveIdleHangupMs,
@@ -223,6 +226,10 @@ export function useVoiceMode({
   onSendChatMessage?: (text: string) => void | Promise<void>;
   /** Notify workspace to refresh decision cards after a Live voice resolution. */
   onRefreshDecisions?: () => void;
+  /** Whether the active chat has an eligible local workspace panel for show_in_workspace. */
+  hasWorkspaceFiles?: boolean;
+  /** Direct applier for show_in_workspace tool results (deduplicated with SSE by event id). */
+  onWorkspaceUiAction?: (ev: WorkspaceUiActionEvent) => void;
   /** Optional Live WebRTC connector override (for tests). */
   liveConnectWebRtc?: (opts: ConnectRealtimeWebRtcOptions) => Promise<RealtimeWebRtcClient>;
   /** Optional Live gated hangup timeout override (for tests). */
@@ -498,6 +505,8 @@ export function useVoiceMode({
     onStopGeneration,
     onSendChatMessage,
     onRefreshDecisions,
+    hasWorkspaceFiles,
+    onWorkspaceUiAction,
     onStateChange: setVoiceState,
     onCaptionChange: setCaption,
     onErrorChange: setError,

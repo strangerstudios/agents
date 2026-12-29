@@ -13,6 +13,7 @@ import { getMessagesForThread, getThread } from "@/lib/db";
 import { isFeatureEnabled } from "@/lib/features";
 import { decisionModeOf } from "@/lib/orchestrator/enabled";
 import { requireThreadAccess } from "@/lib/thread-auth";
+import { checkThreadWorkspaceFilesAccess } from "@/lib/workspace-ui-actions";
 import {
   handleVoiceRealtimeSessionDelete,
   handleVoiceRealtimeSessionPost,
@@ -43,11 +44,12 @@ function extractMessageText(partsJson: string): string {
   }
 }
 
-function resolveThreadLiveContext(threadId: string): LiveSessionContext {
+function resolveThreadLiveContext(threadId: string, userId: number, isAdmin: boolean): LiveSessionContext {
   const thread = getThread(threadId);
   const agent = thread?.agent_id ? getAgent(thread.agent_id) : null;
   const agentName = agent?.name || appConfig.name || "Assistant";
   const hasOrchestratorTools = decisionModeOf(threadId) !== null;
+  const hasWorkspaceFiles = checkThreadWorkspaceFilesAccess(threadId, { userId, isAdmin }).ok;
 
   const messages = getMessagesForThread(threadId);
   const recapLines: LiveRecapLine[] = [];
@@ -61,6 +63,7 @@ function resolveThreadLiveContext(threadId: string): LiveSessionContext {
   return {
     agentName,
     hasOrchestratorTools,
+    hasWorkspaceFiles,
     recapLines: recapLines.slice(-6),
   };
 }
@@ -71,7 +74,7 @@ function buildRouteDeps(): VoiceRealtimeRouteDeps {
     isDictationEnabled: () => isFeatureEnabled("chat.dictation"),
     requireThreadOwner: (threadId, req) => requireThreadAccess(threadId, true, req),
     getSession: (req) => getApiSession(req),
-    resolveLiveContext: (threadId) => resolveThreadLiveContext(threadId),
+    resolveLiveContext: (threadId, userId, isAdmin) => resolveThreadLiveContext(threadId, userId, Boolean(isAdmin)),
     config: {
       openaiApiKey: appConfig.llm.openaiApiKey,
       transcribeModel: appConfig.llm.openaiRealtimeTranscribeModel,

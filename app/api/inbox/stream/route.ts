@@ -1,6 +1,7 @@
 import { apiKeyExists, getApiSession } from "@/lib/api-auth";
 import { listInboxStates } from "@/lib/inbox";
 import { subscribeInbox } from "@/lib/inbox-events";
+import { subscribeWorkspaceUiAction } from "@/lib/workspace-ui-events";
 import { isFeatureEnabled } from "@/lib/features";
 import { ensureSessionWatcher } from "@/lib/sessions/watcher";
 import { listedSessionWorkspaceIds } from "@/lib/sessions/guard";
@@ -66,12 +67,20 @@ export async function GET(request: Request) {
         pending.add(threadId);
         flushTimer ??= setTimeout(flush, COALESCE_MS);
       }, { viewer: true });
+      // Workspace UI control events go ONLY to interactive browser sessions, never inbox:read API key streams.
+      const unsubscribeUi = session.authMethod === "cookie"
+        ? subscribeWorkspaceUiAction(userId, (ev) => {
+            if (revoked()) return;
+            send("ui_action", ev);
+          })
+        : () => {};
       const heartbeat = setInterval(() => { if (!revoked()) write(": ping\n\n"); }, HEARTBEAT_MS);
 
       cleanup = () => {
         if (closed) return;
         closed = true;
         unsubscribe();
+        unsubscribeUi();
         clearInterval(heartbeat);
         if (flushTimer) clearTimeout(flushTimer);
         try { controller.close(); } catch { /* already closed */ }
