@@ -19,7 +19,7 @@ process.env.STRANGER_AGENTS_FEATURES = "orchestrator";
 register("../scripts/test-ts-loader.mjs", import.meta.url);
 
 const { getDb, createThread }: typeof DbModule = await import("../lib/db" + ".ts");
-const { findUnfiledAsks, evaluateOrchestratorTurn, formatNudge, isActionAsk, NUDGE_MARKER }: typeof DetectorModule = await import("../lib/orchestrator/unfiled-ask" + ".ts");
+const { findUnfiledAsks, evaluateOrchestratorTurn, formatNudge, isActionAsk, NUDGE_MARKER, DISMISS_HINT, dismissalReasons, isDismissalOnly, stripDismissals, formatStopReason }: typeof DetectorModule = await import("../lib/orchestrator/unfiled-ask" + ".ts");
 const nudges: typeof NudgesModule = await import("../lib/orchestrator/nudges" + ".ts");
 const events: typeof EventsModule = await import("../lib/orchestrator/events" + ".ts");
 const { createOrUpsertDecision }: typeof StoreModule = await import("../lib/orchestrator/store" + ".ts");
@@ -184,10 +184,52 @@ test("detector: a turn that filed a card (fence or API) or answers a nudge is ne
   assert.deepEqual(findUnfiledAsks("```decision\n{\"title\":\"Merge now?\",\"options\":[\"Yes\",\"No\"]}\n```"), []);
 });
 
+test("detector: a ```decision-none fence dismisses the nudge and is read for its reason", () => {
+  const fence = "```decision-none\nRhetorical: thinking out loud.\n```";
+  assert.deepEqual(dismissalReasons(fence), ["Rhetorical: thinking out loud."]);
+  assert.deepEqual(dismissalReasons("```decision-none\n```"), [""]);
+  assert.deepEqual(dismissalReasons("```decision-none```"), [""]);
+  assert.equal(isDismissalOnly(fence), true);
+  assert.equal(isDismissalOnly(`  ${fence}\n`), true);
+  assert.equal(isDismissalOnly(`Neither needs a card.\n${fence}`), false);
+  assert.equal(stripDismissals(`Neither needs a card.\n${fence}`).trim(), "Neither needs a card.");
+  // Still streaming: only the partial check counts it.
+  assert.equal(isDismissalOnly("```decision-none\nRhet"), false);
+  assert.equal(isDismissalOnly("```decision-none\nRhet", { partial: true }), true);
+  assert.equal(isDismissalOnly("```decision\n{}\n```"), false);
+  assert.equal(isDismissalOnly("```decision-nonesuch\n```"), false);
+  // Not a decision card, and never read as an ask.
+  assert.deepEqual(evaluateOrchestratorTurn({ finalTexts: [`Want me to merge it?\n${fence}`] }), { nudge: false, reason: "dismissed" });
+  assert.deepEqual(findUnfiledAsks(fence), []);
+  // Both nudges tell the agent to answer with the fence alone.
+  for (const text of [formatNudge(["Go?"]), formatNudge(["Go?"], "session"), formatStopReason(["Go?"]), formatStopReason(["Go?"], "session")]) {
+    assert.ok(text.includes("only a ```decision-none code block") && text.includes("no other text"), text);
+    assert.ok(!/confirm it's rhetorical|just end the turn/.test(text), text);
+  }
+});
+
+test("detector: open conversational prompts and past \"your call\" mentions are not asks", () => {
+  for (const s of [
+    "What did you want to ask about the billing page?",
+    "What do you want to know about the deploy?",
+    "What would you like to talk about?",
+    "What did you mean by the second one?",
+    "That was your call, and it worked out.",
+    "Your call earlier to skip the cache paid off.",
+    "Going with your call from yesterday: no migration.",
+  ]) {
+    assert.deepEqual(findUnfiledAsks(s), [], s);
+    assert.equal(evaluateOrchestratorTurn({ finalTexts: [s] }, { mode: "session" }).nudge, false, s);
+  }
+  for (const s of ["It's your call.", "Ship now or wait? Your call.", "Your call on whether to ship today.", "What do you want me to deploy first, the API or the web app?", "What would you like me to call the branch?"]) {
+    assert.equal(evaluateOrchestratorTurn({ finalTexts: [s] }).nudge, true, s);
+  }
+});
+
 const turn = (id: string, text: string, ts = "2030-01-01T00:00:00.000Z") => ({ id, role: "user", text, ts });
 const reply = (id: string, text: string) => ({ id, role: "assistant", text });
 const nudgeRows = () => db.prepare("SELECT * FROM orchestrator_ask_nudges ORDER BY created_at, rowid").all() as Array<{
-  turn_key: string; status: string; result: string | null; card_decision_id: string | null; attempts: number; delivered_at: number | null;
+  turn_key: string; status: string; result: string | null; card_decision_id: string | null; attempts: number; delivered_at: number | null; dismiss_reason: string | null;
 }>;
 const reset = () => { db.prepare("DELETE FROM orchestrator_ask_nudges").run(); db.prepare("DELETE FROM orchestrator_decisions").run(); events.resetOrchestratorWakeState(); };
 
@@ -203,7 +245,7 @@ test("nudges: one per turn, delivered to the orchestrator on its next quiet wake
   const sent: string[] = [];
   const result = await events.deliverOrchestratorWake("t-ask-orch", { now: now + 10, send: async (_t, text) => { sent.push(text); } });
   assert.deepEqual(result, { status: "sent", count: 0, nudged: true });
-  assert.equal(sent[0], `${NUDGE_MARKER} Your last reply asked the user something without a decision card: "Go?". File it as a card or confirm it's rhetorical.`);
+  assert.equal(sent[0], `${NUDGE_MARKER} Your last reply asked the user something without a decision card: "Go?". File it as a card. ${DISMISS_HINT}`);
   assert.equal(nudgeRows()[0].status, "sent");
   // Nothing left: the next wake is empty.
   assert.equal((await events.deliverOrchestratorWake("t-ask-orch", { now: now + 20, send: async () => {} })).status, "empty");
@@ -308,6 +350,23 @@ test("nudges: Stop hook feedback arriving as the turn's prompt is logged as a ho
   assert.equal(res.nudge, null);
   const rows = nudgeRows();
   assert.deepEqual(rows.map((r) => [r.turn_key, r.status, r.result]), [["u40", "stale", null], ["u40b", "stale", null], ["u41", "hook", "no_card"]]);
+});
+
+test("nudges: a ```decision-none answer is logged as dismissed with its reason, from a platform nudge or the Stop hook", async () => {
+  reset();
+  const now = 1_900_000_450_000;
+  nudges.noteOrchestratorTurn("t-ask-orch", turn("u45", "status?"), [reply("a45", "Done. Go?")], now);
+  const sent: string[] = [];
+  await events.deliverOrchestratorWake("t-ask-orch", { now: now + 10, send: async (_t, text) => { sent.push(text); } });
+  const res = nudges.noteOrchestratorTurn("t-ask-orch", turn("u46", sent[0]), [reply("a46", "```decision-none\nGo? was rhetorical.\n```")], now + 20);
+  assert.equal(res.nudge, null);
+  assert.deepEqual(nudgeRows().map((r) => [r.turn_key, r.result, r.dismiss_reason]), [["u45", "dismissed", "Go? was rhetorical."]]);
+  assert.equal(nudges.recentAskNudges("t-ask-orch")[0].dismissReason, "Go? was rhetorical.");
+
+  reset();
+  const hookFeedback = { id: "s47", role: "system", text: `Stop hook: ${NUDGE_MARKER} Your reply asks the user something without a decision card: "Go?".` };
+  nudges.noteOrchestratorTurn("t-ask-orch", turn("u47", "status?"), [reply("a47", "Done. Go?"), hookFeedback, reply("a48", "```decision-none\n```")], now + 30);
+  assert.deepEqual(nudgeRows().map((r) => [r.turn_key, r.status, r.result, r.dismiss_reason]), [["u47", "hook", "dismissed", ""]]);
 });
 
 // Claude Code's own record of a blocked Stop: a hidden isMeta prompt plus a hook_blocking_error attachment.

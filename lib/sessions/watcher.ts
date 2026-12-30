@@ -15,6 +15,7 @@ import { cleanPromptForTitle } from "@/lib/smart-titles";
 import { runOrchestratorScopeTitlePass, runTitleRefinePass } from "@/lib/smart-titles-pass";
 import { completePendingWorkerArchive, syncDecisionsFromText } from "@/lib/orchestrator/store";
 import { noteOrchestratorTurn } from "@/lib/orchestrator/nudges";
+import { isDismissalOnly } from "@/lib/orchestrator/unfiled-ask";
 import { DONE_DEBOUNCE_MS, hasPendingOrchestratorEvents, noteWorkerEdge, orchestratorWakeHeartbeat, scheduleOrchestratorWake } from "@/lib/orchestrator/events";
 import { wrapUpReply } from "./wrap-up";
 import { decisionModeOf, decisionsEnabled, orchestratorEnabled, threadTakesDecisionFences } from "@/lib/orchestrator/enabled";
@@ -99,7 +100,8 @@ async function recordReply(s: AgentSession): Promise<{ preview: string | null; r
     const t = await sessionTranscript(s.thread_id, { limit: REPLY_SCAN_ITEMS });
     const items = (t.items ?? []) as TranscriptItem[];
     const last = [...items].reverse().find((it) => it.role === "assistant" && it.text);
-    if (last?.text) preview = messagePreview([{ type: "text", text: last.text }]);
+    // A ```decision-none answer to an unfiled-ask nudge keeps the old preview: the user never sees it.
+    if (last?.text && !isDismissalOnly(last.text)) preview = messagePreview([{ type: "text", text: last.text }]);
     replyId = last?.id ?? null;
     // A fence can sit in any assistant message of the turn, not just the final one.
     const turnStart = items.findLastIndex((it) => it.role === "user" && !it.tool);

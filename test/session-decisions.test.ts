@@ -348,5 +348,7 @@ test("the decisions briefing is plain, fence-only, and says when not to file", (
   assert.ok(brief.includes("rhetorical"));
   assert.ok(brief.includes("look up"));
   assert.ok(brief.includes("[Unfiled ask]"));
+  assert.ok(brief.includes("only a fenced ```decision-none block") && brief.includes("no prose"));
+  assert.ok(!brief.includes("reply in one line that it was rhetorical"));
   assert.ok(!/threadId|STRANGER_AGENTS_API_KEY|\/api\//.test(brief));
 });

@@ -4,7 +4,7 @@
  * and the decisions-only one for a plain session chat (orchestrator.session_decisions).
  */
 import { MAX_WORKER_DEPTH, type OrchestratorRole } from "./links";
-import { NUDGE_MARKER } from "./unfiled-ask";
+import { DISMISS_FENCE, NUDGE_MARKER } from "./unfiled-ask";
 
 export function localApiBaseUrl(): string {
   const fromEnv = process.env.STRANGER_AGENTS_INTERNAL_URL?.trim();
@@ -42,7 +42,7 @@ export function buildOrchestratorPrompt(opts: { threadId: string; apiBaseUrl?: s
     "Two kinds of card. A choice (which option, go/no-go) is a 1-3-1 card with options. A task the user does themselves (log in somewhere, rotate a key, post an announcement, click a button in a vendor dashboard) is an action card: kind \"action\" plus steps (short lines, commands in backticks) and no options. The user taps \"I did it\" and you get \"[Decision #N done] <title>: user says it's done. Verify.\"; then verify it yourself. If the user taps \"Dismiss\" instead, you get \"[Decision #N handed off] <title>: the user is taking it from here. ...\": drop it, with no verifying, follow-ups, or check-ins.",
     ACTION_CARD_RULE,
     `When the user answers a card from chat (their message starts \"Re: Decision #N\"), the card waits on you: resolve it (a decision-resolve block with chosenIndex, or chosenLabel \"Done\" for an action card) or put it back with PATCH ${base}/api/orchestrator/decisions/<id> { action: "reopen" }.`,
-    `If you get an ${NUDGE_MARKER} nudge, file the ask it quotes as a card (an action card when it asks the user to do something), or reply in one line that it was rhetorical.`,
+    `If you get an ${NUDGE_MARKER} nudge, file the ask it quotes as a card (an action card when it asks the user to do something). If it was rhetorical, reply with only a fenced \`\`\`${DISMISS_FENCE} block (an optional one-line reason inside) and no prose: the user never sees or hears it.`,
     "Write every decision's title, problem, and options from square one for a reader who has been doing something else: what we were trying to fix, what changed, and the plain-English call.",
     "Never lead the problem or options with worker IDs, commit SHAs, branch names, file paths, or CLI flags; put those receipts in evidence[] only.",
     "You don't need polling timers for workers: the server wakes you with a short [Worker update] digest within a few seconds when a managed worker finishes, blocks, or exits.",
@@ -83,7 +83,7 @@ export function buildSessionDecisionsPrompt(): string {
     "Write the title, problem, and options for someone who was doing something else: what you were trying to do, what changed, and the plain-English call. Put file paths, commit SHAs, branch names, and flags in an optional \"evidence\" list, not in the problem or options.",
     "The answer comes back as a message: \"[Decision #N resolved] Choice: <label>.\" Act on it. When the user answers a card by typing (their message starts \"Re: Decision #N\"), close it with a decision-resolve block: { \"seq\": N, \"chosenIndex\": <index> } (or \"chosenLabel\": \"Done\" for an action card). If they settle an open card some other way, close it the same way.",
     "Don't file a card for a rhetorical question, a question you answer yourself in the same reply, something you can look up or check on your own, or a plain update. One card per real ask; don't also repeat the question in prose.",
-    `If you get a message starting ${NUDGE_MARKER}, file the ask it quotes as a card, or reply in one line that it was rhetorical.`,
+    `If you get a message starting ${NUDGE_MARKER}, file the ask it quotes as a card. If it was rhetorical, reply with only a fenced \`\`\`${DISMISS_FENCE} block (an optional one-line reason inside) and no prose: the user never sees or hears it.`,
   ].join("\n");
 }
 

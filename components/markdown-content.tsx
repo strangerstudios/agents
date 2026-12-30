@@ -279,6 +279,8 @@ function MarkdownCode({
     if (spec) return <DataChart spec={spec} />;
     // fall through to a normal code block if the JSON is malformed
   }
+  // The agent's "that ask was rhetorical" answer to an unfiled-ask nudge is for the detector only.
+  if (language === "decision-none") return null;
   if (orchestratorOn && language === "decision") {
     const spec = parseDecisionBlock(codeText);
     if (spec) return <DecisionInlineChip spec={spec} />;

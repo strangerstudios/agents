@@ -2,10 +2,11 @@
  * Unfiled-ask nudges: when an orchestrator turn asks the user something without filing a
  * decision card, one nudge per turn is queued for the orchestrator (never the user) and rides
  * its next wake. Every nudge row is kept with its delivery status and whether a card followed
- * (`result`: card_filed | no_card), for offline evals.
+ * (`result`: card_filed | dismissed | no_card, with the agent's ```decision-none reason in
+ * `dismissReason`), for offline evals.
  */
 import { createId, getDb } from "@/lib/db";
-import { evaluateOrchestratorTurn, formatNudge, NUDGE_LEAD, NUDGE_MARKER, turnFiledDecision, type AskMode, type TurnVerdict } from "./unfiled-ask";
+import { dismissalReasons, evaluateOrchestratorTurn, formatNudge, NUDGE_LEAD, NUDGE_MARKER, turnFiledDecision, type AskMode, type TurnVerdict } from "./unfiled-ask";
 
 export const NUDGE_TTL_MS = 10 * 60_000;
 export const NUDGE_MAX_ATTEMPTS = 3;
@@ -25,6 +26,7 @@ export type AskNudge = {
   result: string | null;
   cardDecisionId: string | null;
   resultAt: number | null;
+  dismissReason: string | null;
 };
 
 type NudgeRow = {
@@ -39,6 +41,7 @@ type NudgeRow = {
   result: string | null;
   card_decision_id: string | null;
   result_at: number | null;
+  dismiss_reason: string | null;
 };
 
 function toNudge(r: NudgeRow): AskNudge {
@@ -47,6 +50,7 @@ function toNudge(r: NudgeRow): AskNudge {
   return {
     id: r.id, threadId: r.thread_id, turnKey: r.turn_key, asks, createdAt: r.created_at, deliveredAt: r.delivered_at,
     attempts: r.attempts, status: r.status, result: r.result, cardDecisionId: r.card_decision_id, resultAt: r.result_at,
+    dismissReason: r.dismiss_reason ?? null,
   };
 }
 
@@ -130,13 +134,21 @@ export function noteCardFiled(threadId: string, decisionId: string, now = Date.n
   `).run(decisionId, now, threadId, now - NUDGE_FOLLOW_WINDOW_MS).changes;
 }
 
-/** The orchestrator answered the latest nudge: with a card, or without one (it judged the ask rhetorical, or ignored it). */
-export function noteNudgeAnswered(threadId: string, filed: boolean, now = Date.now()): number {
+/** The result of a turn answering a nudge, and the ```decision-none reason when the agent dismissed it. */
+function answerResult(filed: boolean, dismissals: string[] | null): { result: string; reason: string | null } {
+  if (filed) return { result: "card_filed", reason: null };
+  if (dismissals?.length) return { result: "dismissed", reason: dismissals.filter(Boolean).join("; ").slice(0, 600) };
+  return { result: "no_card", reason: null };
+}
+
+/** The orchestrator answered the latest nudge: with a card, a ```decision-none dismissal (`dismissals`, its reasons), or neither (ignored it). */
+export function noteNudgeAnswered(threadId: string, filed: boolean, now = Date.now(), dismissals: string[] | null = null): number {
+  const { result, reason } = answerResult(filed, dismissals);
   return getDb().prepare(`
-    UPDATE orchestrator_ask_nudges SET result = ?, result_at = ?
+    UPDATE orchestrator_ask_nudges SET result = ?, dismiss_reason = ?, result_at = ?
      WHERE id = (SELECT id FROM orchestrator_ask_nudges WHERE thread_id = ? AND status = 'sent' ORDER BY delivered_at DESC, rowid DESC LIMIT 1)
        AND result IS NULL
-  `).run(filed ? "card_filed" : "no_card", now, threadId).changes;
+  `).run(result, reason, now, threadId).changes;
 }
 
 /** Recent nudges on a thread, newest first (inspection/evals). */
@@ -159,14 +171,15 @@ function isPlatformNudge(text: string): boolean {
   return text.includes(NUDGE_LEAD);
 }
 
-/** The Stop hook blocked this turn once: keep a row for evals (never delivered; result says whether a card followed in the turn). */
-function logHookBlock(threadId: string, turnKey: string, note: string, filed: boolean, now: number): void {
+/** The Stop hook blocked this turn once: keep a row for evals (never delivered; result says whether a card or a dismissal followed in the turn). */
+function logHookBlock(threadId: string, turnKey: string, note: string, filed: boolean, dismissals: string[], now: number): void {
   const owner = getDb().prepare("SELECT user_id FROM threads WHERE id = ?").get(threadId) as { user_id: number } | undefined;
   if (!owner) return;
+  const { result, reason } = answerResult(filed, dismissals);
   getDb().prepare(`
-    INSERT OR IGNORE INTO orchestrator_ask_nudges (id, thread_id, user_id, turn_key, asks_json, created_at, expires_at, delivered_at, status, result, result_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'hook', ?, ?)
-  `).run(`onu_${createId(12)}`, threadId, owner.user_id, turnKey, JSON.stringify([note.slice(0, 600)]), now, now, now, filed ? "card_filed" : "no_card", now);
+    INSERT OR IGNORE INTO orchestrator_ask_nudges (id, thread_id, user_id, turn_key, asks_json, created_at, expires_at, delivered_at, status, result, dismiss_reason, result_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'hook', ?, ?, ?)
+  `).run(`onu_${createId(12)}`, threadId, owner.user_id, turnKey, JSON.stringify([note.slice(0, 600)]), now, now, now, result, reason, now);
 }
 
 /**
@@ -178,6 +191,7 @@ export function noteOrchestratorTurn(threadId: string, prompt: TurnItem | null, 
   const lastTool = items.findLastIndex((it) => it.role === "tool" || !!it.tool);
   const assistant = (list: TurnItem[]) => list.filter((it) => it.role === "assistant" && typeof it.text === "string" && it.text).map((it) => it.text as string);
   const allTexts = assistant(items);
+  const dismissals = allTexts.flatMap(dismissalReasons);
   const since = sqliteTime(prompt?.ts);
   const filedViaApi = since
     ? !!getDb().prepare("SELECT 1 FROM orchestrator_decisions WHERE thread_id = ? AND worker_thread_id IS NULL AND created_at >= ? LIMIT 1").get(threadId, since)
@@ -194,9 +208,9 @@ export function noteOrchestratorTurn(threadId: string, prompt: TurnItem | null, 
     : filed
       ? { nudge: false, reason: "decision_filed" }
       : evaluateOrchestratorTurn({ prompt: prompt?.text ?? null, finalTexts: assistant(items.slice(lastTool + 1)), allTexts }, { mode });
-  if (hookNote) logHookBlock(threadId, turnKey, hookNote.text as string, filed, now);
+  if (hookNote) logHookBlock(threadId, turnKey, hookNote.text as string, filed, dismissals, now);
   if (!verdict.nudge) {
-    if (platformNudge && !hookNote) noteNudgeAnswered(threadId, filed, now);
+    if (platformNudge && !hookNote) noteNudgeAnswered(threadId, filed, now, dismissals);
     staleOlderNudges(threadId, turnKey, now);
     return { verdict, nudge: null };
   }

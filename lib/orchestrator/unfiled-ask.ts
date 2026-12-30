@@ -16,6 +16,8 @@ export const NUDGE_MARKER = "[Unfiled ask]";
 export const NUDGE_LEAD = `${NUDGE_MARKER} Your last reply asked the user something without a decision card`;
 /** Opening of the Stop hook's block reason. */
 export const STOP_REASON_LEAD = `${NUDGE_MARKER} Your reply asks the user something without a decision card`;
+/** Fence language the agent answers a nudge with when the ask was rhetorical; the platform hides it from chat and speech. */
+export const DISMISS_FENCE = "decision-none";
 export const ASK_QUOTE_MAX = 200;
 export const NUDGE_QUOTES_MAX = 3;
 
@@ -34,13 +36,34 @@ export type AskMode = "orchestrator" | "session";
 
 export type TurnVerdict =
   | { nudge: true; asks: string[] }
-  | { nudge: false; reason: "no_ask" | "decision_filed" | "nudge_turn" };
+  | { nudge: false; reason: "no_ask" | "decision_filed" | "nudge_turn" | "dismissed" };
+
+const DISMISS_RE = /(?:^|\n)[ \t]*```decision-none[ \t]*(?:\r?\n([\s\S]*?))?```[ \t]*(?=\r?\n|$)/g;
+
+/** The reasons inside each closed ```decision-none fence in `text` ("" when a fence has none). */
+export function dismissalReasons(text: string): string[] {
+  if (!text || !text.includes("```decision-none")) return [];
+  return [...text.matchAll(DISMISS_RE)].map((m) => (m[1] ?? "").replace(/\s+/g, " ").trim().slice(0, ASK_QUOTE_MAX));
+}
+
+/** `text` without its ```decision-none fences. */
+export function stripDismissals(text: string): string {
+  return text && text.includes("```decision-none") ? text.replace(DISMISS_RE, "") : text;
+}
+
+/** A reply that is only a ```decision-none fence (the agent telling the detector the ask was rhetorical); `partial` also counts one still streaming. */
+export function isDismissalOnly(text: string, { partial = false }: { partial?: boolean } = {}): boolean {
+  if (typeof text !== "string") return false;
+  const t = text.trim();
+  if (partial && t.startsWith("```decision-none") && t.indexOf("```", 3) < 0) return true;
+  return dismissalReasons(t).length > 0 && !stripDismissals(t).trim();
+}
 
 const SOFT_ASKS: RegExp[] = [
   // Imperative only (sentence start or after a dash/comma), so "the worker will let me know when" stays an FYI.
   /(?:^|[,;:\u2014\u2013]\s*|\s-\s+)(?:(?:just|please|and|so|or|otherwise|but)\s+)?(?:say|tell me|let me know|lmk|holler|shout)\b[^.?!\n]{0,40}?\b(?:if|whether|which|when|once)\b/i,
   /(?:^|[,;:\u2014\u2013]\s*|\s-\s+)(?:(?:just|please|and|so|or)\s+)?say (?:the word|go|so)\b/i,
-  /(?<!\b(?:per|by|after|with|following|made|on|of)\s+)\b(?:your call|up to you)\b/i,
+  /(?<!\b(?:per|by|after|with|following|made|on|of|was|were)\s+)\b(?:your call|up to you)\b(?!\s+(?:earlier|yesterday|last \w+|this morning|before|from)\b)/i,
   /\bif you(?:'d| would)? (?:like|want|prefer)\b/i,
   /\bwant me to\b/i,
   /\b(?:do|would) you (?:want|like|prefer)\b/i,
@@ -62,7 +85,7 @@ export function isActionAsk(ask: string): boolean {
 }
 
 // Headings that open an end-of-turn "still open / waiting on you" list.
-const OPEN_LIST_RE = /^(?:#{1,6}\s*|\*\*|__)?\s*(?:still open|open (?:items|questions|asks|decisions)|waiting on you|waiting for you|needs? (?:your|you)\b|pending (?:your|you)\b|questions for you|decisions? for you|for you to (?:decide|pick|confirm)|your (?:call|calls|input|decision|decisions)\b)/i;
+const OPEN_LIST_RE = /^(?:#{1,6}\s*|\*\*|__)?\s*(?:still open|open (?:items|questions|asks|decisions)|waiting on you|waiting for you|needs? (?:your|you)\b|pending (?:your|you)\b|questions for you|decisions? for you|for you to (?:decide|pick|confirm)|your (?:call|calls|input|decision|decisions)\b(?!\s+(?:earlier|yesterday|last \w+|this morning|before|from)\b))/i;
 
 // "Still open" / "Open items" only say something is unfinished, so a line that goes on to state a fact
 // ("Still open before members: demo sites share one storage origin.") is a status, not an ask. The bar is
@@ -90,6 +113,8 @@ const SELF_ASK_RE = /^(?:should|shall|can|could|may) (?:i|we)\b/i;
 const GO_ASK_RE = /^(?:want|ok|okay|good|sound good|sounds good|ready|go|proceed|merge|ship|deploy|continue|approve|agreed|cool|fine|green light|all good)\b/i;
 const WH_RE = /^(?:why|how|what|who|whom|where|when|which)\b/i;
 const RHETORICAL_RE = /^(?:guess what|you know what|ever wonder|know what|want to know|the (?:catch|problem|question|result|fix|upshot|twist)\b)/i;
+// An open conversational prompt ("What did you want to ask about X?"): no options to put on a card.
+const OPEN_PROMPT_RE = /^what (?:did|do|would|were) you (?:mean\b|(?:want(?:ing)?|like) to (?:ask|know|say|talk|discuss|chat|hear|cover|go over|tell me)\b)/i;
 const WORKER_QUOTE_RE = /^\s*(?:[-*]\s*)?(?:the |a |one )?(?:worker|sub-?worker)\b[^:\n]{0,60}\b(?:asks?|asked|asking|wants to know|wonders|raised)\b/i;
 
 /** Remove the parts of a reply that are never the orchestrator asking the user. */
@@ -154,7 +179,7 @@ export function findUnfiledAsks(markdown: string): string[] {
   let paragraph = "";
   const add = (s: string) => {
     const q = quote(s);
-    if (!q || FILED_CARD_RE.test(q) || isHandoff(q, paragraph) || asks.some((a) => a.includes(q) || q.includes(a))) return;
+    if (!q || FILED_CARD_RE.test(q) || OPEN_PROMPT_RE.test(q) || isHandoff(q, paragraph) || asks.some((a) => a.includes(q) || q.includes(a))) return;
     asks.push(q);
   };
   const paragraphs = stripNonProse(markdown).split(/\n\s*\n/);
@@ -189,15 +214,15 @@ export function findUnfiledAsks(markdown: string): string[] {
 // Session mode: an optional offer is not a blocking ask.
 const OFFER_RE = /\bif you(?:'d| would)? (?:like|want|prefer|need)\b|\bif (?:that'?s |it'?s )?(?:useful|helpful|needed|wanted)\b|\bhappy to\b|\bif (?:that|this|it) helps\b|\bwhenever you(?:'re| are)? ready\b/i;
 // A heading or line that hands the user a decision, not a status list ("Still open: PR not merged").
-const DECISION_HEAD_RE = /^(?:decisions? for you|questions? for you|for you to (?:decide|pick|confirm|choose)|your (?:call|calls|decision|decisions)\b|waiting on (?:you|your)\b|needs? your (?:call|decision|ok|okay|approval|go|pick)\b)/i;
+const DECISION_HEAD_RE = /^(?:decisions? for you|questions? for you|for you to (?:decide|pick|confirm|choose)|your (?:call|calls|decision|decisions)\b(?!\s+(?:earlier|yesterday|last \w+|this morning|before|from)\b)|waiting on (?:you|your)\b|needs? your (?:call|decision|ok|okay|approval|go|pick)\b)/i;
 // Leads of a question that asks the user to approve or choose the agent's next step.
 const ASK_LEAD_RE = /^(?:should|shall) (?:i|we)\b|^(?:do|would) you (?:want|like|prefer|rather)\b|\bwant me to\b|^(?:ok|okay|good|safe) to\b|^(?:can|may) (?:i|we) go ahead\b|^go ahead\b|^ready (?:for me )?to\b|^which (?:one|option|way|approach|of (?:these|those|the))\b|^which\b[^?]*\b(?:do you|would you|should (?:i|we))\b/i;
 // "Say go and I'll …", "give me the go" — a soft go/no-go.
 const SOFT_GO_RE = /\b(?:say (?:go|the word|when|yes)|give me (?:the|a) (?:go|green light|ok)|green ?light|confirm (?:and|then) i(?:'ll| will))\b/i;
 // Steps whose go/no-go is the user's call: they change something live, shared, or hard to undo.
 const CONSEQUENTIAL_RE = /\b(?:deploy\w*|merg\w*|ship\w*|push\w*|publish\w*|releas\w*|send(?:ing)? (?:it|this|that|them|these|those|out|the (?:email|emails|message|reply|note|invites?|newsletter|broadcast|announcement|notice))\b|post(?:ing|ed)?\b|delet\w*|remov\w*|drop\w*|cut ?(?:it |them |\w+ )?over|cutover|roll ?back|revert\w*|restart\w*|reboot\w*|migrat\w*|enabl\w*|disabl\w*|turn (?:it |that |this |\w+ )?(?:on|off)\b|email\w*|announc\w*|archiv\w*|rotat\w*|revok\w*|refund\w*|charg\w*|purchas\w*|buy\w*|wip\w*|overwrit\w*|force\w*|upgrad\w*|uninstall\w*|live\b|prod(?:uction)?\b|go live|close (?:it|the|this|that)\b|cancel\w*)/i;
-// "Your call on X" hands over a decision; "matches your call to…" or "nothing needed your call" points at one already made.
-const YOUR_CALL_RE = /(?<!\b(?:per|by|after|with|following|made|on|of|matches|matching|match|needed|needs|need|against|from)\s+)\b(?:your call|up to you)\b/i;
+// "Your call on X" hands over a decision; "matches your call to…", "that was your call" or "your call yesterday" points at one already made.
+const YOUR_CALL_RE = /(?<!\b(?:per|by|after|with|following|made|on|of|matches|matching|match|needed|needs|need|against|from|was|were)\s+)\b(?:your call|up to you)\b(?!\s+(?:earlier|yesterday|last \w+|this morning|before|from)\b)/i;
 const BARE_GO_RE = /^(?:go|ok|okay|proceed|merge(?: it)?|ship(?: it)?|deploy(?: it)?|send(?: it)?|push(?: it)?|publish(?: it)?|go ahead|good to go|green light)\s*\??$/i;
 
 // The agent hands control back and waits: "…and I'll deploy it", "tell me when it's saved".
@@ -244,10 +269,14 @@ export function evaluateOrchestratorTurn(turn: OrchestratorTurn, opts: { mode?: 
   // Only a prompt that is just a nudge is exempt; a nudge merged into a worker digest still gets its reply checked.
   if (turn.prompt && (turn.prompt.trimStart().startsWith(NUDGE_MARKER) || /^\s*Stop hook feedback/i.test(turn.prompt))) return { nudge: false, reason: "nudge_turn" };
   if (turnFiledDecision(turn)) return { nudge: false, reason: "decision_filed" };
+  if ((turn.allTexts ?? turn.finalTexts).some((t) => dismissalReasons(t).length)) return { nudge: false, reason: "dismissed" };
   const asks: string[] = [];
   for (const t of turn.finalTexts) for (const a of findUnfiledAsks(t)) if (!asks.includes(a) && (opts.mode !== "session" || isBlockingAsk(a))) asks.push(a);
   return asks.length ? { nudge: true, asks } : { nudge: false, reason: "no_ask" };
 }
+
+/** How the agent answers a nudge it judges rhetorical, so the user never sees or hears the exchange. */
+export const DISMISS_HINT = "If it was rhetorical, reply with only a ```decision-none code block (one short reason inside is optional) and no other text: the user never sees or hears it.";
 
 function quotedList(asks: string[]): string {
   const shown = asks.slice(0, NUDGE_QUOTES_MAX).map((a) => `"${a}"`).join("; ");
@@ -261,11 +290,11 @@ function kindHint(asks: string[]): string {
 /** The platform nudge sent to the orchestrator (or decision-card chat) on its next wake. */
 export function formatNudge(asks: string[], mode: AskMode = "orchestrator"): string {
   const how = mode === "session" ? " (a fenced ```decision block)" : "";
-  return `${NUDGE_LEAD}: ${quotedList(asks)}. File it as a card${how} or confirm it's rhetorical.${kindHint(asks)}`;
+  return `${NUDGE_LEAD}: ${quotedList(asks)}. File it as a card${how}.${kindHint(asks)} ${DISMISS_HINT}`;
 }
 
 /** The Stop hook's block reason. */
 export function formatStopReason(asks: string[], mode: AskMode = "orchestrator"): string {
   const how = mode === "session" ? "a fenced \`\`\`decision block" : "a fenced \`\`\`decision block or POST /api/orchestrator/decisions";
-  return `${STOP_REASON_LEAD}: ${quotedList(asks)}. File each ask as a 1-3-1 card first (${how}), one card per ask; FYIs can stay as prose.${kindHint(asks)} If it was rhetorical, just end the turn.`;
+  return `${STOP_REASON_LEAD}: ${quotedList(asks)}. File each ask as a 1-3-1 card first (${how}), one card per ask; FYIs can stay as prose.${kindHint(asks)} ${DISMISS_HINT}`;
 }

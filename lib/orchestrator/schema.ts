@@ -91,6 +91,7 @@ export function ensureOrchestratorSchema(db: Database.Database): void {
       result TEXT,
       card_decision_id TEXT,
       result_at INTEGER,
+      dismiss_reason TEXT,
       UNIQUE (thread_id, turn_key)
     );
     CREATE INDEX IF NOT EXISTS idx_orch_ask_nudges_pending
@@ -130,6 +131,10 @@ export function ensureOrchestratorSchema(db: Database.Database): void {
   const workerCols = db.prepare("PRAGMA table_info(orchestrator_workers)").all() as Array<{ name: string }>;
   if (workerCols.length > 0 && !workerCols.some((c) => c.name === "pending_archive_after_done")) {
     db.exec("ALTER TABLE orchestrator_workers ADD COLUMN pending_archive_after_done INTEGER NOT NULL DEFAULT 0");
+  }
+  const nudgeCols = db.prepare("PRAGMA table_info(orchestrator_ask_nudges)").all() as Array<{ name: string }>;
+  if (nudgeCols.length > 0 && !nudgeCols.some((c) => c.name === "dismiss_reason")) {
+    db.exec("ALTER TABLE orchestrator_ask_nudges ADD COLUMN dismiss_reason TEXT");
   }
   const decisionCols = db.prepare("PRAGMA table_info(orchestrator_decisions)").all() as Array<{ name: string }>;
   if (decisionCols.length > 0 && !decisionCols.some((c) => c.name === "awaiting_client")) {

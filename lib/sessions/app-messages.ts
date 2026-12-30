@@ -5,7 +5,7 @@
  * message a person typed stays a normal bubble. The transcript has already moved any "[From <name>]"
  * tag into `from`: wakes are sent with no sender, so only a card ping (a person tapped the card) has one.
  */
-import { findUnfiledAsks, NUDGE_LEAD, NUDGE_MARKER, STOP_REASON_LEAD } from "../orchestrator/unfiled-ask";
+import { findUnfiledAsks, isDismissalOnly, NUDGE_LEAD, NUDGE_MARKER, STOP_REASON_LEAD } from "../orchestrator/unfiled-ask";
 import { DECISION_DONE_TAIL, DECISION_HANDOFF_TAIL, HANDBACK_INTRO, WAKE_ACTION_BLOCKED, WAKE_ACTION_DONE, WORKER_EVENT_VERBS, WORKER_UPDATE_LEAD, WORKER_UPDATES_LEAD } from "../orchestrator/app-message-markers";
 
 export type AppMessageKind = "unfiled_ask" | "worker_update" | "card" | "handback";
@@ -117,11 +117,12 @@ const NOT_DISMISSAL_RE = /(?:\bnot|n't|\bnever)\s+(?:\w+\s+)?rhetorical\b|\breal
 
 /**
  * Whether an assistant reply to an unfiled-ask reminder is only the "it was rhetorical" dismissal:
- * one line of at most two sentences, no question, no code, list, heading or decision block, worded
+ * a lone ```decision-none fence, or one line of at most two sentences, no question, no code, list, heading or decision block, worded
  * as a dismissal, and not an ask itself. When in doubt it is not, so a real answer stays a bubble.
  */
 export function isDismissalReply(text: string): boolean {
   const t = text.trim();
+  if (isDismissalOnly(t)) return true;
   if (!t || t.length > FOLDED_REPLY_MAX || t.includes("\n") || t.includes("?") || t.includes("```") || /^\s*(?:[-*+>#]|\d+[.)])\s/.test(t)) return false;
   if (t.split(/(?<=[.!])\s+(?=\S)/).filter(Boolean).length > 2) return false;
   return DISMISSAL_RE.test(t) && !NOT_DISMISSAL_RE.test(t) && findUnfiledAsks(t).length === 0;

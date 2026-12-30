@@ -1480,6 +1480,11 @@ test("SessionView wires VoiceOrbDock, ComposerActions voice prop, double-Esc-gua
   assert.match(sessionViewSource, /if\s*\(activeHarness === "shell"\)/);
   assert.match(sessionViewSource, /foldedReminderReplies\(shownItems,\s*\{\s*finished:\s*true\s*\}\)/);
   assert.match(sessionViewSource, /excludeIds:\s*voiceFoldedReplyIds/);
+  // A ```decision-none answer to an unfiled-ask nudge is never spoken or shown as a bubble.
+  assert.match(sessionViewSource, /ids\.add\(it\.id\)/);
+  assert.equal((sessionViewSource.match(/isDismissalOnly\(it\.text, \{ partial: true \}\)/g) ?? []).length, 2);
+  assert.match(sessionViewSource, /if \(foldedReply !== undefined && isDismissalOnly\(shownItems\[foldedReply\]\.text\)\) return null;/);
+  assert.match(readFileSync(join(process.cwd(), "components/markdown-content.tsx"), "utf-8"), /language === "decision-none"\) return null/);
 
   const workspaceSource = readFileSync(join(process.cwd(), "components/brew-chat-workspace.tsx"), "utf-8");
   assert.match(workspaceSource, /isVoiceModeAllowed\(/);

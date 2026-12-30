@@ -33,6 +33,7 @@ import { shellsPreview } from "@/lib/inbox-state";
 import { CollapsibleUserText } from "@/components/collapsible-user-text";
 import { sentMessageKey } from "@/lib/user-message-collapse";
 import { appMessageOf, foldedReminderReplies, type AppMessage } from "@/lib/sessions/app-messages";
+import { isDismissalOnly } from "@/lib/orchestrator/unfiled-ask";
 import { fetchSessionInfo, fetchSessionTranscript, fetchSessionTranscriptBefore, forgetSession, getCachedSession, getSessionCacheGeneration, getSessionThreadGeneration, setCachedSession } from "@/lib/session-cache";
 
 type ToolInfo = { name?: string; summary?: string; detail?: string; status?: string; error?: string } | string | null;
@@ -1078,7 +1079,10 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
   const foldedReplyIds = useMemo(() => new Set([...foldedReplies.values()].map((i) => shownItems[i].id)), [foldedReplies, shownItems]);
   const voiceFoldedReplyIds = useMemo(() => {
     const folded = foldedReminderReplies(shownItems, { finished: true });
-    return new Set([...folded.values()].map((i) => shownItems[i].id));
+    const ids = new Set([...folded.values()].map((i) => shownItems[i].id));
+    // A ```decision-none answer to an unfiled-ask nudge is never spoken, folded or not.
+    for (const it of shownItems) if (it.role === "assistant" && isDismissalOnly(it.text, { partial: true })) ids.add(it.id);
+    return ids;
   }, [shownItems]);
   const archiveLinkFor = wrapUp && onToggleArchive && !(wrapUp.latest && status !== "idle") ? wrapUp.id : null;
   const firstPrompt = pendingStart && !closed && (info?.harness ?? harnessId) !== "shell" && !transcriptStarted ? pendingStart.text : null;
@@ -1199,6 +1203,8 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
               )}
               {groupItems(shownItems).map((it) => {
                 if (!("group" in it) && foldedReplyIds.has(it.id)) return null;
+                // The agent's ```decision-none answer to an unfiled-ask nudge is for the detector, never a bubble.
+                if (!("group" in it) && it.role === "assistant" && isDismissalOnly(it.text, { partial: true })) return null;
                 if ("group" in it) {
                   const runningInGroup = it.group.filter((t) => typeof t.tool === "object" && t.tool?.status === "running");
                   const lastTool = it.group[it.group.length - 1];
@@ -1231,6 +1237,8 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
                 if (appMessage) {
                   const at = shownItems.indexOf(it);
                   const foldedReply = foldedReplies.get(at);
+                  // A reminder the agent dismissed with ```decision-none was only between it and the detector: no row at all.
+                  if (foldedReply !== undefined && isDismissalOnly(shownItems[foldedReply].text)) return null;
                   return <AppMessageRow key={it.id} message={appMessage} text={it.text} reply={foldedReply === undefined ? undefined : shownItems[foldedReply].text} />;
                 }
                 if (it.role === "system") {
