@@ -236,6 +236,7 @@ export function useVoiceMode({
   liveAmbientIdleHangupMs,
   ambientFollowUpMs,
   ttsEchoWindowMs,
+  wakeSteerQueueMaxMs,
 }: {
   enabled: boolean;
   activeThreadId: string;
@@ -279,6 +280,8 @@ export function useVoiceMode({
   ambientFollowUpMs?: number;
   /** Optional window for treating recently finished TTS as mic echo (for tests). */
   ttsEchoWindowMs?: number;
+  /** Optional max wait for a queued mid-turn steer before it is dropped with a toast (for tests). */
+  wakeSteerQueueMaxMs?: number;
 }): ComposerVoice {
   const { isEnabled } = useFeatures();
   const supported = useSyncExternalStore(noopSubscribe, browserSupportsVoice, () => false);
@@ -375,6 +378,8 @@ export function useVoiceMode({
   ambientFollowUpMsRef.current = ambientFollowUpMs ?? AMBIENT_FOLLOW_UP_WINDOW_MS;
   const ttsEchoWindowMsRef = useRef(ttsEchoWindowMs ?? TTS_ECHO_WINDOW_MS);
   ttsEchoWindowMsRef.current = ttsEchoWindowMs ?? TTS_ECHO_WINDOW_MS;
+  const wakeSteerQueueMaxMsRef = useRef(wakeSteerQueueMaxMs ?? WAKE_STEER_QUEUE_MAX_MS);
+  wakeSteerQueueMaxMsRef.current = wakeSteerQueueMaxMs ?? WAKE_STEER_QUEUE_MAX_MS;
   const assistantMessagesRef = useRef(assistantMessages);
   assistantMessagesRef.current = assistantMessages;
   const tailIsAssistantRef = useRef(tailIsAssistant);
@@ -965,7 +970,7 @@ export function useVoiceMode({
     setTranscribingDraft(false);
   }, []);
 
-  const stopRecorder = useCallback((mode: boolean | ActiveRecorderStopMode) => {
+  const stopRecorder = useCallback((mode: boolean | ActiveRecorderStopMode, opts?: { keepWorkletUtterance?: boolean }) => {
     const stopMode: ActiveRecorderStopMode =
       typeof mode === "boolean" ? (mode ? "discard" : "submit") : mode;
 
@@ -977,7 +982,10 @@ export function useVoiceMode({
     if (workletCaptureRef.current) {
       if (stopMode === "discard") {
         // Drop unsent active utterance chunks while keeping the continuous pre-roll ring buffer warm.
-        workletCaptureRef.current.capture.discardUtterance({ clearRing: false });
+        // A mid-turn steer keeps the utterance the Ambient wake watch is still recording.
+        if (!opts?.keepWorkletUtterance) {
+          workletCaptureRef.current.capture.discardUtterance({ clearRing: false });
+        }
         // Never cancel an active drain from stopRecorder — the drain chain owns closing the gate cleanly (M1).
         if (!streamingDrainingRef.current) {
           closeStreamingGate({ clearBuffer: false, advanceWatermark: false, clearRing: false });
@@ -2024,10 +2032,10 @@ export function useVoiceMode({
     }
   }, [clearSpeechQueue, setVoiceState]);
 
-  const armForReply = useCallback((opts?: { deferGuard?: boolean; spokenTurn?: boolean }) => {
+  const armForReply = useCallback((opts?: { deferGuard?: boolean; spokenTurn?: boolean; keepWorkletUtterance?: boolean }) => {
     if (!activeSessionRef.current || pausedAwayRef.current || prefsRef.current.mode === "live") return;
     // Cancel any active listening clip and prior TTS audio before the new reply streams.
-    stopRecorder(true);
+    stopRecorder(true, { keepWorkletUtterance: opts?.keepWorkletUtterance });
     if (!committingDraftRef.current) resetDraft();
     transcribeAbortRef.current?.abort();
     transcribeAbortRef.current = null;
@@ -2053,9 +2061,9 @@ export function useVoiceMode({
     }
   }, [clearSpeechQueue, resetDraft, scheduleThinkingAck, setVoiceState, stopRecorder, syncReplyGuard]);
 
-  const armForNudge = useCallback((opts?: { deferGuard?: boolean; spokenTurn?: boolean }) => {
+  const armForNudge = useCallback((opts?: { deferGuard?: boolean; spokenTurn?: boolean; keepWorkletUtterance?: boolean }) => {
     if (!activeSessionRef.current || pausedAwayRef.current || prefsRef.current.mode === "live") return;
-    stopRecorder(true);
+    stopRecorder(true, { keepWorkletUtterance: opts?.keepWorkletUtterance });
     if (!committingDraftRef.current) resetDraft();
     transcribeAbortRef.current?.abort();
     transcribeAbortRef.current = null;
@@ -2900,9 +2908,9 @@ export function useVoiceMode({
       const isMidTurnSteer = isChatActiveRef.current;
       // Defer the reply guard until async pre-flight (workspace materialization / session launch) finishes.
       if (isMidTurnSteer) {
-        armForNudge({ deferGuard: true, spokenTurn: true });
+        armForNudge({ deferGuard: true, spokenTurn: true, keepWorkletUtterance: midTurn });
       } else {
-        armForReply({ deferGuard: true, spokenTurn: true });
+        armForReply({ deferGuard: true, spokenTurn: true, keepWorkletUtterance: midTurn });
       }
       armedGen = ttsGenRef.current;
       phase = "submit";
@@ -4272,7 +4280,7 @@ export function useVoiceMode({
     // Never merge into a commit already in flight or a draft the regular listener is building.
     const busy = () =>
       committingDraftRef.current || draftStateRef.current.slots.length > 0 || segmentPromisesRef.current.size > 0;
-    const deadline = Date.now() + WAKE_STEER_QUEUE_MAX_MS;
+    const deadline = Date.now() + wakeSteerQueueMaxMsRef.current;
     const prev = wakeSteerChainRef.current;
     const run = async () => {
       if (busy()) {
@@ -4464,6 +4472,8 @@ export function useVoiceMode({
       !mutedRef.current &&
       isAmbientDictateActive() &&
       (stateRef.current === "thinking" || stateRef.current === "speaking");
+    // A permission dialog or question card is up; steers can't land, so don't capture or transcribe.
+    const blockedNow = () => Boolean(blockedRef.current?.dialogUp);
     const analyser = inputAnalyserRef.current;
     const buf = analyser ? new Uint8Array(analyser.fftSize) : null;
     const vadConfig = () => resolveVadConfig(prefsRef.current, { chunkPauseMs: null });
@@ -4478,6 +4488,12 @@ export function useVoiceMode({
       timer = setInterval(() => {
         if (!watching()) return;
         const now = Date.now();
+        if (blockedNow()) {
+          if (capture.isCapturing) capture.discardUtterance({ clearRing: false });
+          vadState = createVadState(now);
+          speechStartedAt = null;
+          return;
+        }
         const analyserRms = analyser && buf ? computeRms(analyser, buf) : 0;
         const rms = Math.max(analyserRms, capture.getLatestRms());
         const res = stepVad(vadState, rms, now, vadConfig());
@@ -4556,6 +4572,11 @@ export function useVoiceMode({
       timer = setInterval(() => {
         if (!watching()) return;
         const now = Date.now();
+        if (blockedNow()) {
+          stopRecorderLocal(false);
+          vadState = createVadState(now);
+          return;
+        }
         const res = stepVad(vadState, computeRms(analyser, buf), now, vadConfig());
         vadState = res.next;
         if (res.next.speechStartedAt !== null && !current) {
