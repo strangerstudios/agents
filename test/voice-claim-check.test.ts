@@ -64,30 +64,40 @@ test("evaluateClaimCheck skips network when mutating tool ran or prefilter misse
     return Response.json({ choices: [{ message: { content: "YES" } }] });
   }) as typeof fetch;
 
-  // 1. Mutating tool executed -> skip prefilter & LLM
-  for (const toolName of ["send_to_brain", "resolve_decision", "stop_work", "show_in_workspace", "steer_worker"]) {
+  // 1. Any allowlisted tool executed (mutating or read-only/settings) -> skip prefilter & LLM
+  for (const toolName of [
+    "send_to_brain",
+    "resolve_decision",
+    "stop_work",
+    "show_in_workspace",
+    "steer_worker",
+    "check_work_status",
+    "list_decisions",
+    "adjust_voice_settings",
+    "peek_worker",
+  ]) {
     const r = await cc.evaluateClaimCheck(
-      { transcript: "I've sent that to the workspace.", mutatingToolsCalled: [toolName] },
+      { transcript: "I checked, and the deploy worker is still running.", toolsCalled: [toolName] },
       { apiKey: "sk-test-key", fetchImpl: countingFetch },
     );
-    assert.equal(r.flagged, false);
+    assert.equal(r.flagged, false, `expected tool ${toolName} to exempt turn`);
     assert.equal(r.source, "tools_ran");
   }
   assert.equal(fetchCalls, 0);
 
   // 2. Non-action transcript -> skip LLM
   const benign = await cc.evaluateClaimCheck(
-    { transcript: "Happy to help, what should we look at?", mutatingToolsCalled: [] },
+    { transcript: "Happy to help, what should we look at?", toolsCalled: [] },
     { apiKey: "sk-test-key", fetchImpl: countingFetch },
   );
   assert.equal(benign.flagged, false);
   assert.equal(benign.source, "prefilter");
   assert.equal(fetchCalls, 0);
 
-  // 3. Read-only tool does NOT exempt action claim; LLM verifies YES with max_tokens=2
+  // 3. Unknown/empty tools do NOT exempt action claim; LLM verifies YES with max_tokens=2
   const capturedBodyRef: { current: Record<string, unknown> | null } = { current: null };
   const llmYes = await cc.evaluateClaimCheck(
-    { transcript: "I've deployed the fix and restarted the worker.", mutatingToolsCalled: ["peek_worker"] },
+    { transcript: "I've deployed the fix and restarted the worker.", toolsCalled: [] },
     {
       apiKey: "sk-test-key",
       model: "gpt-4o-mini",
@@ -170,11 +180,22 @@ test("POST /api/voice/claim-check enforces feature flag, auth, body cap, validat
   );
   assert.equal(r401.status, 401);
 
+  assert.equal(cc.VOICE_CLAIM_CHECK_MAX_BODY_BYTES, 8 * 1024);
   const r413 = await cc.handleVoiceClaimCheckPost(
     makeReq({ transcript: "a".repeat(cc.VOICE_CLAIM_CHECK_MAX_BODY_BYTES + 100) }),
     baseDeps,
   );
   assert.equal(r413.status, 413);
+
+  // 1,500 multi-byte non-ASCII chars (~4.5 KB) fit comfortably under the 8 KB body cap.
+  const multiByteOk = await cc.handleVoiceClaimCheckPost(
+    makeReq({ transcript: "あ".repeat(1500), toolsCalled: ["peek_worker"] }),
+    { ...baseDeps, rateLimiter: rl.createVoiceRealtimeRateLimiter({ perMinute: 10, perDay: 100 }) },
+  );
+  assert.equal(multiByteOk.status, 200);
+  const multiByteJson = (await multiByteOk.json()) as ClaimCheckModule.ClaimCheckResult;
+  assert.equal(multiByteJson.flagged, false);
+  assert.equal(multiByteJson.source, "tools_ran");
 
   const r400 = await cc.handleVoiceClaimCheckPost(makeReq({ transcript: 123 }), baseDeps);
   assert.equal(r400.status, 400);

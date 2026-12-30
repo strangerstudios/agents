@@ -51,7 +51,6 @@ import {
 import {
   CLAIM_WARNING_LABEL,
   detectActionClaimPrefilter,
-  MUTATING_LIVE_TOOLS,
 } from "./voice-claim-check";
 import {
   LiveToolDispatcher,
@@ -258,8 +257,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   const pendingManualSpeechStartMsRef = useRef<number | null>(null);
   const activeResponseUserInitiatedRef = useRef(false);
   const activeResponseKindRef = useRef<"user_turn" | "tool_output" | "background_update" | "progress_aside" | null>(null);
-  const turnMutatingToolsRef = useRef<Set<string>>(new Set());
+  const toolsCalledThisTurnRef = useRef<Set<string>>(new Set());
+  const turnSeqRef = useRef(0);
   const claimCheckGenRef = useRef(0);
+  const responseTranscriptByIdRef = useRef<Map<string, string>>(new Map());
+  const lastResponseTranscriptRef = useRef<string>("");
+  const isOrchestratorThreadRef = useRef(false);
   const liveModelRef = useRef<string | null>(null);
   const sessionCostUsdRef = useRef(0);
 
@@ -492,6 +495,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         onPendingDecisionChange: (pending) => syncPendingDecisionUi(pending),
         onDecisionsRefresh: () => optsRef.current.onRefreshDecisions?.(),
         hasWorkspaceFiles: () => optsRef.current.hasWorkspaceFiles !== false,
+        isOrchestratorThread: () => isOrchestratorThreadRef.current,
         onWorkspaceUiAction: (ev) => optsRef.current.onWorkspaceUiAction?.(ev),
         fetchImpl: (...args) => fetchImplRef.current(...args),
       });
@@ -544,9 +548,13 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     lastTurnAcceptedPerfRef.current = null;
     lastTurnIdRef.current = undefined;
     activeResponseKindRef.current = null;
-    turnMutatingToolsRef.current.clear();
+    toolsCalledThisTurnRef.current.clear();
+    turnSeqRef.current += 1;
     claimCheckGenRef.current += 1;
+    responseTranscriptByIdRef.current.clear();
+    lastResponseTranscriptRef.current = "";
     if (!disconnectOpts?.preserveSuspended) {
+      isOrchestratorThreadRef.current = false;
       liveModelRef.current = null;
       sessionCostUsdRef.current = 0;
     }
@@ -1151,6 +1159,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
         // Only real, accepted turns reset the idle timer, record to the verbatim buffer, and refresh ambient follow-up.
         recordVerbatimUserTurn(itemId || `turn_${Date.now()}`, transcript, Date.now());
+        toolsCalledThisTurnRef.current.clear();
+        turnSeqRef.current += 1;
+        claimCheckGenRef.current += 1;
+        responseTranscriptByIdRef.current.clear();
+        lastResponseTranscriptRef.current = "";
+        setLiveClaimWarning(null);
         lastTurnAcceptedPerfRef.current = nowPerf;
         lastTurnIdRef.current = itemId || undefined;
         optsRef.current.debugBus?.emit({
@@ -1384,80 +1398,13 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           const isAside = Boolean(respId && asideResponseIdsRef.current.has(respId));
           if (!isAside) {
             lastAssistantTextRef.current = finalText;
-          }
-
-          // Anti-fabrication claimCheck guard: run only on normal assistant turns (never asides or background updates)
-          // when zero mutating tools executed on this turn and the fast deterministic pre-filter matches an action claim.
-          const isBackgroundReply = activeResponseKindRef.current === "background_update";
-          if (!isAside && !isBackgroundReply && turnMutatingToolsRef.current.size === 0) {
-            const pre = detectActionClaimPrefilter(finalText);
-            if (pre.matched) {
-              const checkGen = ++claimCheckGenRef.current;
-              const checkClient = client;
-              void (async () => {
-                try {
-                  const res = await fetchImplRef.current("/api/voice/claim-check", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                      transcript: finalText,
-                      mutatingToolsCalled: [],
-                    }),
-                  });
-                  if (checkGen !== claimCheckGenRef.current) return;
-                  let flagged = false;
-                  let source = "prefilter";
-                  let reason = CLAIM_WARNING_LABEL;
-                  let matchedPhrase = pre.match;
-                  if (res.ok) {
-                    const data = (await res.json().catch(() => ({}))) as {
-                      flagged?: unknown;
-                      source?: unknown;
-                      reason?: unknown;
-                      matchedPhrase?: unknown;
-                    };
-                    flagged = data.flagged === true;
-                    if (typeof data.source === "string" && data.source) source = data.source;
-                    if (typeof data.reason === "string" && data.reason.trim()) reason = data.reason.trim();
-                    if (typeof data.matchedPhrase === "string" && data.matchedPhrase) {
-                      matchedPhrase = data.matchedPhrase;
-                    }
-                  } else if (res.status >= 500) {
-                    flagged = true;
-                    source = "heuristic_fallback";
-                  }
-                  if (!flagged) return;
-
-                  setLiveClaimWarning(reason);
-                  optsRef.current.debugBus?.emit({
-                    kind: "claim-warning",
-                    code: "claim_warning",
-                    label: reason,
-                    detail: matchedPhrase ? `Matched "${matchedPhrase}" (${source})` : source,
-                    text: finalText,
-                    turnId: respId || itemId || undefined,
-                  });
-
-                  // Inject a silent system reminder so the voice model does not double down on the next turn.
-                  if (connectedRef.current && clientRef.current === checkClient) {
-                    checkClient.send({
-                      type: "conversation.item.create",
-                      item: {
-                        type: "message",
-                        role: "system",
-                        content: [
-                          {
-                            type: "input_text",
-                            text: "[System reminder: No mutating workspace or orchestrator tool ran on your previous turn. Never claim an action was sent, executed, edited, resolved, stopped, or steered unless you actually invoke the corresponding tool.]",
-                          },
-                        ],
-                      },
-                    });
-                  }
-                } catch {
-                  // Ignore network abort errors on teardown.
-                }
-              })();
+            lastResponseTranscriptRef.current = finalText;
+            if (respId) {
+              responseTranscriptByIdRef.current.set(respId, finalText);
+              if (responseTranscriptByIdRef.current.size > 24) {
+                const firstKey = responseTranscriptByIdRef.current.keys().next().value;
+                if (firstKey !== undefined) responseTranscriptByIdRef.current.delete(firstKey);
+              }
             }
           }
         }
@@ -1471,10 +1418,14 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         const rawArgs = typeof ev.arguments === "string" ? ev.arguments : "{}";
         if (!callId || !name) return;
 
+        // Invalidate any in-flight claimCheck as soon as a tool call runs on this turn.
+        claimCheckGenRef.current += 1;
+
         const dispatcher = ensureDispatcher();
         void dispatcher.dispatchToolCall(callId, name, rawArgs).then((result) => {
-          if (result.ok === true && MUTATING_LIVE_TOOLS.has(name)) {
-            turnMutatingToolsRef.current.add(name);
+          if (result.ok === true) {
+            toolsCalledThisTurnRef.current.add(name);
+            claimCheckGenRef.current += 1;
             setLiveClaimWarning(null);
           }
           optsRef.current.debugBus?.emit({
@@ -1530,13 +1481,20 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       }
 
       case "response.done": {
-        const resp = ev.response as { id?: unknown; usage?: unknown } | undefined;
-        const wasAside = typeof resp?.id === "string" && asideResponseIdsRef.current.has(resp.id);
-        if (typeof resp?.id === "string") {
-          asideResponseIdsRef.current.delete(resp.id);
+        const resp = ev.response as
+          | {
+              id?: unknown;
+              usage?: unknown;
+              output?: Array<{ type?: unknown; name?: unknown }>;
+            }
+          | undefined;
+        const respId = typeof resp?.id === "string" ? resp.id : "";
+        const wasAside = Boolean(respId && asideResponseIdsRef.current.has(respId));
+        if (respId) {
+          asideResponseIdsRef.current.delete(respId);
           // Keep activeProposalResponseIdRef while proposal audio is still playing until output_audio_buffer.stopped matches it.
           if (
-            activeProposalResponseIdRef.current === resp.id &&
+            activeProposalResponseIdRef.current === respId &&
             proposalReadbackStateRef.current !== "playing"
           ) {
             activeProposalResponseIdRef.current = null;
@@ -1556,6 +1514,106 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
               : {}),
           });
         }
+
+        // Anti-fabrication claimCheck runs on response.done (after any same-response function_call items
+        // are known) and skips whenever a tool ran on this turn or is present in response.output.
+        const completedText =
+          (respId ? responseTranscriptByIdRef.current.get(respId) : undefined) ||
+          lastResponseTranscriptRef.current;
+        if (respId) responseTranscriptByIdRef.current.delete(respId);
+        lastResponseTranscriptRef.current = "";
+
+        const hasFunctionCallInOutput =
+          Array.isArray(resp?.output) &&
+          resp.output.some((item) => item && typeof item === "object" && item.type === "function_call");
+        const isBackgroundReply = activeResponseKindRef.current === "background_update";
+        const toolsCalledSnapshot = Array.from(toolsCalledThisTurnRef.current);
+
+        if (
+          completedText &&
+          !wasAside &&
+          !isBackgroundReply &&
+          !hasFunctionCallInOutput &&
+          toolsCalledSnapshot.length === 0
+        ) {
+          const pre = detectActionClaimPrefilter(completedText);
+          if (pre.matched) {
+            const checkGen = ++claimCheckGenRef.current;
+            const checkTurnSeq = turnSeqRef.current;
+            const checkClient = client;
+            void (async () => {
+              try {
+                const res = await fetchImplRef.current("/api/voice/claim-check", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    transcript: completedText,
+                    toolsCalled: toolsCalledSnapshot,
+                  }),
+                });
+                if (
+                  checkGen !== claimCheckGenRef.current ||
+                  checkTurnSeq !== turnSeqRef.current ||
+                  toolsCalledThisTurnRef.current.size > 0 ||
+                  !connectedRef.current ||
+                  clientRef.current !== checkClient
+                ) {
+                  return;
+                }
+                let flagged = false;
+                let source = "prefilter";
+                let reason = CLAIM_WARNING_LABEL;
+                let matchedPhrase = pre.match;
+                if (res.ok) {
+                  const data = (await res.json().catch(() => ({}))) as {
+                    flagged?: unknown;
+                    source?: unknown;
+                    reason?: unknown;
+                    matchedPhrase?: unknown;
+                  };
+                  flagged = data.flagged === true;
+                  if (typeof data.source === "string" && data.source) source = data.source;
+                  if (typeof data.reason === "string" && data.reason.trim()) reason = data.reason.trim();
+                  if (typeof data.matchedPhrase === "string" && data.matchedPhrase) {
+                    matchedPhrase = data.matchedPhrase;
+                  }
+                } else if (res.status >= 500) {
+                  flagged = true;
+                  source = "heuristic_fallback";
+                }
+                if (!flagged) return;
+
+                setLiveClaimWarning(reason);
+                optsRef.current.debugBus?.emit({
+                  kind: "claim-warning",
+                  code: "claim_warning",
+                  label: reason,
+                  detail: matchedPhrase ? `Matched "${matchedPhrase}" (${source})` : source,
+                  text: completedText,
+                  turnId: respId || undefined,
+                });
+
+                // Inject a silent system reminder so the voice model does not double down on the next turn.
+                checkClient.send({
+                  type: "conversation.item.create",
+                  item: {
+                    type: "message",
+                    role: "system",
+                    content: [
+                      {
+                        type: "input_text",
+                        text: "[System reminder: No workspace or orchestrator tool ran on your previous turn. Never claim an action was sent, checked, executed, edited, resolved, stopped, or steered unless you actually invoke the corresponding tool.]",
+                      },
+                    ],
+                  },
+                });
+              } catch {
+                // Ignore network abort errors on teardown.
+              }
+            })();
+          }
+        }
+
         queue.onResponseDone();
         if (!queue.isActive && playbackStartedAtRef.current === null) {
           flushPendingOutputUpdate();
@@ -1669,6 +1727,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     const queue = responseQueueRef.current;
     if (!clean || !connectedRef.current || !queue || gatedRef.current) return false;
     recordVerbatimUserTurn(`text_${Date.now()}`, clean, Date.now());
+    toolsCalledThisTurnRef.current.clear();
+    turnSeqRef.current += 1;
+    claimCheckGenRef.current += 1;
+    responseTranscriptByIdRef.current.clear();
+    lastResponseTranscriptRef.current = "";
+    setLiveClaimWarning(null);
     setLiveUserTranscript(clean);
     optsRef.current.onCaptionChange(`You: ${clean}`);
     optsRef.current.onStateChange("thinking");
@@ -1718,9 +1782,17 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     let negotiatedModel: string | null = null;
     let negotiatedVoice: string | null = null;
     let negotiatedAsrVocabTerms: string[] = [];
-    const negotiatedQuotaRef: { current: { usedSessions: number; maxSessions: number } | null } = {
+    const negotiatedQuotaRef: {
+      current: {
+        usedSessions: number;
+        maxSessions: number;
+        usedLiveMinutes?: number;
+        maxLiveMinutes?: number;
+      } | null;
+    } = {
       current: null,
     };
+    const negotiatedOrchRef: { current: boolean } = { current: false };
     const initialCadence: VoiceCadence = optsRef.current.cadence ?? "normal";
     const initialSensitivity: VoiceLiveSensitivity = optsRef.current.liveSensitivity ?? "headset";
     const initialVoiceOverride = optsRef.current.voiceOverride ?? null;
@@ -1761,11 +1833,14 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
             model?: string;
             voice?: string;
             asrVocabTerms?: string[];
+            isOrchestratorThread?: boolean;
             quota?: {
               usedSessions?: unknown;
               maxSessions?: unknown;
               remainingSessions?: unknown;
               windowSec?: unknown;
+              usedLiveMinutes?: unknown;
+              maxLiveMinutes?: unknown;
             };
             error?: string;
           };
@@ -1778,6 +1853,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           }
           negotiatedModel = data.model ?? null;
           negotiatedVoice = data.voice ?? null;
+          negotiatedOrchRef.current = data.isOrchestratorThread === true;
           negotiatedAsrVocabTerms = Array.isArray(data.asrVocabTerms)
             ? data.asrVocabTerms.filter((t): t is string => typeof t === "string" && t.length > 0)
             : [];
@@ -1789,6 +1865,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
             negotiatedQuotaRef.current = {
               usedSessions: data.quota.usedSessions,
               maxSessions: data.quota.maxSessions,
+              ...(typeof data.quota.usedLiveMinutes === "number"
+                ? { usedLiveMinutes: data.quota.usedLiveMinutes }
+                : {}),
+              ...(typeof data.quota.maxLiveMinutes === "number"
+                ? { maxLiveMinutes: data.quota.maxLiveMinutes }
+                : {}),
             };
           }
           return {
@@ -1845,7 +1927,10 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         ambientMode: initialAmbientMode,
         ambientWakeWord: initialAmbientWakeWord,
       };
-      sessionCostUsdRef.current = 0;
+      if (!connectOpts.preserveWatermarks) {
+        sessionCostUsdRef.current = 0;
+      }
+      isOrchestratorThreadRef.current = negotiatedOrchRef.current;
       liveModelRef.current = negotiatedModel;
       asrVocabTermsRef.current = new Set(negotiatedAsrVocabTerms);
       manualBufferWindowStartMsRef.current = nowGated ? null : Date.now();
@@ -1861,7 +1946,11 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         onDispatch: (kind, userInitiated) => {
           activeResponseKindRef.current = kind;
           if (kind === "user_turn") {
-            turnMutatingToolsRef.current.clear();
+            toolsCalledThisTurnRef.current.clear();
+            turnSeqRef.current += 1;
+            claimCheckGenRef.current += 1;
+            responseTranscriptByIdRef.current.clear();
+            lastResponseTranscriptRef.current = "";
             setLiveClaimWarning(null);
           }
           activeResponseUserInitiatedRef.current =
@@ -1876,7 +1965,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       if (negotiatedModel) setLiveModel(negotiatedModel);
       if (negotiatedVoice) setLiveVoice(negotiatedVoice);
       optsRef.current.debugBus?.updateStatus({
-        sessionCostUsd: 0,
+        sessionCostUsd: sessionCostUsdRef.current,
         contextUsedTokens: 0,
         contextLimitTokens: DEFAULT_REALTIME_CONTEXT_WINDOW_TOKENS,
         contextWindowPct: 0,
@@ -1884,6 +1973,13 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           ? {
               dailyCapUsed: negotiatedQuotaRef.current.usedSessions,
               dailyCapMax: negotiatedQuotaRef.current.maxSessions,
+              ...(negotiatedQuotaRef.current.usedLiveMinutes !== undefined &&
+              negotiatedQuotaRef.current.maxLiveMinutes !== undefined
+                ? {
+                    dailyLiveMinutesUsed: negotiatedQuotaRef.current.usedLiveMinutes,
+                    dailyLiveMinutesMax: negotiatedQuotaRef.current.maxLiveMinutes,
+                  }
+                : {}),
             }
           : {}),
       });

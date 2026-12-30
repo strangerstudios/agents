@@ -53,26 +53,16 @@ export const VOICE_MODEL_PRICING: Readonly<Record<string, VoiceModelPricing>> = 
     cachedTextInputPerMillion: 0.4,
     audioInputPerMillion: 32.0,
     cachedAudioInputPerMillion: 0.4,
-    textOutputPerMillion: 16.0,
-    audioOutputPerMillion: 64.0,
-  }),
-  "gpt-live-1.2": Object.freeze({
-    contextWindowTokens: DEFAULT_REALTIME_CONTEXT_WINDOW_TOKENS,
-    textInputPerMillion: 4.0,
-    cachedTextInputPerMillion: 0.4,
-    audioInputPerMillion: 32.0,
-    cachedAudioInputPerMillion: 0.4,
-    textOutputPerMillion: 16.0,
+    textOutputPerMillion: 24.0,
     audioOutputPerMillion: 64.0,
   }),
 });
 
-/** Look up pricing + context limit for a Realtime/Live model name with safe fallback. */
+/** Look up pricing + context limit for a Realtime model name with safe fallback. */
 export function getVoiceModelPricing(model?: string | null): VoiceModelPricing {
   const key = String(model || "").trim().toLowerCase();
   if (key && VOICE_MODEL_PRICING[key]) return VOICE_MODEL_PRICING[key];
   if (key.includes("mini")) return VOICE_MODEL_PRICING["gpt-realtime-2.1-mini"];
-  if (key.includes("live-1.2")) return VOICE_MODEL_PRICING["gpt-live-1.2"];
   if (key.includes("realtime-2.1")) return VOICE_MODEL_PRICING["gpt-realtime-2.1"];
   return VOICE_MODEL_PRICING["gpt-realtime-2.1-mini"];
 }
@@ -258,6 +248,8 @@ export type VoiceDebugStatusFields = {
   contextWindowPct: number;
   dailyCapUsed: number | null;
   dailyCapMax: number | null;
+  dailyLiveMinutesUsed: number | null;
+  dailyLiveMinutesMax: number | null;
 };
 
 export type VoiceDebugSnapshot = Readonly<
@@ -328,6 +320,8 @@ const STATUS_KEYS: ReadonlyArray<keyof VoiceDebugStatusFields> = [
   "contextWindowPct",
   "dailyCapUsed",
   "dailyCapMax",
+  "dailyLiveMinutesUsed",
+  "dailyLiveMinutesMax",
 ];
 
 // Stores full pre-truncation word count for redactable events without adding extra properties to VoiceDebugEvent.
@@ -376,6 +370,8 @@ function defaultStatus(): VoiceDebugStatusFields {
     contextWindowPct: 0,
     dailyCapUsed: null,
     dailyCapMax: null,
+    dailyLiveMinutesUsed: null,
+    dailyLiveMinutesMax: null,
   };
 }
 
@@ -674,6 +670,8 @@ export function buildDiagnosticJson(
       contextWindowPct: snapshot.contextWindowPct,
       dailyCapUsed: snapshot.dailyCapUsed,
       dailyCapMax: snapshot.dailyCapMax,
+      dailyLiveMinutesUsed: snapshot.dailyLiveMinutesUsed,
+      dailyLiveMinutesMax: snapshot.dailyLiveMinutesMax,
     },
     counters: {
       standbyTranscribeCalls: snapshot.standbyTranscribeCalls,

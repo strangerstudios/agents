@@ -200,9 +200,10 @@ test("estimateRealtimeTurnUsage computes model-specific cost and context percent
   assert.equal(miniEst.contextLimitTokens, DEFAULT_REALTIME_CONTEXT_WINDOW_TOKENS);
   assert.equal(miniEst.contextWindowPct, 10);
 
-  // Full model (gpt-realtime-2.1 / gpt-live-1.2) is strictly higher cost than mini
+  // Full model (gpt-realtime-2.1) uses official $24/M text output pricing and no placeholder gpt-live-1.2 row
+  assert.equal(VOICE_MODEL_PRICING["gpt-realtime-2.1"].textOutputPerMillion, 24.0);
+  assert.equal("gpt-live-1.2" in VOICE_MODEL_PRICING, false);
   assert.ok(VOICE_MODEL_PRICING["gpt-realtime-2.1"].audioOutputPerMillion > VOICE_MODEL_PRICING["gpt-realtime-2.1-mini"].audioOutputPerMillion);
-  assert.equal(VOICE_MODEL_PRICING["gpt-live-1.2"].contextWindowTokens, 128_000);
   const fullEst = estimateRealtimeTurnUsage(
     {
       input_tokens: 100_000,
@@ -216,7 +217,7 @@ test("estimateRealtimeTurnUsage computes model-specific cost and context percent
   assert.ok(fullEst.costUsd > miniEst.costUsd);
   assert.equal(fullEst.contextWindowPct, 85.9);
 
-  // VoiceDebugBus persists gauge fields & claim-warning kind into snapshot + diagnostic JSON
+  // VoiceDebugBus persists gauge fields (including live minutes cap) & claim-warning kind into snapshot + diagnostic JSON
   const bus = createVoiceDebugBus();
   bus.updateStatus({
     mode: "live",
@@ -226,6 +227,8 @@ test("estimateRealtimeTurnUsage computes model-specific cost and context percent
     contextWindowPct: 85.9,
     dailyCapUsed: 12,
     dailyCapMax: 200,
+    dailyLiveMinutesUsed: 18,
+    dailyLiveMinutesMax: 120,
   });
   bus.emit({
     kind: "claim-warning",
@@ -238,6 +241,8 @@ test("estimateRealtimeTurnUsage computes model-specific cost and context percent
   assert.equal(snap.contextWindowPct, 85.9);
   assert.equal(snap.dailyCapUsed, 12);
   assert.equal(snap.dailyCapMax, 200);
+  assert.equal(snap.dailyLiveMinutesUsed, 18);
+  assert.equal(snap.dailyLiveMinutesMax, 120);
   assert.equal(snap.events[0].kind, "claim-warning");
 
   const exported = JSON.parse(buildDiagnosticJson(snap)) as {
@@ -247,6 +252,8 @@ test("estimateRealtimeTurnUsage computes model-specific cost and context percent
   assert.equal(exported.status.sessionCostUsd, 0.0412);
   assert.equal(exported.status.dailyCapUsed, 12);
   assert.equal(exported.status.dailyCapMax, 200);
+  assert.equal(exported.status.dailyLiveMinutesUsed, 18);
+  assert.equal(exported.status.dailyLiveMinutesMax, 120);
   assert.equal(exported.status.contextWindowPct, 85.9);
   assert.equal(exported.events[0].kind, "claim-warning");
 });

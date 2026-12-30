@@ -25,7 +25,7 @@ import {
 export const OPENAI_CHAT_COMPLETIONS_URL = "https://api.openai.com/v1/chat/completions";
 export const DEFAULT_VOICE_CLAIM_CHECK_MODEL = "gpt-4o-mini";
 export const VOICE_CLAIM_CHECK_TIMEOUT_MS = 2_000;
-export const VOICE_CLAIM_CHECK_MAX_BODY_BYTES = 4 * 1024;
+export const VOICE_CLAIM_CHECK_MAX_BODY_BYTES = 8 * 1024;
 export const VOICE_CLAIM_CHECK_MAX_TRANSCRIPT_CHARS = 1_500;
 export const DEFAULT_VOICE_CLAIM_CHECK_PER_MINUTE = 60;
 export const DEFAULT_VOICE_CLAIM_CHECK_PER_DAY = 2_000;
@@ -39,6 +39,15 @@ export const MUTATING_LIVE_TOOLS = new Set<string>([
   "stop_work",
   "show_in_workspace",
   "steer_worker",
+]);
+
+/** All allowlisted Live Voice tools (mutating + read-only + settings) that justify tool-backed spoken replies. */
+export const LIVE_VOICE_TOOLS = new Set<string>([
+  ...MUTATING_LIVE_TOOLS,
+  "check_work_status",
+  "list_decisions",
+  "adjust_voice_settings",
+  "peek_worker",
 ]);
 
 export type ActionClaimPrefilterResult = {
@@ -140,15 +149,22 @@ export type EvaluateClaimCheckOptions = {
 };
 
 /**
- * Evaluate whether a Live spoken reply appears to fabricate a side effect when
- * zero mutating tools executed on the turn.
+ * Evaluate whether a Live spoken reply appears to fabricate a tool-backed action or
+ * live-state check when zero tools succeeded on the turn.
  */
 export async function evaluateClaimCheck(
-  input: { transcript: string; mutatingToolsCalled?: ReadonlyArray<string> },
+  input: {
+    transcript: string;
+    toolsCalled?: ReadonlyArray<string>;
+    mutatingToolsCalled?: ReadonlyArray<string>;
+  },
   opts: EvaluateClaimCheckOptions = {},
 ): Promise<ClaimCheckResult> {
-  const toolsCalled = Array.isArray(input.mutatingToolsCalled) ? input.mutatingToolsCalled : [];
-  if (toolsCalled.some((name) => MUTATING_LIVE_TOOLS.has(name))) {
+  const toolsCalled = [
+    ...(Array.isArray(input.toolsCalled) ? input.toolsCalled : []),
+    ...(Array.isArray(input.mutatingToolsCalled) ? input.mutatingToolsCalled : []),
+  ];
+  if (toolsCalled.some((name) => LIVE_VOICE_TOOLS.has(name))) {
     return { flagged: false, source: "tools_ran" };
   }
 
@@ -325,11 +341,12 @@ export async function handleVoiceClaimCheckPost(
     return jsonNoStore({ error: "Missing or invalid transcript." }, 400);
   }
 
-  const mutatingToolsCalled: string[] = [];
-  if (Array.isArray(obj.mutatingToolsCalled)) {
-    for (const item of obj.mutatingToolsCalled.slice(0, 20)) {
+  const toolsCalled: string[] = [];
+  for (const list of [obj.toolsCalled, obj.mutatingToolsCalled]) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list.slice(0, 20)) {
       if (typeof item === "string" && item.trim()) {
-        mutatingToolsCalled.push(item.trim());
+        toolsCalled.push(item.trim());
       }
     }
   }
@@ -347,7 +364,7 @@ export async function handleVoiceClaimCheckPost(
   const result = await evaluateClaimCheck(
     {
       transcript: obj.transcript,
-      mutatingToolsCalled,
+      toolsCalled,
     },
     {
       apiKey: deps.config.openaiApiKey,

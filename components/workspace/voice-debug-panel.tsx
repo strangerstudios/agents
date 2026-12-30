@@ -145,10 +145,18 @@ function verdictBadge(ev: VoiceDebugEvent): BadgeStyle {
     case "tool_error":
       return { text: "TOOL ERR", bg: "var(--fg-error-bg)", color: "var(--fg-error-text)" };
     case "claim_warning":
-      return { text: "CLAIM WARN", bg: "var(--fg-error-bg)", color: "var(--fg-error-text)" };
+      return {
+        text: "CLAIM WARN",
+        bg: "var(--fg-status-danger-bg)",
+        color: "var(--fg-status-danger-text)",
+      };
     default:
       if (ev.kind === "claim-warning") {
-        return { text: "CLAIM WARN", bg: "var(--fg-error-bg)", color: "var(--fg-error-text)" };
+        return {
+          text: "CLAIM WARN",
+          bg: "var(--fg-status-danger-bg)",
+          color: "var(--fg-status-danger-text)",
+        };
       }
       return { text: ev.code.toUpperCase().slice(0, 10), bg: "var(--fg-elevated)", color: "var(--fg-text-muted)" };
   }
@@ -156,7 +164,7 @@ function verdictBadge(ev: VoiceDebugEvent): BadgeStyle {
 
 function gaugeBarTone(pct: number): { fg: string; bg: string; level: "ok" | "warn" | "danger" } {
   if (pct > 80) {
-    return { fg: "var(--fg-error-text)", bg: "var(--fg-error-bg)", level: "danger" };
+    return { fg: "var(--fg-status-danger-text)", bg: "var(--fg-status-danger-bg)", level: "danger" };
   }
   if (pct >= 60) {
     return { fg: "var(--fg-status-warn-text)", bg: "var(--fg-status-warn-bg)", level: "warn" };
@@ -622,9 +630,24 @@ function VoiceDebugPanelInner({
       </div>
 
       {/* 1b. Live Session Cost, Daily Cap & Context-Window Gauges */}
-      {(snap.mode === "live" || snap.sessionCostUsd > 0 || snap.dailyCapMax !== null || snap.contextUsedTokens > 0) && (() => {
-        const capUsed = snap.dailyCapUsed;
-        const capMax = snap.dailyCapMax;
+      {(snap.mode === "live" ||
+        snap.sessionCostUsd > 0 ||
+        snap.dailyCapMax !== null ||
+        snap.dailyLiveMinutesMax !== null ||
+        snap.contextUsedTokens > 0) && (() => {
+        const hasLiveMinCap =
+          snap.dailyLiveMinutesUsed !== null &&
+          snap.dailyLiveMinutesMax !== null &&
+          snap.dailyLiveMinutesMax > 0;
+        const capUsed = hasLiveMinCap ? snap.dailyLiveMinutesUsed : snap.dailyCapUsed;
+        const capMax = hasLiveMinCap ? snap.dailyLiveMinutesMax : snap.dailyCapMax;
+        const capLabel = hasLiveMinCap ? "Live min/day" : "Connects/day";
+        const capValueText =
+          hasLiveMinCap && capUsed !== null && capMax !== null
+            ? `${Math.round(capUsed)}/${Math.round(capMax)}m`
+            : snap.dailyCapUsed !== null && snap.dailyCapMax !== null
+              ? `${snap.dailyCapUsed}/${snap.dailyCapMax}`
+              : "—";
         const capPct =
           capUsed !== null && capMax !== null && capMax > 0
             ? Math.min(100, Math.round((capUsed / capMax) * 1000) / 10)
@@ -655,21 +678,26 @@ function VoiceDebugPanelInner({
             </div>
 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {/* Daily Cap Gauge */}
+              {/* Daily Cap Gauge (Live minutes/day when tracked, else Connects/day) */}
               <div className="flex min-w-0 flex-col gap-1" data-voice-gauge="daily-cap">
                 <div className="flex items-center justify-between gap-1 text-[10px] tabular-nums">
                   <span className="font-medium" style={{ color: "var(--fg-text-muted)" }}>
-                    Daily cap
+                    {capLabel}
                   </span>
                   <span
                     className="font-mono font-semibold"
                     style={{ color: capMax !== null ? capTone.fg : "var(--fg-text-dim)" }}
+                    title={
+                      hasLiveMinCap && snap.dailyCapUsed !== null && snap.dailyCapMax !== null
+                        ? `Live minutes: ${capValueText} · Connects/day: ${snap.dailyCapUsed}/${snap.dailyCapMax}`
+                        : undefined
+                    }
                   >
-                    {capUsed !== null && capMax !== null ? `${capUsed}/${capMax}` : "—"}
+                    {capValueText}
                   </span>
                 </div>
                 <div
-                  aria-label="Daily session cap usage"
+                  aria-label={hasLiveMinCap ? "Daily live minutes cap usage" : "Daily session connects cap usage"}
                   aria-valuemax={capMax ?? 100}
                   aria-valuemin={0}
                   aria-valuenow={capUsed ?? 0}
@@ -685,6 +713,11 @@ function VoiceDebugPanelInner({
                     }}
                   />
                 </div>
+                {hasLiveMinCap && snap.dailyCapUsed !== null && snap.dailyCapMax !== null && (
+                  <div className="text-[9px] tabular-nums" style={{ color: "var(--fg-text-muted)" }}>
+                    Connects/day: {snap.dailyCapUsed}/{snap.dailyCapMax}
+                  </div>
+                )}
               </div>
 
               {/* Context Window % Gauge */}

@@ -51,6 +51,8 @@ body {
   --fg-status-warn-bg: rgba(217, 119, 6, 0.12);
   --fg-status-info-text: #075985;
   --fg-status-info-bg: rgba(2, 132, 199, 0.12);
+  --fg-status-danger-text: #B91C1C;
+  --fg-status-danger-bg: rgba(220, 38, 38, 0.1);
 }
 
 [data-theme="dark"] {
@@ -60,6 +62,8 @@ body {
   --fg-status-warn-bg: rgba(245, 158, 11, 0.15);
   --fg-status-info-text: #38BDF8;
   --fg-status-info-bg: rgba(56, 189, 248, 0.14);
+  --fg-status-danger-text: #FCA5A5;
+  --fg-status-danger-bg: rgba(239, 68, 68, 0.16);
 }
 
 /* ─── Scheme: Mocha — Light (warm cream, dashboard-inspired) ─── */
