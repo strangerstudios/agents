@@ -1145,6 +1145,8 @@ test("parseVoicePrefs and resolveVadConfig handle defaults, valid overrides, cor
     voice.parseVoicePrefs(JSON.stringify({
       mode: "live",
       dictateEngine: "batch",
+      liveEngine: "realtime",
+      screenShareFps: 1,
       cadence: "manual",
       liveSensitivity: "speakerphone",
       voiceBargeIn: true,
@@ -1161,6 +1163,8 @@ test("parseVoicePrefs and resolveVadConfig handle defaults, valid overrides, cor
     {
       mode: "live",
       dictateEngine: "batch",
+      liveEngine: "realtime",
+      screenShareFps: 1,
       cadence: "manual",
       liveSensitivity: "speakerphone",
       voiceBargeIn: true,

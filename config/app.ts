@@ -76,6 +76,9 @@ export const appConfig = {
     openaiRealtimeLiveVoice: process.env.OPENAI_REALTIME_LIVE_VOICE || "",
     openaiRealtimeLiveTranscribeModel: process.env.OPENAI_REALTIME_LIVE_TRANSCRIBE_MODEL || "",
     openaiRealtimeLiveDailyMinutes: Number(process.env.OPENAI_REALTIME_LIVE_DAILY_MINUTES || 120),
+    // Opt-in GPT-Live 1.2 speech+video engine (/api/voice/live/session); allowlisted in lib/voice-live-engine.ts
+    openaiLiveModel: process.env.OPENAI_LIVE_MODEL || "",
+    openaiLiveVoice: process.env.OPENAI_LIVE_VOICE || "",
     // Inline Voice Mode TTS (feature chat.voice); defaults to Gemini TTS, or OpenAI-compatible /v1/audio/speech & xAI /v1/tts
     voiceTtsBaseUrl: process.env.VOICE_TTS_BASE_URL || "",
     voiceTtsApiKey: process.env.VOICE_TTS_API_KEY || "",

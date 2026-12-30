@@ -11,6 +11,7 @@ import { Icons } from "./nav/icons";
 import type { ComposerVoice, VoiceState } from "@/lib/use-voice-mode";
 import {
   ALLOWED_GEMINI_TTS_VOICES,
+  ALLOWED_GPT_LIVE_VOICES,
   ALLOWED_VOICE_OVERRIDES,
   ALLOWED_VOICE_SPEECH_RATES,
   AMBIENT_WAKE_WORD_MAX_CHARS,
@@ -20,16 +21,19 @@ import {
   getAmbientWakeDisplayName,
   isAmbientAgentNameSupported,
   isCustomAmbientWakeWordInvalid,
+  normalizeScreenShareFps,
   resolveAmbientWakePhrase,
   shouldHandleAmbientWakeHotkey,
   shouldHandleVoiceMuteHotkey,
   VOICE_CUSTOM_STYLE_NOTE_MAX_CHARS,
   type VoiceCadence,
   type VoiceDictateEngine,
+  type VoiceLiveEngine,
   type VoiceLiveSensitivity,
   type VoiceResponseStyle,
   type VoiceTonePreset,
 } from "@/lib/voice";
+import { SCREEN_SHARE_FPS_OPTIONS } from "@/lib/voice-screen-share";
 
 const micOnIcon = (
   <svg aria-hidden="true" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth={1.85} viewBox="0 0 24 24">
@@ -70,6 +74,19 @@ const resumeIcon = (
     <path d="M7.5 5.25a.75.75 0 011.14-.64l10.5 6.75a.75.75 0 010 1.28l-10.5 6.75A.75.75 0 017.5 18.75V5.25z" />
   </svg>
 );
+
+const screenShareIcon = (
+  <svg aria-hidden="true" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth={1.85} viewBox="0 0 24 24">
+    <rect height="12.5" rx="2" width="18" x="3" y="4" />
+    <path d="M8 20h8M12 16.5V20" strokeLinecap="round" strokeLinejoin="round" />
+    <path d="M12 12.5V8m0 0l-2 2m2-2l2 2" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
+const LIVE_ENGINE_OPTIONS: ReadonlyArray<{ id: VoiceLiveEngine; label: string; detail: string }> = [
+  { id: "realtime", label: "Realtime", detail: "Default" },
+  { id: "gpt-live", label: "GPT-Live 1.2", detail: "Vision-capable" },
+];
 
 const CADENCE_OPTIONS: ReadonlyArray<{ id: VoiceCadence; label: string; detail: string }> = [
   { id: "manual", label: "Manual", detail: "Tap Send" },
@@ -438,6 +455,9 @@ function VoiceOrbDockActive({
   }, [popoverVisible]);
 
   const isLive = voice.prefs.mode === "live";
+  const isGptLiveSelected = voice.prefs.liveEngine === "gpt-live";
+  const isGptLiveActive = isLive && (isGptLiveSelected || voice.liveEngine === "gpt-live" || Boolean(voice.screenSharing));
+  const activeScreenShareFps = normalizeScreenShareFps(voice.prefs.screenShareFps);
   const resolvedWakePhrase =
     voice.ambientWakePhrase !== undefined
       ? voice.ambientWakePhrase
@@ -488,6 +508,7 @@ function VoiceOrbDockActive({
     muted: boolean;
     ambientStandby: boolean;
     liveConnected: boolean;
+    screenSharing: boolean;
     pendingDecisionId: string | null;
     toast: string | null;
   } | null>(null);
@@ -498,6 +519,7 @@ function VoiceOrbDockActive({
       muted: voice.muted,
       ambientStandby,
       liveConnected: Boolean(voice.liveConnected),
+      screenSharing: Boolean(voice.screenSharing),
       pendingDecisionId: voice.pendingDecision?.decisionId ?? null,
       toast: voice.voiceToast ?? null,
     };
@@ -508,6 +530,8 @@ function VoiceOrbDockActive({
     let announcement = "";
     if (current.toast && current.toast !== prev.toast) {
       announcement = current.toast;
+    } else if (current.screenSharing !== prev.screenSharing) {
+      announcement = current.screenSharing ? "Sharing screen" : "Stopped sharing screen";
     } else if (current.muted !== prev.muted) {
       announcement = current.muted ? "Mic muted" : "Mic unmuted";
     } else if (current.pendingDecisionId && current.pendingDecisionId !== prev.pendingDecisionId) {
@@ -528,12 +552,16 @@ function VoiceOrbDockActive({
     if (announcement) {
       srLiveRef.current.textContent = announcement;
     }
-  }, [voice.state, voice.muted, ambientStandby, voice.liveConnected, voice.pendingDecision?.decisionId, voice.voiceToast, wakeDisplayName]);
+  }, [voice.state, voice.muted, ambientStandby, voice.liveConnected, voice.screenSharing, voice.pendingDecision?.decisionId, voice.voiceToast, wakeDisplayName]);
 
   const effectiveSpeechRate = clampVoiceSpeechRate(voice.prefs.speechRate ?? 1.0);
   const effectiveVolume = clampVoiceOutputVolume(voice.prefs.outputVolume ?? 1.0);
   const effectiveTone: VoiceTonePreset = voice.prefs.tonePreset ?? "default";
-  const availableVoices: ReadonlyArray<string> = isLive ? ALLOWED_VOICE_OVERRIDES : ALLOWED_GEMINI_TTS_VOICES;
+  const availableVoices: ReadonlyArray<string> = isLive
+    ? isGptLiveActive
+      ? ALLOWED_GPT_LIVE_VOICES
+      : ALLOWED_VOICE_OVERRIDES
+    : ALLOWED_GEMINI_TTS_VOICES;
   const effectiveVoiceOverride =
     voice.prefs.voiceOverride && availableVoices.includes(voice.prefs.voiceOverride)
       ? voice.prefs.voiceOverride
@@ -722,6 +750,64 @@ function VoiceOrbDockActive({
               <>
                 <div>
                   <div className="mb-1.5 text-[11px] font-medium" style={{ color: "var(--fg-text-muted)" }}>
+                    Live engine
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Live engine">
+                    {LIVE_ENGINE_OPTIONS.map((opt) => {
+                      const selected = (voice.prefs.liveEngine ?? "realtime") === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          aria-pressed={selected}
+                          className="flex flex-col items-start rounded-lg border px-2.5 py-1.5 text-left text-xs font-medium transition hover:opacity-85"
+                          onClick={() => voice.updatePrefs({ liveEngine: opt.id })}
+                          style={
+                            selected
+                              ? { background: "var(--fg-accent)", borderColor: "var(--fg-accent)", color: "var(--fg-accent-text)" }
+                              : { background: "var(--fg-elevated)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
+                          }
+                          type="button"
+                        >
+                          <span>{opt.label}</span>
+                          <span className="text-[10px] opacity-80">{opt.detail}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {isGptLiveActive && (
+                  <div>
+                    <div className="mb-1.5 text-[11px] font-medium" style={{ color: "var(--fg-text-muted)" }}>
+                      Screen FPS
+                    </div>
+                    <div className="grid grid-cols-3 gap-1" role="group" aria-label="Screen FPS">
+                      {SCREEN_SHARE_FPS_OPTIONS.map((opt) => {
+                        const selected = activeScreenShareFps === opt.fps;
+                        return (
+                          <button
+                            key={opt.fps}
+                            aria-pressed={selected}
+                            className="flex flex-col items-center rounded-lg border px-1.5 py-1.5 text-center text-[11px] font-medium transition hover:opacity-85"
+                            onClick={() => voice.updatePrefs({ screenShareFps: opt.fps })}
+                            style={
+                              selected
+                                ? { background: "var(--fg-accent)", borderColor: "var(--fg-accent)", color: "var(--fg-accent-text)" }
+                                : { background: "var(--fg-elevated)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
+                            }
+                            type="button"
+                          >
+                            <span>{opt.label}</span>
+                            <span className="text-[9px] opacity-80">{opt.estContextWindow}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <div className="mb-1.5 text-[11px] font-medium" style={{ color: "var(--fg-text-muted)" }}>
                     Pause before replying
                   </div>
                   <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Pause before replying">
@@ -817,9 +903,11 @@ function VoiceOrbDockActive({
                   }}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span style={{ color: "var(--fg-text-muted)" }}>Realtime model</span>
+                    <span style={{ color: "var(--fg-text-muted)" }}>
+                      {isGptLiveActive ? "Live model" : "Realtime model"}
+                    </span>
                     <span className="font-mono text-[10px] font-medium" style={{ color: "var(--fg-text)" }}>
-                      {voice.liveModel || "gpt-realtime-2.1-mini"}
+                      {voice.liveModel || (isGptLiveActive ? "gpt-live-1.2" : "gpt-realtime-2.1-mini")}
                     </span>
                   </div>
                   <div className="mt-1 flex items-center justify-between gap-2">
@@ -1522,6 +1610,49 @@ function VoiceOrbDockActive({
           </div>
         )}
 
+        {isLive && voice.screenSharing && (
+          <div
+            aria-label="Screen sharing active"
+            className="flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 md:px-4"
+            data-voice-screen-share-pill="true"
+            role="status"
+            style={{
+              background: "var(--fg-error-bg, rgba(239, 68, 68, 0.12))",
+              borderColor: "var(--fg-error-border, rgba(239, 68, 68, 0.35))",
+              color: "var(--fg-error-text, #ef4444)",
+            }}
+          >
+            <div className="flex min-w-0 items-center gap-2 text-xs font-semibold">
+              <span
+                aria-hidden="true"
+                className="inline-block h-2 w-2 shrink-0 rounded-full fg-voice-dot-pulse"
+                style={{ background: "currentColor" }}
+              />
+              <span className="shrink-0">
+                Sharing screen ({activeScreenShareFps} fps)
+              </span>
+              {voice.screenShareLabel && (
+                <span className="truncate font-normal opacity-85" title={voice.screenShareLabel}>
+                  · {voice.screenShareLabel}
+                </span>
+              )}
+            </div>
+            <button
+              aria-label="Stop sharing screen"
+              className="min-h-[26px] shrink-0 rounded-full border px-3 py-0.5 text-[11px] font-semibold transition hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-current"
+              onClick={() => { void voice.stopScreenShare?.(); }}
+              style={{
+                background: "var(--fg-panel)",
+                borderColor: "currentColor",
+                color: "var(--fg-error-text, #ef4444)",
+              }}
+              type="button"
+            >
+              Stop
+            </button>
+          </div>
+        )}
+
         <div className="flex flex-col gap-2.5 px-3.5 py-2.5 md:px-4">
           <div className="flex min-w-0 items-center gap-3">
             <TalkingOrb
@@ -1691,6 +1822,27 @@ function VoiceOrbDockActive({
                   type="button"
                 >
                   Wake
+                </button>
+              )}
+              {isLive && voice.screenShareSupported && (
+                <button
+                  aria-label={voice.screenSharing ? "Stop sharing screen" : "Share screen"}
+                  aria-pressed={Boolean(voice.screenSharing)}
+                  className="flex h-9 w-9 items-center justify-center rounded-full border transition hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)] sm:h-8 sm:w-8"
+                  onClick={() => { void voice.toggleScreenShare?.(); }}
+                  style={
+                    voice.screenSharing
+                      ? { background: "var(--fg-error-bg)", borderColor: "var(--fg-error-border)", color: "var(--fg-error-text)" }
+                      : { background: "var(--fg-elevated)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
+                  }
+                  title={
+                    voice.screenSharing
+                      ? `Stop sharing screen (${activeScreenShareFps} fps)`
+                      : "Share a window or tab with GPT-Live 1.2"
+                  }
+                  type="button"
+                >
+                  {screenShareIcon}
                 </button>
               )}
               <button

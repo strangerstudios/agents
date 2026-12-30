@@ -330,6 +330,11 @@ export type VoiceMode = "dictate" | "live";
 
 export type VoiceDictateEngine = "streaming" | "batch";
 
+export type VoiceLiveEngine = "realtime" | "gpt-live";
+
+export const ALLOWED_SCREEN_SHARE_FPS = [0.2, 1, 2] as const;
+export type VoiceScreenShareFps = (typeof ALLOWED_SCREEN_SHARE_FPS)[number];
+
 export type VoiceCadence = "quick" | "normal" | "thoughtful" | "manual";
 
 export type VoiceLiveSensitivity = "headset" | "speakerphone";
@@ -375,7 +380,26 @@ export const ALLOWED_GEMINI_TTS_VOICES = [
   "Alnilam",
 ] as const;
 
+/** Documented GPT-Live 1.2 output voices (default "marin"). */
+export const ALLOWED_GPT_LIVE_VOICES = [
+  "marin",
+  "gleam",
+  "meridian",
+  "pearl",
+  "quartz",
+  "ripple",
+  "halo",
+  "vesper",
+  "aabha",
+  "willow",
+  "stone",
+  "beacon",
+  "delta",
+  "cinder",
+] as const;
+
 const ALLOWED_VOICE_OVERRIDE_SET = new Set<string>(ALLOWED_VOICE_OVERRIDES);
+const ALLOWED_GPT_LIVE_VOICE_SET = new Set<string>(ALLOWED_GPT_LIVE_VOICES);
 const ALLOWED_GEMINI_TTS_VOICE_BY_LOWER = new Map<string, string>(
   ALLOWED_GEMINI_TTS_VOICES.map((voice) => [voice.toLowerCase(), voice]),
 );
@@ -437,9 +461,32 @@ export function normalizeGeminiVoiceOverride(raw: unknown): string | null {
   return clean ? (ALLOWED_GEMINI_TTS_VOICE_BY_LOWER.get(clean) ?? null) : null;
 }
 
-/** Normalize a voice override across both Gemini TTS (Dictate) and OpenAI Realtime/TTS (Live) allowlists. */
+/** Normalize an allowlisted GPT-Live 1.2 voice override name, returning null when unset or not allowlisted. */
+export function normalizeGptLiveVoiceOverride(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().toLowerCase();
+  return clean && ALLOWED_GPT_LIVE_VOICE_SET.has(clean) ? clean : null;
+}
+
+/** Normalize a voice override across Gemini TTS (Dictate), OpenAI Realtime, and GPT-Live 1.2 allowlists. */
 export function normalizeTtsVoiceOverride(raw: unknown): string | null {
-  return normalizeGeminiVoiceOverride(raw) ?? normalizeVoiceOverride(raw);
+  return (
+    normalizeGeminiVoiceOverride(raw) ??
+    normalizeVoiceOverride(raw) ??
+    normalizeGptLiveVoiceOverride(raw)
+  );
+}
+
+/** Normalize the Live engine preference ("realtime" default, or opt-in "gpt-live"). */
+export function normalizeVoiceLiveEngine(raw: unknown): VoiceLiveEngine {
+  return raw === "gpt-live" ? "gpt-live" : "realtime";
+}
+
+/** Normalize screen-share frame rate to the allowlisted discrete options (0.2 | 1 | 2), defaulting to 1. */
+export function normalizeScreenShareFps(raw: unknown): VoiceScreenShareFps {
+  const num = typeof raw === "number" ? raw : Number(raw);
+  if (num === 0.2 || num === 1 || num === 2) return num;
+  return 1;
 }
 
 /** Normalize an allowlisted delivery tone preset, defaulting to "default". */
@@ -465,6 +512,8 @@ export function sanitizeVoiceCustomStyleNote(raw: unknown): string {
 export type VoicePrefs = {
   mode: VoiceMode;
   dictateEngine: VoiceDictateEngine;
+  liveEngine: VoiceLiveEngine;
+  screenShareFps: VoiceScreenShareFps;
   cadence: VoiceCadence;
   liveSensitivity: VoiceLiveSensitivity;
   voiceBargeIn: boolean;
@@ -485,6 +534,8 @@ export const AMBIENT_WAKE_WORD_MAX_CHARS = 32;
 export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   mode: "dictate",
   dictateEngine: "streaming",
+  liveEngine: "realtime",
+  screenShareFps: 1,
   cadence: "normal",
   liveSensitivity: "headset",
   voiceBargeIn: true,
@@ -658,6 +709,8 @@ export function parseVoicePrefs(raw: string | null | undefined): VoicePrefs {
       obj.dictateEngine === "streaming" || obj.dictateEngine === "batch"
         ? obj.dictateEngine
         : DEFAULT_VOICE_PREFS.dictateEngine;
+    const liveEngine: VoiceLiveEngine = normalizeVoiceLiveEngine(obj.liveEngine);
+    const screenShareFps: VoiceScreenShareFps = normalizeScreenShareFps(obj.screenShareFps);
     const cadence: VoiceCadence =
       obj.cadence === "quick" || obj.cadence === "normal" || obj.cadence === "thoughtful" || obj.cadence === "manual"
         ? obj.cadence
@@ -691,6 +744,8 @@ export function parseVoicePrefs(raw: string | null | undefined): VoicePrefs {
     return {
       mode,
       dictateEngine,
+      liveEngine,
+      screenShareFps,
       cadence,
       liveSensitivity,
       voiceBargeIn,

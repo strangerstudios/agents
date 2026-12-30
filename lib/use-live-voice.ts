@@ -58,6 +58,19 @@ import {
 } from "./voice-live-tools";
 import type { WorkspaceUiActionEvent } from "./workspace-ui-events";
 import {
+  buildGptLiveCloseEvent,
+  buildGptLiveCommentaryAppendEvent,
+  buildGptLiveThinkingAppendEvent,
+  GptLiveTranscriptBuffer,
+  GptLiveUsageTracker,
+  parseGptLiveServerEvent,
+} from "./voice-gpt-live";
+import {
+  isScreenShareSupported,
+  startScreenShare as acquireScreenShare,
+  type ScreenShareSession,
+} from "./voice-screen-share";
+import {
   buildLiveOutputSessionUpdateEvent,
   buildLiveSessionUpdateEvent,
   clampVoiceOutputVolume,
@@ -65,14 +78,18 @@ import {
   formatVoiceOutputSummary,
   isGestureHoldActive,
   matchWakeWord,
+  normalizeScreenShareFps,
+  normalizeVoiceLiveEngine,
   playVoiceEarcon,
   resolveAmbientWakePhrase,
   stepVoiceSpeechRate,
   type GestureHoldState,
   type VoiceAssistantMessage,
   type VoiceCadence,
+  type VoiceLiveEngine,
   type VoiceLiveSensitivity,
   type VoicePrefs,
+  type VoiceScreenShareFps,
   type VoiceTonePreset,
 } from "./voice";
 
@@ -116,6 +133,8 @@ export type UseLiveVoiceOptions = {
   isChatActive: boolean;
   pendingDecisionsCount?: number;
   cadence?: VoiceCadence;
+  liveEngine?: VoiceLiveEngine;
+  screenShareFps?: VoiceScreenShareFps;
   liveSensitivity?: VoiceLiveSensitivity;
   voiceBargeIn?: boolean;
   ambientMode?: boolean;
@@ -149,6 +168,8 @@ export type UseLiveVoiceOptions = {
   /** Optional dependency overrides for tests. */
   fetchImpl?: typeof fetch;
   connectWebRtc?: (opts: ConnectRealtimeWebRtcOptions) => Promise<RealtimeWebRtcClient>;
+  startScreenShareImpl?: typeof acquireScreenShare;
+  screenShareSupportedOverride?: boolean;
   gatedHangupMs?: number;
   idleHangupMs?: number;
   ambientIdleHangupMs?: number;
@@ -160,12 +181,16 @@ export type LiveVoiceController = {
   isConnected: () => boolean;
   suspended: boolean;
   pendingUpdatesCount: number;
+  activeLiveEngine: VoiceLiveEngine;
   liveModel: string | null;
   liveVoice: string | null;
   liveUserTranscript: string;
   liveAssistantTranscript: string;
   liveClaimWarning: string | null;
   pendingDecision: PendingVoiceDecision | null;
+  screenSharing: boolean;
+  screenShareLabel: string | null;
+  screenShareSupported: boolean;
   connect: (opts: {
     threadId: string;
     stream: MediaStream;
@@ -173,8 +198,10 @@ export type LiveVoiceController = {
     muted?: boolean;
     initialUserText?: string;
     preserveWatermarks?: boolean;
+    engineOverride?: VoiceLiveEngine;
+    initialVideoTrack?: MediaStreamTrack | null;
   }) => Promise<boolean>;
-  disconnect: (opts?: { keepalive?: boolean; preserveSuspended?: boolean }) => void;
+  disconnect: (opts?: { keepalive?: boolean; preserveSuspended?: boolean; preserveScreenShare?: boolean }) => void;
   setGated: (gated: boolean, reason: "muted" | "pausedAway") => void;
   updateSessionConfig: (cadence: VoiceCadence, sensitivity: VoiceLiveSensitivity) => boolean;
   sendNow: () => boolean;
@@ -183,16 +210,21 @@ export type LiveVoiceController = {
   bargeIn: () => void;
   confirmPendingDecision: () => Promise<void>;
   cancelPendingDecision: () => void;
+  startScreenShare: () => Promise<boolean>;
+  stopScreenShare: () => Promise<void>;
+  toggleScreenShare: () => Promise<void>;
 };
 
 function sendHangupKeepalive(
   callId: string | null,
   fetchImpl: typeof fetch,
   keepalive: boolean,
+  engine: VoiceLiveEngine = "realtime",
 ): void {
   if (!callId) return;
+  const endpoint = engine === "gpt-live" ? "/api/voice/live/session" : "/api/voice/realtime/session";
   try {
-    void fetchImpl("/api/voice/realtime/session", {
+    void fetchImpl(endpoint, {
       method: "DELETE",
       keepalive,
       headers: { "Content-Type": "application/json" },
@@ -214,15 +246,32 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   const [connected, setConnected] = useState(false);
   const [suspended, setSuspended] = useState(false);
   const [pendingUpdatesCount, setPendingUpdatesCount] = useState(0);
+  const [activeLiveEngine, setActiveLiveEngine] = useState<VoiceLiveEngine>(() =>
+    normalizeVoiceLiveEngine(opts.liveEngine),
+  );
   const [liveModel, setLiveModel] = useState<string | null>(null);
   const [liveVoice, setLiveVoice] = useState<string | null>(null);
   const [liveUserTranscript, setLiveUserTranscript] = useState("");
   const [liveAssistantTranscript, setLiveAssistantTranscript] = useState("");
   const [liveClaimWarning, setLiveClaimWarning] = useState<string | null>(null);
   const [pendingDecision, setPendingDecision] = useState<PendingVoiceDecision | null>(null);
+  const [screenSharing, setScreenSharing] = useState(false);
+  const [screenShareLabel, setScreenShareLabel] = useState<string | null>(null);
+  const screenShareSupported =
+    opts.screenShareSupportedOverride !== undefined
+      ? opts.screenShareSupportedOverride
+      : isScreenShareSupported();
 
   const clientRef = useRef<RealtimeWebRtcClient | null>(null);
   const callIdRef = useRef<string | null>(null);
+  const activeEngineRef = useRef<VoiceLiveEngine>(normalizeVoiceLiveEngine(opts.liveEngine));
+  const screenShareSessionRef = useRef<ScreenShareSession | null>(null);
+  const screenSharingRef = useRef(false);
+  const gptLiveTranscriptRef = useRef<GptLiveTranscriptBuffer>(new GptLiveTranscriptBuffer());
+  const gptLiveUsageRef = useRef<GptLiveUsageTracker>(new GptLiveUsageTracker());
+  const gptLiveCostBaseRef = useRef(0);
+  const activeDelegationIdRef = useRef<string | null>(null);
+  const gptLiveSpeakingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const connectAbortRef = useRef<AbortController | null>(null);
   const connectGenRef = useRef(0);
   const connectedRef = useRef(false);
@@ -503,7 +552,42 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     return dispatcherRef.current;
   }, [syncPendingDecisionUi]);
 
-  const disconnect = useCallback((disconnectOpts?: { keepalive?: boolean; preserveSuspended?: boolean }) => {
+  const stopActiveScreenShareSession = useCallback((notifyModel: boolean) => {
+    const existing = screenShareSessionRef.current;
+    screenShareSessionRef.current = null;
+    const wasSharing = screenSharingRef.current;
+    screenSharingRef.current = false;
+    setScreenSharing(false);
+    setScreenShareLabel(null);
+    if (existing) {
+      existing.stop();
+    }
+    if (wasSharing) {
+      optsRef.current.debugBus?.emit({
+        kind: "lifecycle",
+        code: "screen_share_stopped",
+        label: "Screen share stopped",
+      });
+    }
+    if (notifyModel && connectedRef.current && activeEngineRef.current === "gpt-live" && clientRef.current) {
+      void clientRef.current.setVideoTrack?.(null).catch(() => {});
+      if (wasSharing) {
+        clientRef.current.send(
+          buildGptLiveThinkingAppendEvent({
+            delegationId: null,
+            content:
+              "The user stopped sharing their screen. Treat earlier frames as history; if asked what is visible now, say you no longer have a live screen view.",
+          }),
+        );
+      }
+    }
+  }, []);
+
+  const disconnect = useCallback((disconnectOpts?: {
+    keepalive?: boolean;
+    preserveSuspended?: boolean;
+    preserveScreenShare?: boolean;
+  }) => {
     connectGenRef.current += 1;
     connectAbortRef.current?.abort();
     connectAbortRef.current = null;
@@ -512,11 +596,17 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     clearTimer(idleHangupTimerRef);
     clearTimer(pendingDecisionTimerRef);
     clearTimer(progressTimerRef);
+    clearTimer(gptLiveSpeakingTimerRef);
     stopBargeWatch();
     stopMicRmsSampler();
 
+    if (!disconnectOpts?.preserveScreenShare) {
+      stopActiveScreenShareSession(false);
+    }
+
     const activeCallId = callIdRef.current;
     callIdRef.current = null;
+    const disconnectedEngine = activeEngineRef.current;
 
     const wasConnected = connectedRef.current;
     const client = clientRef.current;
@@ -553,17 +643,31 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     claimCheckGenRef.current += 1;
     responseTranscriptByIdRef.current.clear();
     lastResponseTranscriptRef.current = "";
+    activeDelegationIdRef.current = null;
+    gptLiveTranscriptRef.current.clear();
+    gptLiveUsageRef.current.reset();
     if (!disconnectOpts?.preserveSuspended) {
       isOrchestratorThreadRef.current = false;
       liveModelRef.current = null;
       sessionCostUsdRef.current = 0;
+      gptLiveCostBaseRef.current = 0;
+    } else {
+      gptLiveCostBaseRef.current = sessionCostUsdRef.current;
     }
 
     if (client) {
+      if (disconnectedEngine === "gpt-live") {
+        client.send(buildGptLiveCloseEvent());
+      }
       client.close();
     }
     if (activeCallId) {
-      sendHangupKeepalive(activeCallId, fetchImplRef.current, disconnectOpts?.keepalive ?? true);
+      sendHangupKeepalive(
+        activeCallId,
+        fetchImplRef.current,
+        disconnectOpts?.keepalive ?? true,
+        disconnectedEngine,
+      );
     }
 
     cleanupRemoteAudio();
@@ -610,7 +714,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       setLiveModel(null);
       setLiveVoice(null);
     }
-  }, [cleanupRemoteAudio, stopBargeWatch, stopMicRmsSampler]);
+  }, [cleanupRemoteAudio, stopActiveScreenShareSession, stopBargeWatch, stopMicRmsSampler]);
 
   const getActiveAmbientWakePhrase = useCallback((): string | null => {
     return resolveAmbientWakePhrase(optsRef.current.ambientWakeWord, optsRef.current.agentName);
@@ -774,19 +878,34 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     bargeWatchRef.current = { startedAtMs, floor, timer };
   }, [bargeConfirmMs, isAmbientLoudnessBargeSuppressed, sampleMicRmsNow, stopBargeWatch, triggerBargeIn]);
 
-  const injectBackgroundUpdate = useCallback((text: string, bgOpts?: { userInitiated?: boolean }) => {
-    const queue = responseQueueRef.current;
-    if (!connectedRef.current || !queue || gatedRef.current) return;
-    const clean = text.trim();
-    if (!clean) return;
-    const { itemEvent, responseEvent } = buildBackgroundUpdateEvents(clean);
-    queue.enqueue({
-      kind: "background_update",
-      userInitiated: Boolean(bgOpts?.userInitiated),
-      events: [itemEvent, responseEvent],
-    });
-    resetIdleTimer();
-  }, [resetIdleTimer]);
+  const injectBackgroundUpdate = useCallback(
+    (text: string, bgOpts?: { userInitiated?: boolean; delegationId?: string | null }) => {
+      const clean = text.trim();
+      if (!connectedRef.current || gatedRef.current || !clean) return;
+      if (activeEngineRef.current === "gpt-live") {
+        const client = clientRef.current;
+        if (!client) return;
+        client.send(
+          buildGptLiveCommentaryAppendEvent({
+            delegationId: bgOpts?.delegationId ?? null,
+            content: clean,
+          }),
+        );
+        resetIdleTimer();
+        return;
+      }
+      const queue = responseQueueRef.current;
+      if (!queue) return;
+      const { itemEvent, responseEvent } = buildBackgroundUpdateEvents(clean);
+      queue.enqueue({
+        kind: "background_update",
+        userInitiated: Boolean(bgOpts?.userInitiated),
+        events: [itemEvent, responseEvent],
+      });
+      resetIdleTimer();
+    },
+    [resetIdleTimer],
+  );
 
   const seedWatermarks = useCallback(() => {
     const map = new Map<string, number>();
@@ -1722,10 +1841,215 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     }
   }, [disconnect, gatedHangupMs, resetIdleTimer, stopBargeWatch, stopMicRmsSampler]);
 
+  const handleGptLiveEvent = useCallback(
+    (ev: Record<string, unknown>) => {
+      const client = clientRef.current;
+      if (!client) return;
+      const parsed = parseGptLiveServerEvent(ev);
+
+      switch (parsed.kind) {
+        case "session_started": {
+          if (parsed.model) {
+            liveModelRef.current = parsed.model;
+            setLiveModel(parsed.model);
+          }
+          if (parsed.voice) {
+            setLiveVoice(parsed.voice);
+          }
+          optsRef.current.debugBus?.emit({
+            kind: "lifecycle",
+            code: "gpt_live_started",
+            label: "GPT-Live session started",
+            detail: [parsed.model, parsed.voice].filter(Boolean).join(" / ") || undefined,
+          });
+          if (screenSharingRef.current) {
+            client.send(
+              buildGptLiveThinkingAppendEvent({
+                delegationId: null,
+                content:
+                  "The user is currently sharing their screen. Use incoming live frames when answering questions about what is visible.",
+              }),
+            );
+          }
+          break;
+        }
+
+        case "input_transcript_delta": {
+          if (!parsed.delta) return;
+          resetIdleTimer();
+          clearTimer(gptLiveSpeakingTimerRef);
+          const latest = gptLiveTranscriptRef.current.appendDelta("user", parsed.delta);
+          if (latest) {
+            setLiveUserTranscript(latest);
+          }
+          optsRef.current.onHeardSpeechChange(true);
+          if (!optsRef.current.isChatActive) {
+            optsRef.current.onStateChange("listening");
+          }
+          break;
+        }
+
+        case "output_transcript_delta": {
+          if (!parsed.delta) return;
+          resetIdleTimer();
+          const latest = gptLiveTranscriptRef.current.appendDelta("assistant", parsed.delta);
+          if (latest) {
+            setLiveAssistantTranscript(latest);
+            optsRef.current.onCaptionChange(latest);
+          }
+          optsRef.current.onHeardSpeechChange(false);
+          optsRef.current.onStateChange("speaking");
+          clearTimer(gptLiveSpeakingTimerRef);
+          gptLiveSpeakingTimerRef.current = setTimeout(() => {
+            gptLiveSpeakingTimerRef.current = null;
+            if (!connectedRef.current) return;
+            optsRef.current.onStateChange(optsRef.current.isChatActive ? "thinking" : "listening");
+          }, 1_800);
+          break;
+        }
+
+        case "delegation_created": {
+          resetIdleTimer();
+          activeDelegationIdRef.current = parsed.delegationId || null;
+          const prompt = gptLiveTranscriptRef.current.buildDelegationPrompt({
+            explicitPrompt: parsed.explicitPrompt,
+            screenSharing: screenSharingRef.current,
+          });
+          optsRef.current.debugBus?.emit({
+            kind: "tool",
+            code: "gpt_live_delegation",
+            label: "delegate",
+            turnId: parsed.delegationId || undefined,
+            text: prompt ?? undefined,
+            counters: { toolCalls: 1 },
+          });
+          const pinnedMatches =
+            optsRef.current.voiceThreadIdRef.current === null ||
+            optsRef.current.voiceThreadIdRef.current === optsRef.current.activeThreadId;
+          if (!pinnedMatches) {
+            client.send(
+              buildGptLiveCommentaryAppendEvent({
+                delegationId: parsed.delegationId || null,
+                content:
+                  "You are viewing a different chat thread right now. Return to the active voice thread before running workspace work.",
+              }),
+            );
+            activeDelegationIdRef.current = null;
+            break;
+          }
+          if (!prompt) {
+            client.send(
+              buildGptLiveThinkingAppendEvent({
+                delegationId: parsed.delegationId || null,
+                content: "No user request transcript was captured yet. Ask the user to repeat what they want done.",
+              }),
+            );
+            activeDelegationIdRef.current = null;
+            break;
+          }
+          brainSubmittedAtRef.current = Date.now();
+          optsRef.current.onStateChange("thinking");
+          void Promise.resolve(optsRef.current.onSubmitMessage(prompt)).catch((err) => {
+            if (!connectedRef.current || clientRef.current !== client) return;
+            const msg = err instanceof Error ? err.message : "Could not submit delegated request.";
+            activeDelegationIdRef.current = null;
+            brainSubmittedAtRef.current = null;
+            client.send(
+              buildGptLiveCommentaryAppendEvent({
+                delegationId: parsed.delegationId || null,
+                content: `Could not hand that off to the workspace brain: ${msg}`,
+              }),
+            );
+          });
+          break;
+        }
+
+        case "usage_updated": {
+          const est = gptLiveUsageRef.current.applyUpdate({
+            usage: parsed.usage,
+            contextUsageRatio: parsed.contextUsageRatio,
+            screenSharing: screenSharingRef.current,
+          });
+          sessionCostUsdRef.current =
+            Math.round((gptLiveCostBaseRef.current + est.costUsd) * 1_000_000) / 1_000_000;
+          optsRef.current.debugBus?.updateStatus({
+            sessionCostUsd: sessionCostUsdRef.current,
+            contextUsedTokens: est.contextUsedTokens,
+            contextLimitTokens: est.contextLimitTokens,
+            contextWindowPct: est.contextWindowPct,
+          });
+          break;
+        }
+
+        case "session_closed": {
+          if (parsed.usage) {
+            const est = gptLiveUsageRef.current.applyUpdate({
+              usage: parsed.usage,
+              contextUsageRatio: null,
+              screenSharing: screenSharingRef.current,
+            });
+            sessionCostUsdRef.current =
+              Math.round((gptLiveCostBaseRef.current + est.costUsd) * 1_000_000) / 1_000_000;
+            optsRef.current.debugBus?.updateStatus({
+              sessionCostUsd: sessionCostUsdRef.current,
+            });
+          }
+          optsRef.current.debugBus?.emit({
+            kind: "lifecycle",
+            code: "gpt_live_closed",
+            label: "GPT-Live session closed",
+            detail: parsed.reason ?? undefined,
+          });
+          if (connectedRef.current) {
+            setSuspended(true);
+            disconnect({ keepalive: true, preserveSuspended: true });
+            optsRef.current.onStateChange("listening");
+            optsRef.current.onCaptionChange("Live voice ended — tap Reconnect to resume.");
+          }
+          break;
+        }
+
+        case "error": {
+          optsRef.current.debugBus?.emit({
+            kind: "lifecycle",
+            code: "gpt_live_error",
+            label: parsed.code || "GPT-Live error",
+            detail: parsed.message || undefined,
+          });
+          if (parsed.message) {
+            playVoiceEarcon(audioCtxRef.current, "error", { enabled: optsRef.current.earconsEnabled });
+            optsRef.current.onErrorChange(parsed.message);
+          }
+          break;
+        }
+
+        default:
+          break;
+      }
+    },
+    [disconnect, resetIdleTimer],
+  );
+
   const sendUserText = useCallback((text: string): boolean => {
     const clean = text.trim();
+    if (!clean || !connectedRef.current || gatedRef.current) return false;
+    if (activeEngineRef.current === "gpt-live") {
+      const client = clientRef.current;
+      if (!client) return false;
+      gptLiveTranscriptRef.current.recordFullTurn("user", clean, Date.now());
+      setLiveUserTranscript(clean);
+      optsRef.current.onCaptionChange(`You: ${clean}`);
+      optsRef.current.onStateChange("thinking");
+      resetIdleTimer();
+      return client.send(
+        buildGptLiveThinkingAppendEvent({
+          delegationId: null,
+          content: `The user typed: ${clean}`,
+        }),
+      );
+    }
     const queue = responseQueueRef.current;
-    if (!clean || !connectedRef.current || !queue || gatedRef.current) return false;
+    if (!queue) return false;
     recordVerbatimUserTurn(`text_${Date.now()}`, clean, Date.now());
     toolsCalledThisTurnRef.current.clear();
     turnSeqRef.current += 1;
@@ -1763,11 +2087,22 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     muted?: boolean;
     initialUserText?: string;
     preserveWatermarks?: boolean;
+    engineOverride?: VoiceLiveEngine;
+    initialVideoTrack?: MediaStreamTrack | null;
   }): Promise<boolean> => {
-    disconnect({ keepalive: false, preserveSuspended: Boolean(connectOpts.preserveWatermarks) });
+    const engine: VoiceLiveEngine = normalizeVoiceLiveEngine(
+      connectOpts.engineOverride ?? (connectOpts.initialVideoTrack ? "gpt-live" : optsRef.current.liveEngine),
+    );
+    disconnect({
+      keepalive: false,
+      preserveSuspended: Boolean(connectOpts.preserveWatermarks),
+      preserveScreenShare: Boolean(connectOpts.initialVideoTrack),
+    });
     const gen = ++connectGenRef.current;
     const abort = new AbortController();
     connectAbortRef.current = abort;
+    activeEngineRef.current = engine;
+    setActiveLiveEngine(engine);
     streamRef.current = connectOpts.stream;
     audioCtxRef.current = connectOpts.audioCtx;
     gatedRef.current = Boolean(connectOpts.muted);
@@ -1775,7 +2110,9 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     setSuspended(false);
     optsRef.current.onErrorChange(null);
     optsRef.current.onStateChange("connecting");
-    optsRef.current.onCaptionChange("Connecting Live voice…");
+    optsRef.current.onCaptionChange(
+      engine === "gpt-live" ? "Connecting GPT-Live 1.2…" : "Connecting Live voice…",
+    );
 
     const micTrack = connectOpts.muted ? null : (connectOpts.stream.getAudioTracks()[0] ?? null);
 
@@ -1806,32 +2143,57 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       const client = await connectWebRtcRef.current({
         track: micTrack,
         audioDirection: "sendrecv",
+        ...(engine === "gpt-live"
+          ? {
+              video: {
+                enabled: true,
+                track: connectOpts.initialVideoTrack ?? null,
+                preferH264: true,
+              },
+            }
+          : {}),
         signal: abort.signal,
         sdpExchange: async (offerSdp, signal) => {
-          const res = await fetchImplRef.current("/api/voice/realtime/session", {
+          const endpoint =
+            engine === "gpt-live" ? "/api/voice/live/session" : "/api/voice/realtime/session";
+          const bodyPayload =
+            engine === "gpt-live"
+              ? {
+                  threadId: connectOpts.threadId,
+                  sdp: offerSdp,
+                  ...(initialVoiceOverride ? { voiceOverride: initialVoiceOverride } : {}),
+                  ...(initialTonePreset !== "default" ? { tonePreset: initialTonePreset } : {}),
+                  ...(initialCustomStyleNote ? { customStyleNote: initialCustomStyleNote } : {}),
+                  ...(initialAmbientMode ? { ambientMode: true } : {}),
+                  ...(initialAmbientWakeWord ? { ambientWakeWord: initialAmbientWakeWord } : {}),
+                }
+              : {
+                  threadId: connectOpts.threadId,
+                  mode: "live",
+                  sdp: offerSdp,
+                  pace: initialCadence,
+                  sensitivity: initialSensitivity,
+                  ...(initialVoiceOverride ? { voiceOverride: initialVoiceOverride } : {}),
+                  ...(initialSpeechRate !== 1.0 ? { speechRate: initialSpeechRate } : {}),
+                  ...(initialTonePreset !== "default" ? { tonePreset: initialTonePreset } : {}),
+                  ...(initialCustomStyleNote ? { customStyleNote: initialCustomStyleNote } : {}),
+                  ...(initialAmbientMode ? { ambientMode: true } : {}),
+                  ...(initialAmbientWakeWord ? { ambientWakeWord: initialAmbientWakeWord } : {}),
+                };
+          const res = await fetchImplRef.current(endpoint, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              threadId: connectOpts.threadId,
-              mode: "live",
-              sdp: offerSdp,
-              pace: initialCadence,
-              sensitivity: initialSensitivity,
-              ...(initialVoiceOverride ? { voiceOverride: initialVoiceOverride } : {}),
-              ...(initialSpeechRate !== 1.0 ? { speechRate: initialSpeechRate } : {}),
-              ...(initialTonePreset !== "default" ? { tonePreset: initialTonePreset } : {}),
-              ...(initialCustomStyleNote ? { customStyleNote: initialCustomStyleNote } : {}),
-              ...(initialAmbientMode ? { ambientMode: true } : {}),
-              ...(initialAmbientWakeWord ? { ambientWakeWord: initialAmbientWakeWord } : {}),
-            }),
+            body: JSON.stringify(bodyPayload),
             signal,
           });
           const data = (await res.json().catch(() => ({}))) as {
             sdp?: string;
             callId?: string;
+            sessionId?: string;
             maxDurationMs?: number;
             model?: string;
             voice?: string;
+            hasVideo?: boolean;
             asrVocabTerms?: string[];
             isOrchestratorThread?: boolean;
             quota?: {
@@ -1851,7 +2213,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
                 : `Live voice failed to connect (HTTP ${res.status})`;
             throw new Error(data.error || fallbackMsg);
           }
-          negotiatedModel = data.model ?? null;
+          negotiatedModel = data.model ?? (engine === "gpt-live" ? "gpt-live-1.2" : null);
           negotiatedVoice = data.voice ?? null;
           negotiatedOrchRef.current = data.isOrchestratorThread === true;
           negotiatedAsrVocabTerms = Array.isArray(data.asrVocabTerms)
@@ -1875,7 +2237,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           }
           return {
             sdp: data.sdp,
-            callId: data.callId,
+            callId: data.callId ?? data.sessionId,
             maxDurationMs: data.maxDurationMs,
           };
         },
@@ -1885,7 +2247,11 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         },
         onEvent: (ev) => {
           if (gen !== connectGenRef.current) return;
-          handleRealtimeEvent(ev);
+          if (engine === "gpt-live") {
+            handleGptLiveEvent(ev);
+          } else {
+            handleRealtimeEvent(ev);
+          }
         },
         onStateChange: (rtcState) => {
           if (gen !== connectGenRef.current) return;
@@ -1902,9 +2268,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       });
 
       if (gen !== connectGenRef.current || abort.signal.aborted) {
+        if (engine === "gpt-live") {
+          client.send(buildGptLiveCloseEvent());
+        }
         client.close();
         if (client.callId) {
-          sendHangupKeepalive(client.callId, fetchImplRef.current, true);
+          sendHangupKeepalive(client.callId, fetchImplRef.current, true, engine);
         }
         return false;
       }
@@ -1929,37 +2298,42 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       };
       if (!connectOpts.preserveWatermarks) {
         sessionCostUsdRef.current = 0;
+        gptLiveCostBaseRef.current = 0;
       }
+      gptLiveUsageRef.current = new GptLiveUsageTracker(negotiatedModel || "gpt-live-1.2");
       isOrchestratorThreadRef.current = negotiatedOrchRef.current;
       liveModelRef.current = negotiatedModel;
       asrVocabTermsRef.current = new Set(negotiatedAsrVocabTerms);
       manualBufferWindowStartMsRef.current = nowGated ? null : Date.now();
       pendingManualSpeechStartMsRef.current = null;
-      responseQueueRef.current = new LiveResponseQueue((ev) => client.send(ev), {
-        onWatchdogReset: () => {
-          restoreAmbientInterruptVad();
-          flushPendingOutputUpdate();
-          if (connectedRef.current && playbackStartedAtRef.current === null) {
-            optsRef.current.onStateChange("listening");
-          }
-        },
-        onDispatch: (kind, userInitiated) => {
-          activeResponseKindRef.current = kind;
-          if (kind === "user_turn") {
-            toolsCalledThisTurnRef.current.clear();
-            turnSeqRef.current += 1;
-            claimCheckGenRef.current += 1;
-            responseTranscriptByIdRef.current.clear();
-            lastResponseTranscriptRef.current = "";
-            setLiveClaimWarning(null);
-          }
-          activeResponseUserInitiatedRef.current =
-            kind === "user_turn" || kind === "tool_output" || Boolean(userInitiated);
-        },
-        onBeforeFlushNext: () => {
-          flushPendingOutputUpdate();
-        },
-      });
+      responseQueueRef.current =
+        engine === "gpt-live"
+          ? null
+          : new LiveResponseQueue((ev) => client.send(ev), {
+              onWatchdogReset: () => {
+                restoreAmbientInterruptVad();
+                flushPendingOutputUpdate();
+                if (connectedRef.current && playbackStartedAtRef.current === null) {
+                  optsRef.current.onStateChange("listening");
+                }
+              },
+              onDispatch: (kind, userInitiated) => {
+                activeResponseKindRef.current = kind;
+                if (kind === "user_turn") {
+                  toolsCalledThisTurnRef.current.clear();
+                  turnSeqRef.current += 1;
+                  claimCheckGenRef.current += 1;
+                  responseTranscriptByIdRef.current.clear();
+                  lastResponseTranscriptRef.current = "";
+                  setLiveClaimWarning(null);
+                }
+                activeResponseUserInitiatedRef.current =
+                  kind === "user_turn" || kind === "tool_output" || Boolean(userInitiated);
+              },
+              onBeforeFlushNext: () => {
+                flushPendingOutputUpdate();
+              },
+            });
       connectedRef.current = true;
       setConnected(true);
       if (negotiatedModel) setLiveModel(negotiatedModel);
@@ -1986,7 +2360,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       optsRef.current.debugBus?.emit({
         kind: "lifecycle",
         code: "peer_connected",
-        label: "Live peer connected",
+        label: engine === "gpt-live" ? "GPT-Live peer connected" : "Live peer connected",
         detail: [negotiatedModel, negotiatedVoice].filter(Boolean).join(" / ") || undefined,
       });
       if (!connectOpts.preserveWatermarks || !watermarksSeededRef.current) {
@@ -2006,31 +2380,48 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
       const initialText = connectOpts.initialUserText?.trim() || "";
       if (initialText) {
-        recordVerbatimUserTurn(`init_${Date.now()}`, initialText, Date.now());
-        setLiveUserTranscript(initialText);
-        optsRef.current.onCaptionChange(`You: ${initialText}`);
-        optsRef.current.onStateChange("thinking");
-        responseQueueRef.current.enqueue({
-          kind: "user_turn",
-          events: [
-            {
-              type: "conversation.item.create",
-              item: {
-                type: "message",
-                role: "user",
-                content: [{ type: "input_text", text: initialText }],
+        if (engine === "gpt-live") {
+          gptLiveTranscriptRef.current.recordFullTurn("user", initialText, Date.now());
+          setLiveUserTranscript(initialText);
+          optsRef.current.onCaptionChange(`You: ${initialText}`);
+          optsRef.current.onStateChange("thinking");
+          client.send(
+            buildGptLiveThinkingAppendEvent({
+              delegationId: null,
+              content: `The user said: ${initialText}`,
+            }),
+          );
+        } else {
+          recordVerbatimUserTurn(`init_${Date.now()}`, initialText, Date.now());
+          setLiveUserTranscript(initialText);
+          optsRef.current.onCaptionChange(`You: ${initialText}`);
+          optsRef.current.onStateChange("thinking");
+          responseQueueRef.current?.enqueue({
+            kind: "user_turn",
+            events: [
+              {
+                type: "conversation.item.create",
+                item: {
+                  type: "message",
+                  role: "user",
+                  content: [{ type: "input_text", text: initialText }],
+                },
               },
-            },
-            { type: "response.create" },
-          ],
-        });
+              { type: "response.create" },
+            ],
+          });
+        }
       } else {
         playVoiceEarcon(connectOpts.audioCtx, "ready", { enabled: optsRef.current.earconsEnabled });
         const activeCadence = optsRef.current.cadence ?? "normal";
         optsRef.current.onCaptionChange(
-          activeCadence === "manual"
-            ? "Manual mode — tap Send when finished speaking."
-            : "Live voice ready — speak naturally.",
+          engine === "gpt-live"
+            ? screenSharingRef.current
+              ? "GPT-Live 1.2 connected — sharing screen."
+              : "GPT-Live 1.2 ready — speak naturally."
+            : activeCadence === "manual"
+              ? "Manual mode — tap Send when finished speaking."
+              : "Live voice ready — speak naturally.",
         );
         optsRef.current.onStateChange("listening");
       }
@@ -2047,11 +2438,114 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         connectAbortRef.current = null;
       }
     }
-  }, [attachRemoteTrack, disconnect, flushPendingOutputUpdate, handleRealtimeEvent, recordVerbatimUserTurn, resetIdleTimer, restoreAmbientInterruptVad, seedWatermarks, setGated]);
+  }, [attachRemoteTrack, disconnect, flushPendingOutputUpdate, handleGptLiveEvent, handleRealtimeEvent, recordVerbatimUserTurn, resetIdleTimer, restoreAmbientInterruptVad, seedWatermarks, setGated]);
+
+  const stopScreenShare = useCallback(async (): Promise<void> => {
+    stopActiveScreenShareSession(true);
+  }, [stopActiveScreenShareSession]);
+
+  const startScreenShare = useCallback(async (): Promise<boolean> => {
+    if (screenSharingRef.current && screenShareSessionRef.current) return true;
+    const fps = normalizeScreenShareFps(optsRef.current.screenShareFps);
+    const acquire = optsRef.current.startScreenShareImpl ?? acquireScreenShare;
+    const result = await acquire({
+      fps,
+      onEnded: () => {
+        stopActiveScreenShareSession(true);
+      },
+    });
+    if (!result.ok) {
+      if (!result.cancelled && result.error) {
+        optsRef.current.onErrorChange(result.error);
+      }
+      return false;
+    }
+
+    const session = result.session;
+    screenShareSessionRef.current = session;
+    screenSharingRef.current = true;
+    setScreenSharing(true);
+    setScreenShareLabel(session.label || null);
+    optsRef.current.debugBus?.emit({
+      kind: "lifecycle",
+      code: "screen_share_started",
+      label: "Screen share started",
+      detail: `${fps} fps${session.label ? ` · ${session.label}` : ""}`,
+    });
+
+    const client = clientRef.current;
+    if (
+      connectedRef.current &&
+      activeEngineRef.current === "gpt-live" &&
+      client &&
+      client.hasVideoTransceiver?.()
+    ) {
+      try {
+        const attached = await client.setVideoTrack?.(session.track);
+        if (attached) {
+          client.send(
+            buildGptLiveThinkingAppendEvent({
+              delegationId: null,
+              content:
+                "The user started sharing their screen. Use incoming live frames to answer questions about what is visible.",
+            }),
+          );
+          resetIdleTimer();
+          return true;
+        }
+      } catch (err) {
+        stopActiveScreenShareSession(false);
+        optsRef.current.onErrorChange(
+          err instanceof Error ? err.message : "Could not attach shared screen to GPT-Live.",
+        );
+        return false;
+      }
+    }
+
+    // Seamlessly switch/reconnect this Live call onto GPT-Live 1.2 with the chosen screen track.
+    const threadId = optsRef.current.voiceThreadIdRef.current ?? optsRef.current.activeThreadId;
+    const micStream = streamRef.current;
+    if (!threadId || !micStream) {
+      stopActiveScreenShareSession(false);
+      optsRef.current.onErrorChange("Start Live voice before sharing your screen.");
+      return false;
+    }
+
+    const ok = await connect({
+      threadId,
+      stream: micStream,
+      audioCtx: audioCtxRef.current,
+      muted: gatedRef.current,
+      preserveWatermarks: true,
+      engineOverride: "gpt-live",
+      initialVideoTrack: session.track,
+    });
+    if (!ok) {
+      stopActiveScreenShareSession(false);
+      return false;
+    }
+    return true;
+  }, [connect, resetIdleTimer, stopActiveScreenShareSession]);
+
+  const toggleScreenShare = useCallback(async (): Promise<void> => {
+    if (screenSharingRef.current) {
+      await stopScreenShare();
+    } else {
+      await startScreenShare();
+    }
+  }, [startScreenShare, stopScreenShare]);
+
+  // Apply FPS preference changes live to an active screen-share track.
+  useEffect(() => {
+    if (!screenSharing || !screenShareSessionRef.current) return;
+    void screenShareSessionRef.current.updateFps(normalizeScreenShareFps(opts.screenShareFps));
+  }, [screenSharing, opts.screenShareFps]);
 
   const updateSessionConfig = useCallback((cadence: VoiceCadence, sensitivity: VoiceLiveSensitivity): boolean => {
     const client = clientRef.current;
     if (!connectedRef.current || !client) return false;
+    // GPT-Live 1.2 rejects Realtime-style turn_detection session.update mutations.
+    if (activeEngineRef.current === "gpt-live") return false;
     const prev = lastSentSessionConfigRef.current;
     if (prev && prev.cadence === cadence && prev.sensitivity === sensitivity) {
       return false;
@@ -2086,6 +2580,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   const sendNow = useCallback((): boolean => {
     const client = clientRef.current;
     if (!connectedRef.current || !client || gatedRef.current) return false;
+    if (activeEngineRef.current === "gpt-live") return false;
     const activeCadence = lastSentSessionConfigRef.current?.cadence ?? optsRef.current.cadence ?? "normal";
     if (activeCadence !== "manual") return false;
     if (playbackStartedAtRef.current !== null || responseQueueRef.current?.isActive) return false;
@@ -2129,7 +2624,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
   // Buffer and flush between-turn output speed & server-composed full instructions updates.
   useEffect(() => {
-    if (!connected) return;
+    if (!connected || activeEngineRef.current === "gpt-live") return;
     const prev = lastAppliedOutputRef.current;
     const nextRate = clampVoiceSpeechRate(opts.speechRate ?? 1.0);
     const nextTone: VoiceTonePreset = opts.tonePreset ?? "default";
@@ -2319,15 +2814,22 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       if (newParts.length > 0 && (wasChatActive || brainSubmittedAtRef.current !== null || newParts.length > 0)) {
         const wasUserBrainTurn = brainSubmittedAtRef.current !== null;
         brainSubmittedAtRef.current = null;
+        const delegationId =
+          activeEngineRef.current === "gpt-live" ? activeDelegationIdRef.current : null;
+        if (activeEngineRef.current === "gpt-live") {
+          activeDelegationIdRef.current = null;
+        }
         injectBackgroundUpdate(
-          `Your main workspace reply just landed:\n${newParts.join("\n\n")}\nBriefly share the key answer with the user in first person.`,
-          { userInitiated: wasUserBrainTurn },
+          activeEngineRef.current === "gpt-live"
+            ? `Workspace reply: ${newParts.join("\n\n")}`
+            : `Your main workspace reply just landed:\n${newParts.join("\n\n")}\nBriefly share the key answer with the user in first person.`,
+          { userInitiated: wasUserBrainTurn, delegationId },
         );
       }
       return;
     }
 
-    // 3. Periodic bounded progress asides while smart brain is running after send_to_brain
+    // 3. Periodic bounded progress asides while smart brain is running after send_to_brain / delegate
     if (opts.isChatActive && brainSubmittedAtRef.current !== null && progressTimerRef.current === null) {
       const scheduleProgress = (delayMs: number) => {
         clearTimer(progressTimerRef);
@@ -2341,12 +2843,24 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           ) {
             return;
           }
+          const label = "Still working on your request in the main workspace";
+          if (activeEngineRef.current === "gpt-live") {
+            if (statusDeduperRef.current.shouldSpeak(label, Date.now())) {
+              clientRef.current?.send(
+                buildGptLiveThinkingAppendEvent({
+                  delegationId: activeDelegationIdRef.current,
+                  content: `${label}.`,
+                }),
+              );
+            }
+            scheduleProgress(LIVE_PROGRESS_EVERY_MS);
+            return;
+          }
           const queue = responseQueueRef.current;
           const quiet =
             !userSpeakingRef.current &&
             playbackStartedAtRef.current === null &&
             !queue?.isActive;
-          const label = "Still working on your request in the main workspace";
           if (quiet && statusDeduperRef.current.shouldSpeak(label, Date.now())) {
             queue?.enqueue({
               kind: "progress_aside",
@@ -2382,12 +2896,16 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     isConnected,
     suspended,
     pendingUpdatesCount,
+    activeLiveEngine,
     liveModel,
     liveVoice,
     liveUserTranscript,
     liveAssistantTranscript,
     liveClaimWarning,
     pendingDecision,
+    screenSharing,
+    screenShareLabel,
+    screenShareSupported,
     connect,
     disconnect,
     setGated,
@@ -2398,5 +2916,8 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     bargeIn: triggerBargeIn,
     confirmPendingDecision,
     cancelPendingDecision,
+    startScreenShare,
+    stopScreenShare,
+    toggleScreenShare,
   };
 }

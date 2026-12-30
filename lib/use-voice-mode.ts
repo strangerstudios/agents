@@ -49,7 +49,9 @@ import {
   isPlainChatTailAssistant,
   matchVoiceOutputCommand,
   matchWakeWord,
+  normalizeScreenShareFps,
   normalizeTtsVoiceOverride,
+  normalizeVoiceLiveEngine,
   normalizeVoiceTonePreset,
   parseVoicePrefs,
   pickThinkingAckPhrase,
@@ -76,6 +78,7 @@ import {
   type VoiceDraftState,
   type VoiceEarconKind,
   type VoiceListeningBaseline,
+  type VoiceLiveEngine,
   type VoicePrefs,
   type VoiceReplyTracker,
 } from "@/lib/voice";
@@ -102,6 +105,7 @@ export type ComposerVoice = {
   draftPaused: boolean;
   transcribingDraft: boolean;
   activeDictateEngine: VoiceDictateEngine;
+  liveEngine?: VoiceLiveEngine;
   liveModel: string | null;
   liveVoice: string | null;
   liveUserTranscript: string;
@@ -110,6 +114,9 @@ export type ComposerVoice = {
   liveConnected: boolean;
   liveSuspended: boolean;
   pendingDecision: PendingVoiceDecision | null;
+  screenSharing?: boolean;
+  screenShareLabel?: string | null;
+  screenShareSupported?: boolean;
   ambientSupported: boolean;
   ambientWakePhrase: string | null;
   ambientStandby: boolean;
@@ -142,6 +149,8 @@ export type ComposerVoice = {
   confirmPendingDecision: () => Promise<void>;
   cancelPendingDecision: () => void;
   reconnectLive: () => Promise<void>;
+  toggleScreenShare?: () => Promise<void>;
+  stopScreenShare?: () => Promise<void>;
 };
 
 const AUDIO_BITS_PER_SECOND = 48_000;
@@ -796,6 +805,8 @@ export function useVoiceMode({
     isChatActive,
     pendingDecisionsCount,
     cadence: prefs.cadence,
+    liveEngine: prefs.liveEngine,
+    screenShareFps: prefs.screenShareFps,
     liveSensitivity: prefs.liveSensitivity,
     voiceBargeIn: prefs.voiceBargeIn,
     ambientMode: prefs.ambientMode,
@@ -1688,8 +1699,15 @@ export function useVoiceMode({
   const updatePrefs = useCallback((patch: Partial<VoicePrefs>) => {
     const prevMode = prefsRef.current.mode;
     const prevEngine = prefsRef.current.dictateEngine;
+    const prevLiveEngine = prefsRef.current.liveEngine;
     const prevAmbientGating = isAmbientGatingActive();
     const sanitizedPatch: Partial<VoicePrefs> = { ...patch };
+    if (patch.liveEngine !== undefined) {
+      sanitizedPatch.liveEngine = normalizeVoiceLiveEngine(patch.liveEngine);
+    }
+    if (patch.screenShareFps !== undefined) {
+      sanitizedPatch.screenShareFps = normalizeScreenShareFps(patch.screenShareFps);
+    }
     if (patch.ambientWakeWord !== undefined) {
       sanitizedPatch.ambientWakeWord = patch.ambientWakeWord.trim().slice(0, 32);
     }
@@ -1766,6 +1784,25 @@ export function useVoiceMode({
       }
       if (patch.cadence !== undefined || patch.liveSensitivity !== undefined) {
         liveVoiceRef.current.updateSessionConfig(next.cadence, next.liveSensitivity);
+      }
+      if (
+        sanitizedPatch.liveEngine !== undefined &&
+        sanitizedPatch.liveEngine !== prevLiveEngine &&
+        !pausedAwayRef.current &&
+        liveVoiceRef.current.isConnected()
+      ) {
+        const threadId = voiceThreadIdRef.current ?? activeThreadIdRef.current;
+        const stream = streamRef.current;
+        if (threadId && stream) {
+          void liveVoiceRef.current.connect({
+            threadId,
+            stream,
+            audioCtx: audioCtxRef.current,
+            muted: mutedRef.current,
+            preserveWatermarks: true,
+            engineOverride: sanitizedPatch.liveEngine,
+          });
+        }
       }
     } else if (next.mode !== "live") {
       if (prevAmbientGating !== nextAmbientGating) {
@@ -4790,6 +4827,7 @@ export function useVoiceMode({
     draftPaused,
     transcribingDraft,
     activeDictateEngine,
+    liveEngine: liveVoice.activeLiveEngine,
     liveModel: liveVoice.liveModel,
     liveVoice: liveVoice.liveVoice,
     liveUserTranscript: liveVoice.liveUserTranscript,
@@ -4798,6 +4836,9 @@ export function useVoiceMode({
     liveConnected: liveVoice.connected,
     liveSuspended: liveVoice.suspended,
     pendingDecision: liveVoice.pendingDecision,
+    screenSharing: liveVoice.screenSharing,
+    screenShareLabel: liveVoice.screenShareLabel,
+    screenShareSupported: liveVoice.screenShareSupported,
     ambientSupported,
     ambientWakePhrase,
     ambientStandby,
@@ -4829,5 +4870,7 @@ export function useVoiceMode({
     confirmPendingDecision: liveVoice.confirmPendingDecision,
     cancelPendingDecision: liveVoice.cancelPendingDecision,
     reconnectLive,
+    toggleScreenShare: liveVoice.toggleScreenShare,
+    stopScreenShare: liveVoice.stopScreenShare,
   };
 }
