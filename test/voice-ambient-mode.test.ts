@@ -199,6 +199,7 @@ type HarnessProps = {
   liveIdleHangupMs?: number;
   liveAmbientIdleHangupMs?: number;
   ambientFollowUpMs?: number;
+  ttsEchoWindowMs?: number;
   renderDock?: boolean;
   dockVoiceOverride?: Partial<ComposerVoice>;
   onVoice: (v: ComposerVoice) => void;
@@ -219,6 +220,7 @@ function AmbientHarness(props: HarnessProps) {
     liveIdleHangupMs: props.liveIdleHangupMs,
     liveAmbientIdleHangupMs: props.liveAmbientIdleHangupMs,
     ambientFollowUpMs: props.ambientFollowUpMs,
+    ttsEchoWindowMs: props.ttsEchoWindowMs,
   });
   props.onVoice(v);
   const dockVoice = props.dockVoiceOverride ? { ...v, ...props.dockVoiceOverride } : v;
@@ -1970,6 +1972,7 @@ test("Ambient Dictate: wake word while thinking or speaking is captured and sent
         assistantMessages,
         renderDock: true,
         dockVoiceOverride,
+        ttsEchoWindowMs: 300,
         onSubmitMessage: (t) => { submitted.push(t); },
         onStopGeneration: () => { stopGenerationCalls += 1; },
         onVoice: (v) => { latestVoice = v; },
@@ -2041,6 +2044,8 @@ test("Ambient Dictate: wake word while thinking or speaking is captured and sent
     assert.equal(latestVoice.state, "speaking");
     assert.equal(activePlaybacks.length > 0, true);
     const countBeforeEcho = submitted.length;
+    // Playback is still running well past the echo window; the playing chunk must still count as an echo source.
+    await act(async () => { await new Promise((r) => setTimeout(r, 500)); });
     transcribeQueue.push("Flint, Redis restarted and the disk check is running");
     await speak();
     assert.equal(submitted.length, countBeforeEcho, "the agent's own TTS echo must never steer");
@@ -2088,4 +2093,275 @@ test("isLikelyTtsEcho: rejects the agent's own speech, keeps user steers that on
   assert.equal(voice.isLikelyTtsEcho("Flint, redeploy staging with the old build", spoken), false);
   assert.equal(voice.isLikelyTtsEcho("Flint, the deploy finished and staging looks healthy", []), false);
   assert.equal(voice.isLikelyTtsEcho("", spoken), false);
+});
+
+// ─── Mid-turn wake watch races: follow-up window reuse, queued steers, worklet capture ───
+
+function makeAmbientTranscribeFetch(queue: Array<string | Promise<string>>, uploads?: Blob[]) {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/transcribe")) {
+      if (uploads) uploads.push((init?.body as FormData).get("file") as Blob);
+      const next = queue.shift();
+      return Response.json({ text: next === undefined ? "" : await next });
+    }
+    if (url.endsWith("/api/voice/speak")) {
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+}
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  const promise = new Promise<T>((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+test("Ambient wake watch races: a used follow-up window needs the wake word again, and an overlapping steer queues behind the in-flight one", async () => {
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "dictate",
+    ambientMode: true,
+    cadence: "quick",
+    earcons: false,
+    responseStyle: "direct",
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+  autoFinishPlayback = true;
+
+  const submitted: string[] = [];
+  let submitGate: Promise<void> | null = null;
+  const queue: Array<string | Promise<string>> = [];
+  globalThis.fetch = makeAmbientTranscribeFetch(queue);
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+  const render = async (isChatActive: boolean) => {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        isWorkspaceSession: true,
+        isChatActive,
+        onSubmitMessage: async (t) => { submitted.push(t); if (submitGate) await submitGate; },
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+  };
+  const speak = async () => {
+    fakeMicByteValue = 215;
+    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    fakeMicByteValue = 128;
+    await act(async () => { await new Promise((r) => setTimeout(r, 1650)); });
+    await flushTicks(4);
+  };
+
+  try {
+    await render(false);
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    queue.push("Flint, check the server");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    await render(true);
+    await flushTicks(2);
+    assert.equal(latestVoice.state, "thinking");
+    assert.deepEqual(submitted, ["check the server"]);
+
+    // Bare wake opens the mid-turn follow-up window.
+    queue.push("Hey Flint");
+    await speak();
+    assert.equal(submitted.length, 1);
+
+    // Two clips are captured inside the window while /api/transcribe is slow.
+    const clipA = deferred<string>();
+    const clipB = deferred<string>();
+    queue.push(clipA.promise, clipB.promise);
+    await speak();
+    await speak();
+    await act(async () => { clipA.resolve("roll back production"); });
+    await flushTicks(6);
+    assert.deepEqual(submitted, ["check the server", "roll back production"]);
+    await act(async () => { clipB.resolve("nice shot, push left"); });
+    await flushTicks(6);
+    assert.deepEqual(
+      submitted,
+      ["check the server", "roll back production"],
+      "a second clip reserved in a follow-up window already used by the first must not steer without the wake word",
+    );
+
+    // Overlapping addressed steers: the second queues behind the first's in-flight submit.
+    const clipC = deferred<string>();
+    const clipD = deferred<string>();
+    queue.push(clipC.promise, clipD.promise);
+    await speak();
+    await speak();
+    const gate = deferred<void>();
+    submitGate = gate.promise;
+    await act(async () => { clipC.resolve("Flint, pause the deploy"); });
+    await flushTicks(6);
+    assert.equal(submitted.at(-1), "pause the deploy");
+    await act(async () => { clipD.resolve("Flint, and page the on-call"); });
+    await flushTicks(6);
+    assert.equal(submitted.at(-1), "pause the deploy", "second steer waits while the first submit is in flight");
+    submitGate = null;
+    await act(async () => { gate.resolve(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 250)); });
+    await flushTicks(6);
+    assert.deepEqual(submitted.slice(-2), ["pause the deploy", "and page the on-call"], "queued steer is sent after the in-flight one");
+  } finally {
+    fakeMicByteValue = 128;
+    win.localStorage.clear();
+    await act(async () => { latestVoice?.stop(); root.unmount(); });
+    container.remove();
+  }
+});
+
+function installAmbientMockWorklet() {
+  const proto = FakeAudioContext.prototype as unknown as Record<string, unknown>;
+  const prevWorkletNode = (globalThis as Record<string, unknown>).AudioWorkletNode;
+  const prevAudioWorklet = proto.audioWorklet;
+  let activePort: { onmessage: ((e: MessageEvent) => void) | null } | null = null;
+  class MockAudioWorkletNode {
+    port = { onmessage: null as ((e: MessageEvent) => void) | null };
+    connect() {}
+    disconnect() {}
+    constructor() {
+      activePort = this.port;
+    }
+  }
+  proto.audioWorklet = { addModule: async () => {} };
+  (globalThis as Record<string, unknown>).AudioWorkletNode = MockAudioWorkletNode;
+  return {
+    pushPcm: (samples: Float32Array) => { activePort?.onmessage?.({ data: samples } as MessageEvent); },
+    restore: () => {
+      if (prevWorkletNode === undefined) delete (globalThis as Record<string, unknown>).AudioWorkletNode;
+      else (globalThis as Record<string, unknown>).AudioWorkletNode = prevWorkletNode;
+      if (prevAudioWorklet === undefined) delete proto.audioWorklet;
+      else proto.audioWorklet = prevAudioWorklet;
+    },
+  };
+}
+
+test("Ambient wake watch on the AudioWorklet path: steers from the ring buffer, re-pauses a worklet it unpaused, and hands capture back to the listener", async () => {
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "dictate",
+    ambientMode: true,
+    cadence: "quick",
+    earcons: false,
+    responseStyle: "direct",
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+  autoFinishPlayback = true;
+
+  const { VoicePcmCapture } = await import("../lib/voice-capture" + ".ts");
+  const captures = new Set<InstanceType<typeof VoicePcmCapture>>();
+  const origSetPaused = VoicePcmCapture.prototype.setPaused;
+  VoicePcmCapture.prototype.setPaused = function (this: InstanceType<typeof VoicePcmCapture>, paused: boolean) {
+    captures.add(this);
+    return origSetPaused.call(this, paused);
+  };
+  const mock = installAmbientMockWorklet();
+
+  const submitted: string[] = [];
+  const uploads: Blob[] = [];
+  const queue: Array<string | Promise<string>> = [];
+  globalThis.fetch = makeAmbientTranscribeFetch(queue, uploads);
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+  const render = async (isChatActive: boolean, assistantMessages: VoiceAssistantMessage[] = []) => {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        isWorkspaceSession: true,
+        isChatActive,
+        assistantMessages,
+        onSubmitMessage: (t) => { submitted.push(t); },
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+  };
+  const sine = (ms: number, amp: number) => {
+    const n = Math.round((48_000 * ms) / 1000);
+    const out = new Float32Array(n);
+    for (let i = 0; i < n; i++) out[i] = amp * Math.sin((2 * Math.PI * 300 * i) / 48_000);
+    return out;
+  };
+  const speak = async () => {
+    fakeMicByteValue = 215;
+    mock.pushPcm(sine(420, 0.35));
+    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    fakeMicByteValue = 128;
+    mock.pushPcm(new Float32Array(Math.round(48_000 * 0.2)));
+    await act(async () => { await new Promise((r) => setTimeout(r, 1650)); });
+    await flushTicks(4);
+  };
+
+  try {
+    await render(false);
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    assert.equal(captures.size > 0, true, "worklet capture must be attached");
+    const capture = [...captures][0];
+
+    // Standby listener (worklet) starts the turn.
+    queue.push("Flint, check the server");
+    await speak();
+    assert.deepEqual(submitted, ["check the server"]);
+    await render(true);
+    await flushTicks(2);
+    assert.equal(latestVoice.state, "thinking");
+    assert.equal(latestVoice.ambientWakeWatch, true);
+
+    // Wake watch takes the segment from the worklet ring and steers.
+    const uploadsBefore = uploads.length;
+    queue.push("Flint, also restart redis");
+    await speak();
+    assert.equal(uploads.length, uploadsBefore + 1);
+    assert.equal(uploads.at(-1)?.type, "audio/wav", "worklet clips upload as WAV");
+    assert.deepEqual(submitted, ["check the server", "also restart redis"]);
+
+    // A worklet paused before the watch starts is unpaused for capture and re-paused when the watch ends.
+    await act(async () => { latestVoice.updatePrefs({ ambientMode: false }); });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientWakeWatch, false);
+    capture.setPaused(true);
+    await act(async () => { latestVoice.updatePrefs({ ambientMode: true }); });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientWakeWatch, true);
+    assert.equal(capture.isPaused, false, "wake watch must unpause the worklet to capture");
+    await act(async () => { latestVoice.updatePrefs({ ambientMode: false }); });
+    await flushTicks(2);
+    assert.equal(capture.isPaused, true, "wake watch cleanup must undo its own setPaused(false)");
+    await act(async () => { latestVoice.updatePrefs({ ambientMode: true }); });
+    await flushTicks(2);
+
+    // Turn ends: the regular listener owns the worklet again and captures the next wake-word turn.
+    await render(false, [{ id: "r1", text: "Done." }]);
+    await flushTicks(8);
+    assert.equal(latestVoice.state, "listening");
+    assert.equal(latestVoice.ambientWakeWatch, false);
+    assert.equal(capture.isPaused, false);
+    // The spoken turn opened a follow-up window, so the regular listener submits the text verbatim.
+    const countBeforeNext = submitted.length;
+    queue.push("Flint, what's next");
+    await speak();
+    assert.equal(submitted.length, countBeforeNext + 1);
+    assert.equal(submitted.at(-1), "Flint, what's next");
+  } finally {
+    VoicePcmCapture.prototype.setPaused = origSetPaused;
+    mock.restore();
+    fakeMicByteValue = 128;
+    win.localStorage.clear();
+    await act(async () => { latestVoice?.stop(); root.unmount(); });
+    container.remove();
+  }
 });
