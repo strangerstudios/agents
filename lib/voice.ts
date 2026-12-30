@@ -1041,13 +1041,13 @@ const AMBIENT_STOPWORD_NAMES = new Set([
 ]);
 
 const WAKE_WORD_ALIASES: Record<string, ReadonlyArray<string>> = {
-  flint: ["flynt", "flynn", "flinn", "flints"],
+  flint: ["flynt", "flinn"],
   roxie: ["roxy"],
 };
 
-// Borderline STT homophones / possessive forms that only wake when preceded by an explicit greeting (hey/okay/ok/yo).
+// Borderline STT homophones / plural / possessive forms that only wake at sentence start with an explicit greeting.
 const GREETING_WAKE_WORD_ALIASES: Record<string, ReadonlyArray<string>> = {
-  flint: ["clint", "flin", "flyn", "flint's", "flint\u2019s"],
+  flint: ["flynn", "flints", "clint", "flin", "flyn", "flint's", "flint\u2019s"],
 };
 
 function escapeWakeRegex(token: string): string {
@@ -1190,7 +1190,7 @@ export function hasWakePhraseInTexts(texts: readonly string[], wakePhrase?: stri
 
 const AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE = /^[\s.,!?;:'"“”‘’()[\]-]+|[\s.,!?;:'"“”‘’()[\]-]+$/g;
 const AMBIENT_SPEECH_STOP_RE =
-  /^(?:(?:hey|ok|okay|please)(?:[\s,!?:;]+))?(?:stop(?:\s+(?:talking|reading|speaking))?|be\s+quiet|quiet|shut\s+up|hush|cancel\s+speech)(?:[\s,!?:;]+please)?$/i;
+  /^(?:(?:hey|ok|okay|please|no)(?:[\s,!?:;]+))?(?:stop(?:[\s,!?:;]+stop){1,2}|stop(?:\s+(?:talking|reading|speaking|it))?|be\s+quiet|quiet|shut\s+up|hush|cancel\s+speech)(?:[\s,!?:;]+please)?$/i;
 
 /**
  * True when an utterance is a short, unambiguous speech-stop command ("stop", "stop talking",
@@ -1234,18 +1234,24 @@ export function matchWakeWord(text: string, wakePhrase?: string): WakeWordMatch 
     const primaryCandidates = [canonical, ...(WAKE_WORD_ALIASES[canonical] ?? [])]
       .sort((a, b) => b.length - a.length)
       .map(escapeWakeRegex);
-    const allGreetingCandidates = [
-      canonical,
-      ...(WAKE_WORD_ALIASES[canonical] ?? []),
-      ...(GREETING_WAKE_WORD_ALIASES[canonical] ?? []),
-    ]
+    const greetingOnlyCandidates = (GREETING_WAKE_WORD_ALIASES[canonical] ?? [])
+      .slice()
       .sort((a, b) => b.length - a.length)
       .map(escapeWakeRegex);
     const primaryPattern = primaryCandidates.join("|");
-    const allGreetingPattern = allGreetingCandidates.join("|");
-    const sentenceStartMatch = `${WAKE_SENTENCE_BOUNDARY}(?:${WAKE_SENTENCE_GREETINGS}${WAKE_GREETING_SEP})?(?:${primaryPattern})`;
-    const explicitGreetingMatch = `(?:${WAKE_SENTENCE_BOUNDARY}|${WAKE_CLAUSE_BOUNDARY})${WAKE_EXPLICIT_GREETINGS}${WAKE_GREETING_SEP}(?:${allGreetingPattern})`;
-    wakeRe = new RegExp(`(?:(?:${sentenceStartMatch})|(?:${explicitGreetingMatch}))${WAKE_TRAILING_BOUNDARY}`, "i");
+    const branches = [
+      // Sentence-start canonical name or high-confidence alias (optional greeting/filler).
+      `${WAKE_SENTENCE_BOUNDARY}(?:${WAKE_SENTENCE_GREETINGS}${WAKE_GREETING_SEP})?(?:${primaryPattern})`,
+      // Clause-boundary explicit greeting restricted to canonical name + main aliases only.
+      `${WAKE_CLAUSE_BOUNDARY}${WAKE_EXPLICIT_GREETINGS}${WAKE_GREETING_SEP}(?:${primaryPattern})`,
+    ];
+    if (greetingOnlyCandidates.length > 0) {
+      // Borderline homophones/possessives require sentence start + explicit greeting with space (never "Okay, Flint's ...").
+      branches.push(
+        `${WAKE_SENTENCE_BOUNDARY}${WAKE_EXPLICIT_GREETINGS}\\s+(?:${greetingOnlyCandidates.join("|")})`,
+      );
+    }
+    wakeRe = new RegExp(`(?:${branches.map((b) => `(?:${b})`).join("|")})${WAKE_TRAILING_BOUNDARY}`, "i");
   } else {
     const corePattern = words
       .map((w) => escapeWakeRegex(w.toLowerCase()))

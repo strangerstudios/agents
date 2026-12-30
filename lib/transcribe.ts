@@ -33,19 +33,20 @@ const WAKE_GREETING_PREFIX_RE = /^(?:hey|hi|yo|okay|ok)\b/i;
 
 /**
  * Build a non-wake-matching STT vocabulary hint sentence for Ambient standby and mid-turn wake checks.
- * Includes the wake name, greeted form, and "stop" while keeping them mid-sentence so verbatim echoes
- * do not trigger start-of-sentence or clause-boundary wake rules.
+ * Includes the wake name and greeted form while keeping them mid-sentence so verbatim echoes do not
+ * trigger start-of-sentence or clause-boundary wake rules (and omits "stop" so noisy clips never
+ * hallucinate a speech-stop command).
  */
 export function buildWakeTranscribePrompt(wakePhrase?: string | null): string | undefined {
   const cleanWake = sanitizeTranscribePrompt(wakePhrase);
   if (!cleanWake) return undefined;
   const full = WAKE_GREETING_PREFIX_RE.test(cleanWake)
-    ? `Speaker may address ${cleanWake} or say stop.`
-    : `Speaker may address ${cleanWake} (Hey ${cleanWake}) or say stop.`;
+    ? `Speaker may address ${cleanWake}.`
+    : `Speaker may address ${cleanWake} (Hey ${cleanWake}).`;
   if (Array.from(full).length <= MAX_TRANSCRIBE_PROMPT_CHARS) {
     return sanitizeTranscribePrompt(full);
   }
-  return sanitizeTranscribePrompt(`Speaker may address ${cleanWake} or say stop.`);
+  return sanitizeTranscribePrompt(`Speaker may address ${cleanWake}.`);
 }
 
 function normalizeForPromptEcho(text: string): string {

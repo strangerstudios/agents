@@ -93,16 +93,17 @@ test("sanitizeTranscribePrompt strips control/zero-width/bidi chars, collapses w
   assert.equal(cappedEmoji!.isWellFormed(), true);
 });
 
-test("buildWakeTranscribePrompt builds a non-wake-matching sentence and isTranscribePromptEcho catches verbatim and partial echoes", () => {
+test("buildWakeTranscribePrompt builds a non-wake-matching sentence without stop bias and isTranscribePromptEcho catches verbatim and partial echoes", () => {
   assert.equal(buildWakeTranscribePrompt(null), undefined);
   assert.equal(buildWakeTranscribePrompt("   "), undefined);
   const flintPrompt = buildWakeTranscribePrompt("Flint");
-  assert.equal(flintPrompt, "Speaker may address Flint (Hey Flint) or say stop.");
+  assert.equal(flintPrompt, "Speaker may address Flint (Hey Flint).");
+  assert.equal(/\bstop\b/i.test(flintPrompt!), false, "wake prompt must not bias STT to hallucinate 'stop'");
   const heyBuddyPrompt = buildWakeTranscribePrompt("Hey Buddy");
-  assert.equal(heyBuddyPrompt, "Speaker may address Hey Buddy or say stop.");
+  assert.equal(heyBuddyPrompt, "Speaker may address Hey Buddy.");
   const longWake = "Supercalifragilistic WakePhrase";
   const longPrompt = buildWakeTranscribePrompt(longWake);
-  assert.equal(longPrompt, `Speaker may address ${longWake} or say stop.`);
+  assert.equal(longPrompt, `Speaker may address ${longWake}.`);
   assert.ok(Array.from(longPrompt!).length <= MAX_TRANSCRIBE_PROMPT_CHARS);
 
   // Verbatim echoes of the hint sentence must NEVER trigger matchWakeWord or matchAmbientSpeechStop
@@ -111,12 +112,11 @@ test("buildWakeTranscribePrompt builds a non-wake-matching sentence and isTransc
   assert.equal(matchAmbientSpeechStop(flintPrompt!), false);
 
   // Explicit echo guard catches verbatim and partial prompt echoes (including punctuation/case variations)
-  assert.equal(isTranscribePromptEcho("Speaker may address Flint (Hey Flint) or say stop.", flintPrompt), true);
-  assert.equal(isTranscribePromptEcho("  speaker may address flint (hey flint) or say stop  ", flintPrompt), true);
+  assert.equal(isTranscribePromptEcho("Speaker may address Flint (Hey Flint).", flintPrompt), true);
+  assert.equal(isTranscribePromptEcho("  speaker may address flint (hey flint)  ", flintPrompt), true);
   assert.equal(isTranscribePromptEcho("Speaker may address Flint.", flintPrompt), true);
   assert.equal(isTranscribePromptEcho("Speaker may address Flint (Hey Flint)", flintPrompt), true);
-  assert.equal(isTranscribePromptEcho("(Hey Flint) or say stop.", flintPrompt), true);
-  assert.equal(isTranscribePromptEcho("Speaker may address Dr. Who (Hey Dr. Who) or say stop.", buildWakeTranscribePrompt("Dr. Who")), true);
+  assert.equal(isTranscribePromptEcho("Speaker may address Dr. Who (Hey Dr. Who).", buildWakeTranscribePrompt("Dr. Who")), true);
 
   // Real utterances (including short wakes and stops) must NEVER be flagged as prompt echoes
   assert.equal(isTranscribePromptEcho("Hey Flint", flintPrompt), false);
@@ -124,7 +124,7 @@ test("buildWakeTranscribePrompt builds a non-wake-matching sentence and isTransc
   assert.equal(isTranscribePromptEcho("Hey Flint, stop", flintPrompt), false);
   assert.equal(isTranscribePromptEcho("Okay, Flint.", flintPrompt), false);
   assert.equal(isTranscribePromptEcho("Flint check the build", flintPrompt), false);
-  assert.equal(isTranscribePromptEcho("Speaker may address Flint (Hey Flint) or say stop.", undefined), false);
+  assert.equal(isTranscribePromptEcho("Speaker may address Flint (Hey Flint).", undefined), false);
 });
 
 test("transcribeClip appends sanitized prompt to FormData when provided and omits when empty", async () => {
