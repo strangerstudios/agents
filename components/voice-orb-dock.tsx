@@ -129,12 +129,15 @@ function TalkingOrb({
   state,
   muted,
   draftPaused,
+  micLive = false,
   inputAnalyserRef,
   outputAnalyserRef,
 }: {
   state: VoiceState;
   muted: boolean;
   draftPaused: boolean;
+  /** Mic is being captured outside "listening" (Ambient wake watch), so thinking reflects input level. */
+  micLive?: boolean;
   inputAnalyserRef: RefObject<AnalyserNode | null>;
   outputAnalyserRef: RefObject<AnalyserNode | null>;
 }) {
@@ -167,6 +170,11 @@ function TalkingOrb({
         if (rawLevel < 0.02) rawLevel = 0.25 + 0.15 * Math.sin(now / 140);
       } else if (state === "thinking" || state === "connecting") {
         rawLevel = 0.14 + 0.1 * Math.sin(now / 360);
+        if (state === "thinking" && micLive && !muted) {
+          const s = sampleLevel(inputAnalyserRef.current, buf);
+          rawLevel = Math.max(rawLevel, s.level);
+          buf = s.buf;
+        }
       }
 
       smoothed = smoothed * 0.7 + rawLevel * 0.3;
@@ -195,7 +203,7 @@ function TalkingOrb({
           continue;
         }
         const phase = Math.sin(now / 130 + i * 1.15) * 0.5 + 0.5;
-        const energy = state === "thinking" || state === "connecting"
+        const energy = (state === "thinking" && !micLive) || state === "connecting"
           ? 0.22 + 0.24 * phase
           : 0.22 + smoothed * (0.55 + 0.45 * phase);
         const pct = Math.max(18, Math.min(92, Math.round(energy * baseWeights[i] * 100)));
@@ -205,7 +213,7 @@ function TalkingOrb({
 
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [state, muted, draftPaused, isListeningPaused, inputAnalyserRef, outputAnalyserRef]);
+  }, [state, muted, draftPaused, micLive, isListeningPaused, inputAnalyserRef, outputAnalyserRef]);
 
   const isMutedListening = muted && state === "listening";
   const isPausedOrb = isListeningPaused || state === "blocked";
@@ -601,6 +609,19 @@ function VoiceOrbDockActive({
   const highlightSend =
     canLiveSendNow || voice.heardSpeech || hasDraft || hasInterim || voice.transcribingDraft || voice.draftPaused;
   const showBatchBadge = !isLive && voice.activeDictateEngine === "batch";
+  // Dictate only hears speech mid-turn through the Ambient wake watch or voice barge-in while speaking.
+  const ambientWakeWatch = !isLive && ambientGatingActive && Boolean(voice.ambientWakeWatch);
+  const midTurnCaption = isLive
+    ? null
+    : ambientWakeWatch && voice.state === "thinking"
+      ? `Working — say "${wakeDisplayName}" to steer, or type below.`
+      : ambientWakeWatch && voice.state === "speaking"
+        ? `Say "${wakeDisplayName}" to steer, or tap Stop.`
+        : voice.state === "thinking"
+          ? "Working — type below to steer, or tap Stop to interrupt."
+          : voice.state === "speaking" && (ambientGatingActive || !voice.prefs.voiceBargeIn)
+            ? "Tap Stop to interrupt, or type below."
+            : null;
   const defaultCaption = ambientGatingActive && !voice.muted && voice.state === "listening" && !voice.draftPaused
     ? ambientStandby
       ? `Ambient standby — say "${wakeDisplayName}" or tap Wake (Alt+Shift+V when focused).`
@@ -619,9 +640,10 @@ function VoiceOrbDockActive({
         ? "Click the mic button to resume."
         : voice.draftPaused
           ? "Paused — tap Resume to continue or Send when ready."
-          : voice.prefs.cadence === "manual"
-            ? "Manual mode — tap Send when finished speaking."
-            : "Speak naturally, or type below at any time.";
+          : midTurnCaption ??
+            (voice.prefs.cadence === "manual"
+              ? "Manual mode — tap Send when finished speaking."
+              : "Speak naturally, or type below at any time.");
 
   return (
     <div ref={rootRef} className="relative mx-auto mb-2 max-w-3xl">
@@ -1481,6 +1503,7 @@ function VoiceOrbDockActive({
         <div className="flex flex-col gap-2.5 px-3.5 py-2.5 md:px-4">
           <div className="flex min-w-0 items-center gap-3">
             <TalkingOrb
+              micLive={ambientWakeWatch}
               draftPaused={voice.draftPaused || ambientStandby}
               inputAnalyserRef={voice.inputAnalyserRef}
               muted={voice.muted || Boolean(voice.liveSuspended && !ambientStandby)}

@@ -200,6 +200,7 @@ type HarnessProps = {
   liveAmbientIdleHangupMs?: number;
   ambientFollowUpMs?: number;
   renderDock?: boolean;
+  dockVoiceOverride?: Partial<ComposerVoice>;
   onVoice: (v: ComposerVoice) => void;
 };
 
@@ -220,7 +221,8 @@ function AmbientHarness(props: HarnessProps) {
     ambientFollowUpMs: props.ambientFollowUpMs,
   });
   props.onVoice(v);
-  return props.renderDock ? React.createElement(VoiceOrbDock, { voice: v, agentName: props.agentName ?? "Flint" }) : null;
+  const dockVoice = props.dockVoiceOverride ? { ...v, ...props.dockVoiceOverride } : v;
+  return props.renderDock ? React.createElement(VoiceOrbDock, { voice: dockVoice, agentName: props.agentName ?? "Flint" }) : null;
 }
 
 // ─── 1. Pure Wake-Word Matcher + Custom Wake Phrase + Hotkey Guard ───
@@ -1912,6 +1914,157 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
     await flushTicks(6);
     assert.equal(capturedPrompts[countBeforeNormal], null, "Non-ambient Dictate must omit prompt");
   } finally {
+    win.localStorage.clear();
+    await act(async () => { latestVoice?.stop(); root.unmount(); });
+    container.remove();
+  }
+});
+
+// ─── Ambient Dictate wake word while a turn is in flight (thinking / speaking) ───
+
+test("Ambient Dictate: wake word while thinking or speaking is captured and sent as a steer; chatter is ignored; dock is honest", async () => {
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "dictate",
+    ambientMode: true,
+    cadence: "quick",
+    earcons: false,
+    responseStyle: "direct",
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+  autoFinishPlayback = true;
+  activePlaybacks = [];
+
+  const submitted: string[] = [];
+  const transcribeQueue: string[] = [];
+  let transcribeCalls = 0;
+  let stopGenerationCalls = 0;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith("/api/transcribe")) {
+      transcribeCalls += 1;
+      return Response.json({ text: transcribeQueue.shift() ?? "" });
+    }
+    if (url.endsWith("/api/voice/speak")) {
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  const renderState = async (
+    isChatActive: boolean,
+    assistantMessages: VoiceAssistantMessage[] = [],
+    dockVoiceOverride?: Partial<ComposerVoice>,
+  ) => {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        isWorkspaceSession: true,
+        isChatActive,
+        assistantMessages,
+        renderDock: true,
+        dockVoiceOverride,
+        onSubmitMessage: (t) => { submitted.push(t); },
+        onStopGeneration: () => { stopGenerationCalls += 1; },
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+  };
+
+  // Loud speech then enough silence for the quick cadence (1400ms) to end the utterance.
+  const speak = async () => {
+    fakeMicByteValue = 215;
+    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    fakeMicByteValue = 128;
+    await act(async () => { await new Promise((r) => setTimeout(r, 1650)); });
+    await flushTicks(6);
+  };
+
+  try {
+    await renderState(false);
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+
+    // Kick off a turn with a normal wake-word utterance.
+    transcribeQueue.push("Flint, check the server");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.deepEqual(submitted, ["check the server"]);
+    await renderState(true);
+    await flushTicks(2);
+    assert.equal(latestVoice.state, "thinking");
+    assert.equal(latestVoice.ambientWakeWatch, true, "wake watch must be capturing while thinking");
+    // Caption clears during long turns (e.g. after the thinking ack); the idle caption must stay honest.
+    await renderState(true, [], { caption: "" });
+    assert.ok(
+      container.textContent?.includes('say "Flint" to steer'),
+      "dock must say the wake word steers while the agent works",
+    );
+    assert.equal(container.textContent?.includes("Speak naturally"), false, "dock must not invite free speech that is not captured");
+    await renderState(true);
+
+    // Unaddressed chatter while thinking is transcribed as a standby check and dropped.
+    const callsBeforeChatter = transcribeCalls;
+    transcribeQueue.push("nice pull, stack on the tank");
+    await speak();
+    assert.equal(transcribeCalls, callsBeforeChatter + 1, "speech while thinking must be captured and wake-checked");
+    assert.deepEqual(submitted, ["check the server"]);
+    assert.equal(latestVoice.state, "thinking");
+
+    // Wake word + message while thinking is sent as a steer without stopping generation.
+    transcribeQueue.push("Flint, also restart redis");
+    await speak();
+    assert.deepEqual(submitted, ["check the server", "also restart redis"]);
+    assert.equal(stopGenerationCalls, 0, "a spoken steer must not stop the running turn");
+    assert.equal(latestVoice.state, "thinking");
+
+    // Bare wake while thinking opens the follow-up window; the next utterance steers without the wake word.
+    transcribeQueue.push("Hey Flint");
+    await speak();
+    assert.equal(submitted.length, 2, "bare wake must not submit");
+    assert.equal(latestVoice.state, "thinking");
+    transcribeQueue.push("and check the disk too");
+    await speak();
+    assert.deepEqual(submitted, ["check the server", "also restart redis", "and check the disk too"]);
+
+    // Speaking: wake word barges in on playback and sends a steer.
+    autoFinishPlayback = false;
+    await renderState(true, [{ id: "r1", text: "Redis restarted. Checking the disk now." }]);
+    await flushTicks(8);
+    assert.equal(latestVoice.state, "speaking");
+    assert.equal(activePlaybacks.length > 0, true);
+    transcribeQueue.push("Flint, skip the disk check");
+    await speak();
+    assert.equal(activePlaybacks[0].stopped, true, "wake word while speaking must stop playback");
+    assert.deepEqual(submitted.at(-1), "skip the disk check");
+    assert.equal(stopGenerationCalls, 0);
+
+    // A follow-up window left open from before the turn must not let mid-turn chatter through as a steer.
+    autoFinishPlayback = true;
+    await renderState(false, [{ id: "r1", text: "Redis restarted. Checking the disk now." }, { id: "r2", text: "Skipped it." }]);
+    await flushTicks(8);
+    assert.equal(latestVoice.state, "listening");
+    assert.ok(latestVoice.ambientFollowUpRemainingSec > 0, "spoken turn completion opens the follow-up window");
+    transcribeQueue.push("what about the cache");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.equal(submitted.at(-1), "what about the cache");
+    await renderState(true, [{ id: "r1", text: "Redis restarted. Checking the disk now." }, { id: "r2", text: "Skipped it." }]);
+    await flushTicks(2);
+    assert.equal(latestVoice.state, "thinking");
+    const countBeforeLeftover = submitted.length;
+    transcribeQueue.push("nice shot, push left");
+    await speak();
+    assert.equal(submitted.length, countBeforeLeftover, "chatter mid-turn needs the wake word even if a follow-up window is still open");
+  } finally {
+    autoFinishPlayback = true;
+    fakeMicByteValue = 128;
     win.localStorage.clear();
     await act(async () => { latestVoice?.stop(); root.unmount(); });
     container.remove();
