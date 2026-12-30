@@ -1,6 +1,6 @@
 /** Compact model·effort labels for orchestrator tree nodes ("opus·med", "fable·low", "neon·high"). Pure, so the web panel can use it. */
 
-const FAMILIES = ["fable", "opus", "sonnet", "haiku", "neon", "helium", "hydrogen", "sol", "luna"];
+const FAMILIES = ["fable", "opus", "sonnet", "haiku", "neon", "helium", "hydrogen", "astra", "sol", "luna", "terra"];
 const EFFORT_SHORT: Record<string, string> = { low: "low", medium: "med", high: "high", xhigh: "xhigh", max: "max" };
 const SUFFIX = /-(low|medium|high|xhigh|max)$/;
 

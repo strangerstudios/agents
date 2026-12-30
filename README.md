@@ -115,6 +115,7 @@ Full docs live in [`docs/`](docs/):
 | [authentication.md](docs/authentication.md) | Login modes — email-only, magic link, Google OAuth |
 | [personality.md](docs/personality.md) | Give the agent an identity via personality files |
 | [memory.md](docs/memory.md) | AutoMem semantic memory backend (shared across surfaces) |
+| [sessions.md](docs/sessions.md) | Harness sessions (Claude Code, Codex, Antigravity, pi, shell) via `herdr` |
 | [chat-platforms.md](docs/chat-platforms.md) | Slack / Discord via a companion gateway, and Claude Code / Codex via shared memory |
 | [plugins.md](docs/plugins.md) | Plugin architecture and official plugins |
 | [github-plugin.md](docs/github-plugin.md) | Read-only GitHub browsing tools |

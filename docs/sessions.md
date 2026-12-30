@@ -1,14 +1,24 @@
 # Harness sessions
 
-Admins can run **Claude Code**, **Codex**, **pi**, or a plain **shell** from the web UI. Each session is a [herdr](https://herdr.dev) pane on the server that runs the app. The pane shows up as a chat: its inbox row tracks Working, Blocked, and Needs you, and its transcript is read from the harness's own session log.
+Admins can run **Claude Code**, **Codex**, **Antigravity**, **pi**, or a plain **shell** from the web UI. Each session is a [herdr](https://herdr.dev) pane on the server that runs the app. The pane shows up as a chat: its inbox row tracks Working, Blocked, and Needs you, and its transcript is read from the harness's own session log.
 
 Experimental, off by default: turn on **Settings → Features → Harness sessions** (or `STRANGER_AGENTS_FEATURES=sessions`). Admins can use every workspace; other users only the workspaces that list them (see [Letting non-admins run sessions](#letting-non-admins-run-sessions)). Sessions refuse to run under `AUTH_MODE=email-only` unless `STRANGER_AGENTS_SESSIONS_ALLOW_EMAIL_ONLY=1` (local testing only).
 
 ## Requirements
 
 - `herdr` installed for the service user. The app talks to its socket, `~/.config/herdr/herdr.sock` by default (`HERDR_SOCKET`, `HERDR_BIN` override).
-- The harness CLIs (`claude`, `codex`, `pi`) installed and logged in for the same user. They run as that user, with its logins.
+- The harness CLIs (`claude`, `codex`, `agy`, `pi`) installed and logged in for the same user. They run as that user, with its logins.
 - A herdr server running (`herdr` in a terminal, or as a service). Sessions are panes in it, so you can also attach from a terminal.
+
+### Codex setup
+
+To run OpenAI Codex sessions (including GPT-6 Astra and Sol models):
+
+1. Install the Codex CLI (`npm i -g @openai/codex`) and sign in (`codex login`) as the user that runs the herdr server (the service user, or the server's `runAs` user). Make sure `codex` is on that user's `PATH`.
+2. Copy `config/sessions.example.json` to `config/sessions.json` and restart the app. The example `codex` entry ships with current GPT-6 Astra, Sol, Terra, and Luna models, their `context_window` sizes, `-m {model}`, `--no-daemon`, and `--dangerously-bypass-approvals-and-sandbox`.
+   - `--no-daemon` keeps each Codex pane out of Codex's shared background server so per-pane environment variables and hooks stay scoped to that pane; remove it only if you are on an older Codex CLI release that does not recognize the flag.
+3. Codex writes session rollouts under `~/.codex/sessions/YYYY/MM/DD/` and reads defaults and trusted directories from `~/.codex/config.toml`. Override the rollout directory with `CODEX_SESSIONS_DIR` for the default server, or `codexSessionsDir` on a named entry in `config/sessions.json` `servers` (and in **Admin → Usage** settings for subscription quota meters).
+4. In **Workspaces → select workspace → Settings**, bind the workspace to an agent, enable **Codex** (and optionally **Chat** / **Shell**), and pick its default model and reasoning effort.
 
 ## Starting a session
 
@@ -51,11 +61,11 @@ Sessions start with the harness's permission bypass flags (`skipPermissionsArgs`
 
 ## Catalog
 
-`config/sessions.json` (untracked, read once per process: restart after editing it) lists the harnesses, their models, and launch arguments. See `config/sessions.example.json`. Without it, Claude Code, Codex, pi, and Shell are offered with a free-form model field. In `args`, `"{model}"` is replaced by the chosen model; a flag right before `"{model}"` is dropped when no model is picked.
+`config/sessions.json` (untracked, read once per process: restart after editing it) lists the harnesses, their models, and launch arguments. See `config/sessions.example.json`. Without it, Claude Code, Codex, pi, Antigravity, and Shell are offered with a free-form model field. In `args`, `"{model}"` is replaced by the chosen model; a flag right before `"{model}"` is dropped when no model is picked.
 
 ### Reasoning effort
 
-`POST /api/sessions` takes an optional `effort` (`low | medium | high | xhigh | max`; anything else is 400 `invalid_effort`), mapped per harness at launch: Claude Code `--effort <level>`, Codex `-c model_reasoning_effort=<level>` (no `max`: 400 `effort_unsupported`), pi `--thinking <level>`. Antigravity carries effort in the model id: a model ending in `-<effort>` that disagrees with `effort` is 400 `effort_mismatch`; one without a suffix switches to its `<model>-<effort>` sibling when the catalog lists it (else 400 `effort_unsupported`); a suffixed model with no `effort` records the suffix. A catalog entry whose `args` already fix the effort (the flag, or for pi a `:<level>` suffix on `--model`) keeps it: a different `effort` is 400 `effort_mismatch`, and the fixed level is what gets recorded. Without `effort` the harness starts on its own default, as before. The level is stored on `agent_sessions.effort` and reused by a resume. Managed workers must send it (see [orchestrator.md](orchestrator.md)).
+`POST /api/sessions` takes an optional `effort` (`low | medium | high | xhigh | max`; anything else is 400 `invalid_effort`), mapped per harness at launch: Claude Code `--effort <level>`, Codex `-c model_reasoning_effort=<level>`, pi `--thinking <level>`. Antigravity carries effort in the model id: a model ending in `-<effort>` that disagrees with `effort` is 400 `effort_mismatch`; one without a suffix switches to its `<model>-<effort>` sibling when the catalog lists it (else 400 `effort_unsupported`); a suffixed model with no `effort` records the suffix. A catalog entry whose `args` already fix the effort (the flag, or for pi a `:<level>` suffix on `--model`) keeps it: a different `effort` is 400 `effort_mismatch`, and the fixed level is what gets recorded. Without `effort` the harness starts on its own default, as before. The level is stored on `agent_sessions.effort` and reused by a resume. Managed workers must send it (see [orchestrator.md](orchestrator.md)).
 
 ## More than one herdr server
 

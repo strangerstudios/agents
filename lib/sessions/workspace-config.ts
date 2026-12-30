@@ -70,10 +70,10 @@ export type EffortResolution =
   | { ok: false; status: number; code: string; message: string };
 
 /**
- * Settle a start's model and effort for a harness kind. Claude, Codex, and pi take effort as a launch flag
- * (Codex has no "max"). Antigravity carries it in the model id: a suffix that disagrees with `effort` is an
- * error, a model without one switches to its `-<effort>` sibling when the catalog offers it, and a bare
- * suffixed model reports the effort it implies.
+ * Settle a start's model and effort for a harness kind. Claude, Codex, and pi take effort as a launch flag.
+ * Antigravity carries it in the model id: a suffix that disagrees with `effort` is an error, a model without
+ * one switches to its `-<effort>` sibling when the catalog offers it, and a bare suffixed model reports the
+ * effort it implies.
  */
 export function resolveSessionEffort(kind: string | null, model: string | null, effort: SessionEffort | null, models: Array<{ id: string }> = []): EffortResolution {
   if (!kind) return { ok: true, model, effort: null };
@@ -88,7 +88,6 @@ export function resolveSessionEffort(kind: string | null, model: string | null, 
     if (sibling && models.some((m) => m.id === sibling)) return { ok: true, model: sibling, effort };
     return { ok: false, status: 400, code: "effort_unsupported", message: `Antigravity sets effort in the model id; pick a model ending in -${effort}` };
   }
-  if (effort === "max" && kind === "codex") return { ok: false, status: 400, code: "effort_unsupported", message: "Codex takes effort up to xhigh" };
   return { ok: true, model, effort };
 }
 

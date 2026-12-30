@@ -359,3 +359,36 @@ test("adopting needs a live pane (herdr down → error, nothing written)", async
   await assert.rejects(() => adoptPane({ userId: 1, paneId: "w1:p24" }), (err: { code?: string }) => err.code === "herdr_failed");
   assert.equal((getDb().prepare("SELECT COUNT(*) AS n FROM agent_sessions").get() as { n: number }).n, before);
 });
+
+test("config/sessions.example.json ships valid Codex/Astra models, default, context windows, and launch args", async () => {
+  const { readFileSync } = await import("node:fs");
+  const examplePath = new URL("../config/sessions.example.json", import.meta.url);
+  const example = JSON.parse(readFileSync(examplePath, "utf8")) as {
+    harnesses: Array<{
+      id: string;
+      label: string;
+      kind: string | null;
+      default?: string;
+      models: Array<{ id: string; label: string; context_window?: number }>;
+      args?: string[];
+      skipPermissionsArgs?: string[];
+    }>;
+  };
+  const codex = example.harnesses.find((h) => h.id === "codex");
+  assert.ok(codex, "codex harness exists in sessions.example.json");
+  assert.equal(codex.kind, "codex");
+  assert.ok(codex.models.length >= 4, "codex example lists current models");
+  assert.ok(codex.default && codex.models.some((m) => m.id === codex.default), "codex default is in models");
+  assert.ok(codex.models.some((m) => m.id === "gpt-6.3-astra"), "includes gpt-6.3-astra");
+  assert.ok(codex.models.some((m) => m.id === "gpt-6.2-sol"), "includes gpt-6.2-sol");
+  assert.ok(codex.models.every((m) => typeof m.context_window === "number" && m.context_window > 0), "every codex model declares context_window");
+  assert.deepEqual(codex.args, ["-m", "{model}", "--no-daemon"]);
+  assert.deepEqual(codex.skipPermissionsArgs, ["--dangerously-bypass-approvals-and-sandbox"]);
+  const normalized = cfg.normalizeSessionsConfig(
+    { harnesses: [{ id: "codex", default: codex.default, defaultEffort: "max" }, { id: "chat" }, { id: "shell" }], default: "codex" },
+    example.harnesses,
+  );
+  assert.equal(normalized.default, "codex");
+  assert.equal(normalized.harnesses[0].default, codex.default);
+  assert.equal(normalized.harnesses[0].defaultEffort, "max");
+});
