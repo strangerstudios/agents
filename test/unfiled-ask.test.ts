@@ -189,6 +189,9 @@ test("detector: a ```decision-none fence dismisses the nudge and is read for its
   assert.deepEqual(dismissalReasons(fence), ["Rhetorical: thinking out loud."]);
   assert.deepEqual(dismissalReasons("```decision-none\n```"), [""]);
   assert.deepEqual(dismissalReasons("```decision-none```"), [""]);
+  // A one-line fence with its reason inline.
+  assert.deepEqual(dismissalReasons("```decision-none rhetorical, nothing to decide```"), ["rhetorical, nothing to decide"]);
+  assert.equal(isDismissalOnly("```decision-none rhetorical```"), true);
   assert.equal(isDismissalOnly(fence), true);
   assert.equal(isDismissalOnly(`  ${fence}\n`), true);
   assert.equal(isDismissalOnly(`Neither needs a card.\n${fence}`), false);
@@ -205,7 +208,7 @@ test("detector: a ```decision-none fence dismisses the nudge and is read for its
   assert.deepEqual(evaluateOrchestratorTurn({ prompt: formatNudge(["Go?"]), finalTexts: [fence] }), { nudge: false, reason: "nudge_turn" });
   // Both nudges tell the agent to answer with the fence alone.
   for (const text of [formatNudge(["Go?"]), formatNudge(["Go?"], "session"), formatStopReason(["Go?"]), formatStopReason(["Go?"], "session")]) {
-    assert.ok(text.includes("only a ```decision-none code block") && text.includes("no other text"), text);
+    assert.ok(text.includes("only a ```decision-none code block") && text.includes("Still handle anything else in this message"), text);
     assert.ok(!/confirm it's rhetorical|just end the turn/.test(text), text);
   }
 });
@@ -213,7 +216,7 @@ test("detector: a ```decision-none fence dismisses the nudge and is read for its
 test("detector: open conversational prompts and past \"your call\" mentions are not asks", () => {
   for (const s of [
     "What did you want to ask about the billing page?",
-    "What do you want to know about the deploy?",
+    "What do you want to know about the billing page?",
     "What would you like to talk about?",
     "What did you mean by the second one?",
     "That was your call, and it worked out.",
@@ -227,6 +230,7 @@ test("detector: open conversational prompts and past \"your call\" mentions are 
     "It's your call.", "Ship now or wait? Your call.", "Your call on whether to ship today.", "What do you want me to deploy first, the API or the web app?", "What would you like me to call the branch?",
     "Your call from here.", "Your call before I deploy.", "It's up to you from here.",
     "What would you like to cover first, billing or security?", "What do you want to discuss first, the migration or the rollout?",
+    "What did you want to say before I push to prod?",
   ]) {
     assert.equal(evaluateOrchestratorTurn({ finalTexts: [s] }).nudge, true, s);
   }
@@ -373,6 +377,20 @@ test("nudges: a ```decision-none answer is logged as dismissed with its reason, 
   const hookFeedback = { id: "s47", role: "system", text: `Stop hook: ${NUDGE_MARKER} Your reply asks the user something without a decision card: "Go?".` };
   nudges.noteOrchestratorTurn("t-ask-orch", turn("u47", "status?"), [reply("a47", "Done. Go?"), hookFeedback, reply("a48", "```decision-none\n```")], now + 30);
   assert.deepEqual(nudgeRows().map((r) => [r.turn_key, r.status, r.result, r.dismiss_reason]), [["u47", "hook", "dismissed", ""]]);
+});
+
+test("nudges: a nudge merged after a worker digest tells the agent to still handle the rest, and its answer is always recorded", async () => {
+  reset();
+  const now = 1_900_000_460_000;
+  nudges.noteOrchestratorTurn("t-ask-orch", turn("u60", "status?"), [reply("a60", "Done. Go?")], now);
+  const sent: string[] = [];
+  await events.deliverOrchestratorWake("t-ask-orch", { now: now + 10, send: async (_t, text) => { sent.push(text); } });
+  assert.ok(sent[0].endsWith(`${DISMISS_HINT}`) && DISMISS_HINT.includes("Still handle anything else in this message"));
+  const wake = `${events.formatWakeDigest([{ type: "worker_done", summary: "\"Fix\" (w1) finished" }], "t-ask-orch")}\n\n${sent[0]}`;
+  // The reply handles the worker update, dismisses the reminder, and asks something new: nudged again, and the old nudge still gets its answer.
+  const res = nudges.noteOrchestratorTurn("t-ask-orch", turn("u61", wake), [reply("a61", "Verified the fix. Want me to merge it?"), reply("a62", "```decision-none Go? was rhetorical.```")], now + 20);
+  assert.deepEqual(res.nudge?.asks, ["Want me to merge it?"]);
+  assert.deepEqual(nudgeRows().map((r) => [r.turn_key, r.result, r.dismiss_reason]), [["u60", "dismissed", "Go? was rhetorical."], ["u61", null, null]]);
 });
 
 test("nudges: a ```decision-none fence outside a nudge answer is ignored for detection and logging", () => {

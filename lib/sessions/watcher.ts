@@ -91,13 +91,14 @@ export function isFinishedTurn(prev: string | null, next: PaneLive["status"]): b
   return (next === "done" && prev !== "done") || (prev === "working" && next === "idle");
 }
 
-/** The turn's latest assistant reply, unless it is a hidden ```decision-none dismissal (`dismissed`). */
-export function latestShownReply<T extends { role?: string; text?: string }>(items: T[]): { last: T | null; dismissed: boolean } {
-  const last = items.findLast((it) => it.role === "assistant" && !!it.text) ?? null;
-  return last && isDismissalOnly(last.text as string) ? { last: null, dismissed: true } : { last, dismissed: false };
+/** The latest assistant reply after `from` that isn't a hidden ```decision-none dismissal; `dismissed` when the final reply is one. */
+export function latestShownReply<T extends { role?: string; text?: string }>(items: T[], from = 0): { last: T | null; dismissed: boolean } {
+  const replies = items.slice(Math.max(from, 0)).filter((it) => it.role === "assistant" && !!it.text);
+  const final = replies.at(-1);
+  return { last: replies.findLast((it) => !isDismissalOnly(it.text as string)) ?? null, dismissed: !!final && isDismissalOnly(final.text as string) };
 }
 
-/** Record a finished turn's reply; returns what a worker-done event needs (`dismissed`: the reply was a hidden dismissal, no event). */
+/** Record a finished turn's reply; returns what a worker-done event needs (`dismissed` with no `replyId`: the turn showed nothing, no event). */
 async function recordReply(s: AgentSession): Promise<{ preview: string | null; replyId: string | null; wrappedUp: boolean; dismissed: boolean }> {
   let preview: string | null = null;
   let replyId: string | null = null;
@@ -107,7 +108,7 @@ async function recordReply(s: AgentSession): Promise<{ preview: string | null; r
     const t = await sessionTranscript(s.thread_id, { limit: REPLY_SCAN_ITEMS });
     const items = (t.items ?? []) as TranscriptItem[];
     // A ```decision-none answer to an unfiled-ask nudge keeps the old preview and fires no worker event: the user never sees it.
-    const shown = latestShownReply(items);
+    const shown = latestShownReply(items, items.findLastIndex((it) => it.role === "user" && !it.tool) + 1);
     const last = shown.last;
     dismissed = shown.dismissed;
     if (last?.text) preview = messagePreview([{ type: "text", text: last.text }]);
@@ -272,7 +273,7 @@ async function pollServer(server: string | null, rows: AgentSession[]): Promise<
         if (finished) {
           const reply = await recordReply(s);
           // A /done wrap-up is the orchestrator's own request; it isn't news.
-          if (orchestratorOn && !reply.wrappedUp && !reply.dismissed) noteWorkerEdge({ workerThreadId: s.thread_id, type: "worker_done", key: reply.replyId ?? String(Date.now()), detail: reply.preview });
+          if (orchestratorOn && !reply.wrappedUp && !(reply.dismissed && !reply.replyId)) noteWorkerEdge({ workerThreadId: s.thread_id, type: "worker_done", key: reply.replyId ?? String(Date.now()), detail: reply.preview });
           if (orchestratorOn) void backfillPostCompactionContext(cur).catch(() => { /* next turn */ });
         } else if (orchestratorOn && next.status === "blocked") {
           noteWorkerEdge({ workerThreadId: s.thread_id, type: "worker_blocked", key: String(Date.now()), detail: next.dialog?.split("\n").find((l) => l.trim()) ?? next.line });

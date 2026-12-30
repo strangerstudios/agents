@@ -211,8 +211,9 @@ export function noteOrchestratorTurn(threadId: string, prompt: TurnItem | null, 
   const answer = hookNote ? items.slice(items.indexOf(hookNote) + 1) : platformNudge ? items : [];
   const dismissals = assistant(answer).flatMap(dismissalReasons);
   if (hookNote) logHookBlock(threadId, turnKey, hookNote.text as string, filed, dismissals, now);
+  // Before the verdict: a wake that merged the nudge after a worker digest can be nudged again and is still its answer.
+  if (platformNudge && !hookNote) noteNudgeAnswered(threadId, filed, now, dismissals);
   if (!verdict.nudge) {
-    if (platformNudge && !hookNote) noteNudgeAnswered(threadId, filed, now, dismissals);
     staleOlderNudges(threadId, turnKey, now);
     return { verdict, nudge: null };
   }

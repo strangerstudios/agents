@@ -1318,9 +1318,13 @@ test("watcher: a hidden ```decision-none reply gives no preview, reply id, or wo
   const items = [{ id: "u1", role: "user", text: "go" }, { id: "a1", role: "assistant", text: "Shipped the fix." }];
   assert.deepEqual(latestShownReply(items), { last: items[1], dismissed: false });
   const fence = { id: "a2", role: "assistant", text: "```decision-none\nrhetorical\n```" };
-  assert.deepEqual(latestShownReply([...items, { id: "s1", role: "system", text: "Stop hook: [Unfiled ask] …" }, fence]), { last: null, dismissed: true });
+  // Stop hook turn: the real reply stays the turn's reply; the trailing fence only marks it dismissed.
+  assert.deepEqual(latestShownReply([...items, { id: "s1", role: "system", text: "Stop hook: [Unfiled ask] …" }, fence], 1), { last: items[1], dismissed: true });
+  // A platform-nudge turn that is only the fence shows nothing, and an earlier turn's reply doesn't count.
+  const nudged = [...items, { id: "u2", role: "user", text: "[Unfiled ask] …" }, fence];
+  assert.deepEqual(latestShownReply(nudged, 3), { last: null, dismissed: true });
   // Prose beside the fence is a real reply.
   assert.equal(latestShownReply([...items, { ...fence, text: `Done.\n${fence.text}` }]).dismissed, false);
   const src = readFileSync(join(process.cwd(), "lib/sessions/watcher.ts"), "utf-8");
-  assert.match(src, /if \(orchestratorOn && !reply\.wrappedUp && !reply\.dismissed\) noteWorkerEdge\(/);
+  assert.match(src, /if \(orchestratorOn && !reply\.wrappedUp && !\(reply\.dismissed && !reply\.replyId\)\) noteWorkerEdge\(/);
 });

@@ -38,12 +38,12 @@ export type TurnVerdict =
   | { nudge: true; asks: string[] }
   | { nudge: false; reason: "no_ask" | "decision_filed" | "nudge_turn" };
 
-const DISMISS_RE = /(?:^|\n)[ \t]*```decision-none[ \t]*(?:\r?\n([\s\S]*?))?```[ \t]*(?=\r?\n|$)/g;
+const DISMISS_RE = /(?:^|\n)[ \t]*```decision-none(?:[ \t]+([^\n`]*?)[ \t]*|[ \t]*(?:\r?\n([\s\S]*?))?)```[ \t]*(?=\r?\n|$)/g;
 
 /** The reasons inside each closed ```decision-none fence in `text` ("" when a fence has none). */
 export function dismissalReasons(text: string): string[] {
   if (!text || !text.includes("```decision-none")) return [];
-  return [...text.matchAll(DISMISS_RE)].map((m) => (m[1] ?? "").replace(/\s+/g, " ").trim().slice(0, ASK_QUOTE_MAX));
+  return [...text.matchAll(DISMISS_RE)].map((m) => (m[1] ?? m[2] ?? "").replace(/\s+/g, " ").trim().slice(0, ASK_QUOTE_MAX));
 }
 
 /** `text` without its ```decision-none fences. */
@@ -115,8 +115,8 @@ const WH_RE = /^(?:why|how|what|who|whom|where|when|which)\b/i;
 const RHETORICAL_RE = /^(?:guess what|you know what|ever wonder|know what|want to know|the (?:catch|problem|question|result|fix|upshot|twist)\b)/i;
 // An open conversational prompt ("What did you want to ask about X?"): no options to put on a card.
 const OPEN_PROMPT_RE = /^what (?:did|do|would|were) you (?:mean\b|(?:want(?:ing)?|like) to (?:ask|know|say|talk|discuss|chat|hear|cover|go over|tell me)\b)/i;
-// Options ("…first, billing or security?") make it a choice a card can hold again.
-const isOpenPrompt = (q: string) => OPEN_PROMPT_RE.test(q) && !/\bor\b|\bfirst\b|,/i.test(q);
+// Options ("…first, billing or security?") or a consequential step ("…before I push to prod?") make it an ask again.
+const isOpenPrompt = (q: string) => OPEN_PROMPT_RE.test(q) && !/\bor\b|\bfirst\b|,/i.test(q) && !CONSEQUENTIAL_RE.test(q);
 const WORKER_QUOTE_RE = /^\s*(?:[-*]\s*)?(?:the |a |one )?(?:worker|sub-?worker)\b[^:\n]{0,60}\b(?:asks?|asked|asking|wants to know|wonders|raised)\b/i;
 
 /** Remove the parts of a reply that are never the orchestrator asking the user. */
@@ -277,7 +277,7 @@ export function evaluateOrchestratorTurn(turn: OrchestratorTurn, opts: { mode?: 
 }
 
 /** How the agent answers a nudge it judges rhetorical, so the user never sees or hears the exchange. */
-export const DISMISS_HINT = "If it was rhetorical, reply with only a ```decision-none code block (one short reason inside is optional) and no other text: the user never sees or hears it.";
+export const DISMISS_HINT = "If it was rhetorical, answer this reminder with only a ```decision-none code block (one short reason inside is optional), never prose about it: the user never sees or hears it. Still handle anything else in this message as usual.";
 
 function quotedList(asks: string[]): string {
   const shown = asks.slice(0, NUDGE_QUOTES_MAX).map((a) => `"${a}"`).join("; ");
