@@ -1699,7 +1699,6 @@ export function useVoiceMode({
   const updatePrefs = useCallback((patch: Partial<VoicePrefs>) => {
     const prevMode = prefsRef.current.mode;
     const prevEngine = prefsRef.current.dictateEngine;
-    const prevLiveEngine = prefsRef.current.liveEngine;
     const prevAmbientGating = isAmbientGatingActive();
     const sanitizedPatch: Partial<VoicePrefs> = { ...patch };
     if (patch.liveEngine !== undefined) {
@@ -1787,7 +1786,7 @@ export function useVoiceMode({
       }
       if (
         sanitizedPatch.liveEngine !== undefined &&
-        sanitizedPatch.liveEngine !== prevLiveEngine &&
+        sanitizedPatch.liveEngine !== liveVoiceRef.current.activeLiveEngine &&
         !pausedAwayRef.current &&
         liveVoiceRef.current.isConnected()
       ) {

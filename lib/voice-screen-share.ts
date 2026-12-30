@@ -7,6 +7,14 @@
  */
 
 import { normalizeScreenShareFps, type VoiceScreenShareFps } from "./voice";
+import { preferH264OnTransceiver } from "./webrtc-realtime";
+
+export { preferH264OnTransceiver };
+
+export type ScreenShareDisplayMediaOptions = DisplayMediaStreamOptions & {
+  monitorTypeSurfaces?: "include" | "exclude";
+  selfBrowserSurface?: "include" | "exclude";
+};
 
 export const SCREEN_SHARE_MAX_WIDTH = 1280;
 export const SCREEN_SHARE_MAX_HEIGHT = 720;
@@ -50,37 +58,24 @@ export function isScreenShareSupported(
   return typeof nav?.mediaDevices?.getDisplayMedia === "function";
 }
 
-/** Build bounded 720p video-only `getDisplayMedia` constraints for a chosen FPS. */
-export function buildScreenShareConstraints(fps: VoiceScreenShareFps = 1): DisplayMediaStreamOptions {
+/**
+ * Build bounded 720p video-only `getDisplayMedia` constraints for a chosen FPS,
+ * hinting single-window / browser-tab capture (`monitorTypeSurfaces: "exclude"`,
+ * `selfBrowserSurface: "exclude"`, `displaySurface: "window"`).
+ */
+export function buildScreenShareConstraints(fps: VoiceScreenShareFps = 1): ScreenShareDisplayMediaOptions {
   const safeFps = normalizeScreenShareFps(fps);
   return {
     video: {
+      displaySurface: "window",
       frameRate: { ideal: safeFps, max: safeFps },
       width: { max: SCREEN_SHARE_MAX_WIDTH },
       height: { max: SCREEN_SHARE_MAX_HEIGHT },
-    },
+    } as MediaTrackConstraints,
     audio: false,
+    monitorTypeSurfaces: "exclude",
+    selfBrowserSurface: "exclude",
   };
-}
-
-/** Prefer H.264 on a WebRTC video transceiver when the browser exposes codec capabilities. */
-export function preferH264OnTransceiver(
-  transceiver: Pick<RTCRtpTransceiver, "setCodecPreferences"> | null | undefined,
-  senderStatic: { getCapabilities?: (kind: string) => RTCRtpCapabilities | null } | undefined =
-    typeof RTCRtpSender !== "undefined" ? RTCRtpSender : undefined,
-): boolean {
-  if (!transceiver || typeof transceiver.setCodecPreferences !== "function") return false;
-  if (typeof senderStatic?.getCapabilities !== "function") return false;
-  try {
-    const caps = senderStatic.getCapabilities("video");
-    const codecs = caps?.codecs ?? [];
-    const h264 = codecs.filter((c) => typeof c.mimeType === "string" && c.mimeType.toLowerCase() === "video/h264");
-    if (h264.length === 0) return false;
-    transceiver.setCodecPreferences(h264);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /** Best-effort live frame-rate constraint update on an active display-media video track. */

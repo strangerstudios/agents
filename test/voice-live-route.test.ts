@@ -218,22 +218,37 @@ test("POST /api/voice/live/session enforces body cap (413), validates threadId &
   }
 });
 
-test("POST /api/voice/live/session reports hasVideo:false for audio-only SDP and falls back safely for Realtime-only voices", async () => {
-  const { deps, registry } = makeDeps();
+test("POST /api/voice/live/session reports hasVideo:false for audio-only SDP, accepts documented OpenAI Live voices, and rejects invalid env config", async () => {
+  const { deps, registry, capturedUpstream } = makeDeps();
   try {
     const res = await live.handleVoiceLiveSessionPost(
       makePostReq({
         threadId: "t1",
         sdp: AUDIO_ONLY_OFFER_SDP,
-        voiceOverride: "ash", // Realtime voice, not in GPT-Live allowlist -> gracefully falls back to marin
+        voiceOverride: "ash", // Documented OpenAI Live voice persists cleanly
+        speechEagerness: "high", // Unused server field is ignored cleanly
       }),
       deps,
     );
     assert.equal(res.status, 200);
     const data = (await res.json()) as { hasVideo: boolean; voice: string; model: string };
     assert.equal(data.hasVideo, false);
-    assert.equal(data.voice, "marin");
+    assert.equal(data.voice, "ash");
     assert.equal(data.model, "gpt-live-1.2");
+    const sentSession = JSON.parse(String(capturedUpstream[0].init?.body)).session as Record<string, unknown>;
+    assert.equal("speech_eagerness" in sentSession, false);
+
+    // Unknown voice override falls back cleanly to marin
+    const resFallback = await live.handleVoiceLiveSessionPost(
+      makePostReq({
+        threadId: "t1",
+        sdp: AUDIO_ONLY_OFFER_SDP,
+        voiceOverride: "unknown-voice-xyz",
+      }),
+      deps,
+    );
+    assert.equal(resFallback.status, 200);
+    assert.equal(((await resFallback.json()) as { voice: string }).voice, "marin");
 
     const rBadModel = await live.handleVoiceLiveSessionPost(
       makePostReq({ threadId: "t1", sdp: AUDIO_ONLY_OFFER_SDP }),
@@ -334,6 +349,56 @@ test("DELETE /api/voice/live/session settles elapsed live minutes and hides othe
     const cap = minutesLimiter.check(11, fakeNow);
     assert.equal(cap.allowed, true);
     assert.equal(cap.usedMs, 90_000);
+  } finally {
+    registry.clear();
+  }
+});
+
+test("Major 1: server expiry books capped maxDurationMs minutes and DELETE /api/voice/live/session never clobbers Realtime entries", async () => {
+  let fakeNow = 2_000_000;
+  const { deps, registry, minutesLimiter } = makeDeps({
+    now: () => fakeNow,
+    config: {
+      openaiApiKey: SECRET_API_KEY,
+      maxDurationMs: 25,
+    },
+  });
+  try {
+    // (a) Server expiry timer books elapsed minutes capped at maxDurationMs when client never calls DELETE
+    const created = await live.handleVoiceLiveSessionPost(
+      makePostReq({ threadId: "t1", sdp: AUDIO_ONLY_OFFER_SDP }),
+      deps,
+    );
+    assert.equal(created.status, 200);
+    fakeNow += 500; // Simulate clock advancing past maxDurationMs before expiry fires
+    await new Promise((r) => setTimeout(r, 45));
+    const capAfterExpiry = minutesLimiter.check(11, fakeNow);
+    assert.equal(capAfterExpiry.usedMs, 25, "expiry must book elapsed duration capped at maxDurationMs");
+
+    // (b) Register a Realtime call in the shared registry and verify DELETE /api/voice/live/session leaves it intact
+    registry.register({
+      callId: "rtc_live_keep_me",
+      remoteCallId: "rtc_live_keep_me",
+      userId: 11,
+      threadId: "t1",
+      mode: "live",
+      startedAt: fakeNow,
+      maxDurationMs: 60_000,
+      onExpire: () => {},
+    });
+
+    const delWithoutId = await live.handleVoiceLiveSessionDelete(makeDeleteReq(), deps);
+    assert.equal(delWithoutId.status, 200);
+    assert.deepEqual(await delWithoutId.json(), { ok: true, hungUp: false });
+    assert.ok(registry.get("rtc_live_keep_me"), "Realtime entry must remain intact when deleting GPT-Live without callId");
+
+    const delWithRealtimeId = await live.handleVoiceLiveSessionDelete(
+      makeDeleteReq({ body: { callId: "rtc_live_keep_me" } }),
+      deps,
+    );
+    assert.equal(delWithRealtimeId.status, 200);
+    assert.deepEqual(await delWithRealtimeId.json(), { ok: true, hungUp: false });
+    assert.ok(registry.get("rtc_live_keep_me"), "Realtime entry must remain intact when deleting GPT-Live with a Realtime callId");
   } finally {
     registry.clear();
   }

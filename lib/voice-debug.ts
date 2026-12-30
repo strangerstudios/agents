@@ -215,8 +215,11 @@ function nonNegNumber(raw: unknown): number {
 }
 
 /**
- * Compute USD spend and context-window gauge metrics for GPT-Live 1.2 from billed
- * audio-only, audio+video, and standby seconds plus `context_window.usage_ratio`.
+ * Compute USD spend and context-window gauge metrics for GPT-Live 1.2 from disjoint
+ * billed durations (`audioOnlySeconds`, `videoSeconds`, `standbySeconds`) plus
+ * `context_window.usage_ratio`. Callers must pass non-overlapping buckets (active
+ * audio-only seconds + active audio+video seconds + standby seconds) so standby time
+ * is never double-counted alongside total active `usage.seconds`.
  */
 export function estimateGptLiveUsage(params: {
   audioOnlySeconds?: number;

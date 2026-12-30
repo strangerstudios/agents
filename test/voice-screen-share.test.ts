@@ -67,16 +67,23 @@ test("isScreenShareSupported feature-detects getDisplayMedia safely", () => {
   );
 });
 
-test("buildScreenShareConstraints enforces bounded 720p video-only capture for 0.2 / 1 / 2 FPS", () => {
+test("buildScreenShareConstraints enforces bounded 720p single-window/tab hints for 0.2 / 1 / 2 FPS", () => {
   for (const fps of [0.2, 1, 2] as const) {
     const c = ss.buildScreenShareConstraints(fps);
     assert.equal(c.audio, false);
+    assert.equal(c.monitorTypeSurfaces, "exclude");
+    assert.equal(c.selfBrowserSurface, "exclude");
     assert.deepEqual(c.video, {
+      displaySurface: "window",
       frameRate: { ideal: fps, max: fps },
       width: { max: 1280 },
       height: { max: 720 },
     });
   }
+});
+
+test("preferH264OnTransceiver is shared between voice-screen-share and webrtc-realtime (no duplication)", () => {
+  assert.equal(ss.preferH264OnTransceiver, rtc.preferH264OnTransceiver);
 });
 
 test("preferH264OnTransceiver filters video/H264 codecs and degrades cleanly when unsupported", () => {

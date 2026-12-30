@@ -12,6 +12,28 @@ export const REALTIME_DATA_CHANNEL_LABEL = "oai-events";
 export const DEFAULT_ICE_GATHER_TIMEOUT_MS = 2_000;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 
+/** Prefer H.264 on a WebRTC video transceiver when the browser exposes codec capabilities. */
+export function preferH264OnTransceiver(
+  transceiver: Pick<RTCRtpTransceiver, "setCodecPreferences"> | null | undefined,
+  senderStatic: { getCapabilities?: (kind: string) => RTCRtpCapabilities | null } | undefined =
+    typeof RTCRtpSender !== "undefined" ? RTCRtpSender : undefined,
+): boolean {
+  if (!transceiver || typeof transceiver.setCodecPreferences !== "function") return false;
+  if (typeof senderStatic?.getCapabilities !== "function") return false;
+  try {
+    const caps = senderStatic.getCapabilities("video");
+    const codecs = caps?.codecs ?? [];
+    const h264 = codecs.filter(
+      (c) => typeof c.mimeType === "string" && c.mimeType.toLowerCase() === "video/h264",
+    );
+    if (h264.length === 0) return false;
+    transceiver.setCodecPreferences(h264);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export type RealtimeWebRtcState =
   | "connecting"
   | "connected"
@@ -179,21 +201,8 @@ export async function connectRealtimeWebRtc(
       videoTransceiver = pc.addTransceiver(opts.video.track ?? "video", {
         direction: "sendonly",
       });
-      if (opts.video.preferH264 !== false && typeof videoTransceiver.setCodecPreferences === "function") {
-        try {
-          const caps =
-            typeof RTCRtpSender !== "undefined" && typeof RTCRtpSender.getCapabilities === "function"
-              ? RTCRtpSender.getCapabilities("video")
-              : null;
-          const h264 = (caps?.codecs ?? []).filter(
-            (c) => typeof c.mimeType === "string" && c.mimeType.toLowerCase() === "video/h264",
-          );
-          if (h264.length > 0) {
-            videoTransceiver.setCodecPreferences(h264);
-          }
-        } catch {
-          // Ignore browsers that reject setCodecPreferences on video transceivers.
-        }
+      if (opts.video.preferH264 !== false) {
+        preferH264OnTransceiver(videoTransceiver);
       }
       videoSender = videoTransceiver.sender ?? null;
     }

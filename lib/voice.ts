@@ -380,9 +380,18 @@ export const ALLOWED_GEMINI_TTS_VOICES = [
   "Alnilam",
 ] as const;
 
-/** Documented GPT-Live 1.2 output voices (default "marin"). */
+/** Documented OpenAI GPT-Live 1.2 output voices (default "marin"), including shared OpenAI voices so user picks persist cleanly. */
 export const ALLOWED_GPT_LIVE_VOICES = [
   "marin",
+  "cedar",
+  "alloy",
+  "ash",
+  "ballad",
+  "coral",
+  "echo",
+  "sage",
+  "shimmer",
+  "verse",
   "gleam",
   "meridian",
   "pearl",

@@ -46,8 +46,19 @@ export const ALLOWED_GPT_LIVE_VOICE_SET = new Set<string>(ALLOWED_GPT_LIVE_VOICE
 
 const SAFE_CALL_ID_RE = /^[A-Za-z0-9_-]{4,160}$/;
 const MAX_THREAD_ID_CHARS = 128;
-const ALLOWED_SPEECH_EAGERNESS = new Set(["low", "medium", "high"] as const);
-export type GptLiveSpeechEagerness = "low" | "medium" | "high";
+
+// Marks ActiveRealtimeCall entries created by GPT-Live so DELETE /api/voice/live/session
+// never touches or drops Realtime entries without hanging them up on OpenAI.
+const globalGptLiveStore = globalThis as typeof globalThis & {
+  __fgVoiceGptLiveEntries?: WeakSet<ActiveRealtimeCall>;
+};
+
+function getGptLiveEntryTagSet(): WeakSet<ActiveRealtimeCall> {
+  if (!globalGptLiveStore.__fgVoiceGptLiveEntries) {
+    globalGptLiveStore.__fgVoiceGptLiveEntries = new WeakSet<ActiveRealtimeCall>();
+  }
+  return globalGptLiveStore.__fgVoiceGptLiveEntries;
+}
 
 export type LiveEngineSessionRequestInput = {
   threadId: string;
@@ -57,7 +68,6 @@ export type LiveEngineSessionRequestInput = {
   customStyleNote?: string;
   ambientMode?: boolean;
   ambientWakeWord?: string;
-  speechEagerness?: GptLiveSpeechEagerness;
 };
 
 export type VoiceLiveRouteDeps = {
@@ -134,13 +144,6 @@ export function validateLiveEngineSessionRequest(body: unknown): LiveEngineSessi
   const customStyleNote = sanitizeVoiceCustomStyleNote(obj.customStyleNote) || undefined;
   const ambientMode = typeof obj.ambientMode === "boolean" ? obj.ambientMode : undefined;
   const ambientWakeWord = sanitizeAmbientWakeWord(obj.ambientWakeWord);
-  let speechEagerness: GptLiveSpeechEagerness | undefined;
-  if (
-    typeof obj.speechEagerness === "string" &&
-    ALLOWED_SPEECH_EAGERNESS.has(obj.speechEagerness as GptLiveSpeechEagerness)
-  ) {
-    speechEagerness = obj.speechEagerness as GptLiveSpeechEagerness;
-  }
 
   return {
     threadId,
@@ -150,7 +153,6 @@ export function validateLiveEngineSessionRequest(body: unknown): LiveEngineSessi
     ...(customStyleNote ? { customStyleNote } : {}),
     ...(ambientMode !== undefined ? { ambientMode } : {}),
     ...(ambientWakeWord ? { ambientWakeWord } : {}),
-    ...(speechEagerness ? { speechEagerness } : {}),
   };
 }
 
@@ -214,7 +216,6 @@ export function buildGptLiveSessionPayload(opts: {
   liveModel?: string;
   liveVoice?: string;
   voiceOverride?: string | null;
-  speechEagerness?: GptLiveSpeechEagerness;
   liveContext?: LiveSessionContext;
 }): {
   payload: Record<string, unknown>;
@@ -239,7 +240,6 @@ export function buildGptLiveSessionPayload(opts: {
     delegation: {
       type: "client",
     },
-    ...(opts.speechEagerness ? { speech_eagerness: opts.speechEagerness } : {}),
   };
 
   return {
@@ -259,9 +259,14 @@ function recordEndedLiveCall(
   entry: ActiveRealtimeCall,
   limiter: VoiceLiveMinutesLimiter,
   nowMs: number,
+  maxDurationMs?: number,
 ): void {
   if (entry.mode !== "live") return;
-  const durationMs = Math.max(0, nowMs - entry.startedAt);
+  const elapsed = Math.max(0, nowMs - entry.startedAt);
+  const durationMs =
+    typeof maxDurationMs === "number" && maxDurationMs > 0
+      ? Math.min(elapsed, maxDurationMs)
+      : elapsed;
   if (durationMs > 0) {
     limiter.record(entry.userId, durationMs, nowMs);
   }
@@ -336,7 +341,6 @@ export async function handleVoiceLiveSessionPost(
       liveModel: deps.config.liveModel,
       liveVoice: deps.config.liveVoice,
       voiceOverride: input.voiceOverride,
-      speechEagerness: input.speechEagerness,
       liveContext,
     });
   } catch (err) {
@@ -446,8 +450,9 @@ export async function handleVoiceLiveSessionPost(
     }
   }
 
-  // Register with remoteCallId: null so expiry settles daily minutes without hitting the Realtime-only /hangup URL.
-  registry.register({
+  // Register with remoteCallId: null so expiry settles daily minutes (capped at maxDurationMs,
+  // enforced on the client timer) without hitting the Realtime-only /hangup URL.
+  const entry = registry.register({
     callId,
     remoteCallId: null,
     userId,
@@ -455,10 +460,11 @@ export async function handleVoiceLiveSessionPost(
     mode: "live",
     startedAt: callStartedAt,
     maxDurationMs,
-    onExpire: (entry) => {
-      recordEndedLiveCall(entry, liveMinutesLimiter, nowFn());
+    onExpire: (expired) => {
+      recordEndedLiveCall(expired, liveMinutesLimiter, nowFn(), maxDurationMs);
     },
   });
+  getGptLiveEntryTagSet().add(entry);
 
   const quota = {
     ...limiter.getQuota(userId, callStartedAt),
@@ -531,11 +537,13 @@ export async function handleVoiceLiveSessionDelete(
   const registry = deps.callRegistry ?? getSharedVoiceRealtimeRegistry();
   const liveMinutesLimiter =
     deps.liveMinutesLimiter ?? getSharedVoiceLiveMinutesLimiter(deps.config.liveDailyMinutes);
+  const gptLiveTags = getGptLiveEntryTagSet();
   const nowMs = (deps.now ?? Date.now)();
 
   if (requestedCallId) {
     const existing = registry.get(requestedCallId);
-    if (!existing || existing.userId !== session.userId) {
+    // Only remove entries created by GPT-Live so Realtime entries are never dropped without upstream hangup.
+    if (!existing || existing.userId !== session.userId || !gptLiveTags.has(existing)) {
       return jsonNoStore({ ok: true, hungUp: false });
     }
     registry.remove(requestedCallId);
@@ -543,9 +551,12 @@ export async function handleVoiceLiveSessionDelete(
     return jsonNoStore({ ok: true, hungUp: true });
   }
 
-  const active = registry.removeForUser(session.userId);
-  for (const entry of active) {
+  const activeGptLive = registry
+    .getByUser(session.userId)
+    .filter((entry) => gptLiveTags.has(entry));
+  for (const entry of activeGptLive) {
+    registry.remove(entry.callId);
     recordEndedLiveCall(entry, liveMinutesLimiter, nowMs);
   }
-  return jsonNoStore({ ok: true, hungUp: active.length > 0 });
+  return jsonNoStore({ ok: true, hungUp: activeGptLive.length > 0 });
 }

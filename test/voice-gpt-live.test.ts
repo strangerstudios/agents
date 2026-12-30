@@ -9,6 +9,7 @@ import type * as GptLiveModule from "../lib/voice-gpt-live";
 import type * as VoiceModule from "../lib/voice";
 import type * as VoiceDebugModule from "../lib/voice-debug";
 import type * as UseLiveVoiceModule from "../lib/use-live-voice";
+import type * as UseVoiceModeModule from "../lib/use-voice-mode";
 import type * as VoiceOrbDockModule from "../components/voice-orb-dock";
 import type { ConnectRealtimeWebRtcOptions, RealtimeWebRtcClient } from "../lib/webrtc-realtime";
 import type { ComposerVoice } from "../lib/use-voice-mode";
@@ -123,28 +124,46 @@ test("client append builders enforce schema, null delegation_id for unsolicited 
   });
   assert.equal(thinking.type, "session.thinking.append");
   assert.ok(String(thinking.content).length <= gl.GPT_LIVE_MAX_APPEND_CHARS);
+  assert.equal(gl.GPT_LIVE_MAX_APPEND_CHARS, 1_200);
   assert.ok(String(thinking.content).endsWith("…"));
+
+  // Minor 4: long commentary splits into sequential appends <= 1,200 chars preserving trailing outcome
+  const multiParagraph = `${"First finding details. ".repeat(120)}Final outcome: PR #63 is ready for review.`;
+  const events = gl.buildGptLiveCommentaryAppendEvents({
+    delegationId: "item_del_42",
+    content: multiParagraph,
+    eventIdPrefix: "chunk",
+  });
+  assert.ok(events.length >= 2 && events.length <= gl.GPT_LIVE_MAX_COMMENTARY_CHUNKS);
+  for (const ev of events) {
+    assert.equal(ev.type, "session.commentary.append");
+    assert.equal(ev.delegation_id, "item_del_42");
+    assert.ok(String(ev.content).length <= 1_200);
+  }
+  assert.match(String(events[events.length - 1].content), /Final outcome: PR #63 is ready for review\./);
 
   assert.deepEqual(gl.buildGptLiveCloseEvent(), { type: "session.close" });
 });
 
-test("GptLiveTranscriptBuffer rebuilds verbatim delegation requests from streaming transcript deltas", () => {
+test("Major 2: GptLiveTranscriptBuffer tracks char watermark so consecutive user delegations never re-submit text and empty returns null", () => {
   const buf = new gl.GptLiveTranscriptBuffer();
-  buf.appendDelta("user", "Run the ");
-  buf.appendDelta("user", "voice tests in ");
-  buf.appendDelta("user", "acme-app.");
-  buf.appendDelta("assistant", "Sure, running them now.");
+  buf.appendDelta("user", "Commit the changes", 1000, { startMs: 1000, endMs: 2000 });
+  assert.equal(buf.buildDelegationPrompt({ offsetMs: 2100 }), "Commit the changes");
 
-  const firstPrompt = buf.buildDelegationPrompt();
-  assert.equal(firstPrompt, "Run the voice tests in acme-app.");
+  // Advisor scenario: user continues talking with NO assistant turn in between -> D2 only gets the new slice!
+  buf.appendDelta("user", " and push to origin", 2500, { startMs: 2500, endMs: 3600 });
+  assert.equal(buf.buildDelegationPrompt({ offsetMs: 3700 }), "and push to origin");
+
+  // D3 with NO new user speech MUST return null (never fall back to already-delegated text!)
+  assert.equal(buf.buildDelegationPrompt({ offsetMs: 4200 }), null);
 
   // Subsequent turn with short referential confirmation pulls preceding assistant context
   buf.appendDelta("assistant", "Should I also open a PR against dev?");
   buf.appendDelta("user", "Yes, do that.");
-  const secondPrompt = buf.buildDelegationPrompt();
-  assert.ok(secondPrompt);
-  assert.match(secondPrompt, /^Yes, do that\./);
-  assert.match(secondPrompt, /Should I also open a PR against dev\?/);
+  const fourthPrompt = buf.buildDelegationPrompt();
+  assert.ok(fourthPrompt);
+  assert.match(fourthPrompt, /^Yes, do that\./);
+  assert.match(fourthPrompt, /Should I also open a PR against dev\?/);
 });
 
 test("GptLiveUsageTracker & estimateGptLiveUsage compute $0.05/min audio, $0.07/min audio+video, and context_window %", () => {
@@ -187,6 +206,17 @@ test("GptLiveUsageTracker & estimateGptLiveUsage compute $0.05/min audio, $0.07/
   assert.equal(step2.audioOnlySeconds, 60);
   assert.equal(step2.videoSeconds, 60);
   assert.equal(step2.contextWindowPct, 42);
+
+  // Minor 6: combined `seconds` + `standbySeconds` never double-counts standby at active rate
+  const standbyTracker = new gl.GptLiveUsageTracker("gpt-live-1.2");
+  const combined = standbyTracker.applyUpdate({
+    usage: { seconds: 120, standbySeconds: 60 },
+    contextUsageRatio: 0.1,
+    screenSharing: false,
+  });
+  assert.equal(combined.audioOnlySeconds, 60);
+  assert.equal(combined.standbySeconds, 60);
+  assert.equal(combined.costUsd, 0.07); // 1m active audio ($0.05) + 1m standby ($0.02)
 });
 
 test("parseVoicePrefs normalizes liveEngine and screenShareFps with backwards-compatible defaults", () => {
@@ -253,7 +283,9 @@ Object.defineProperty(globalThis, "navigator", { value: win.navigator, configura
 const React = await import("react");
 const { act } = await import("react");
 const { createRoot } = await import("react-dom/client");
+const { setFeatures } = await import("../lib/features-client" + ".ts");
 const { useLiveVoice } = (await import("../lib/use-live-voice" + ".ts")) as typeof UseLiveVoiceModule;
+const { useVoiceMode } = (await import("../lib/use-voice-mode" + ".ts")) as typeof UseVoiceModeModule;
 const { VoiceOrbDock } = (await import("../components/voice-orb-dock" + ".tsx")) as typeof VoiceOrbDockModule;
 
 after(() => {
@@ -702,6 +734,525 @@ test("VoiceOrbDock renders Live engine selector, Screen FPS options, Share Scree
       root.unmount();
     });
     container.remove();
+  }
+});
+
+test("Majors 1c, 2, 3 & Minors 1, 2, 5, 6: GPT-Live hook enforces maxDuration, offset_ms flush, Ambient wake gate, safe barge-in, graceful close, hasVideo check, in-flight guard, and FIFO delegations", async () => {
+  const bus = debug.createVoiceDebugBus();
+  const submittedPrompts: string[] = [];
+  const errors: Array<string | null> = [];
+  const captions: string[] = [];
+  const states: string[] = [];
+  let ambientWakeCalls = 0;
+  let ambientFollowUpActive = false;
+  const serverHasVideo = false;
+  let serverMaxDurationMs = 900_000;
+  let pickerCalls = 0;
+  let resolveSecondPicker: (() => void) | null = null;
+  let stoppedVideoTracks = 0;
+
+  const conns: Array<{
+    opts: ConnectRealtimeWebRtcOptions;
+    sent: Array<Record<string, unknown>>;
+    closed: boolean;
+  }> = [];
+
+  const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method || "GET";
+    if (method === "DELETE") return Response.json({ ok: true, hungUp: true });
+    if (url.includes("/api/voice/live/session")) {
+      return Response.json({
+        sdp: serverHasVideo ? "v=0\r\nm=audio 9\r\nm=video 9\r\n" : "v=0\r\nm=audio 9\r\n",
+        callId: `live_adv_${conns.length + 1}`,
+        sessionId: `live_adv_${conns.length + 1}`,
+        maxDurationMs: serverMaxDurationMs,
+        model: "gpt-live-1.2",
+        voice: "marin",
+        hasVideo: serverHasVideo,
+        quota: { usedSessions: 1, maxSessions: 200, usedLiveMinutes: 1, maxLiveMinutes: 120 },
+        isOrchestratorThread: false,
+      });
+    }
+    return Response.json({
+      sdp: "v=0\r\nm=audio 9\r\n",
+      callId: "rtc_adv_1",
+      maxDurationMs: 900_000,
+      model: "gpt-realtime-2.1-mini",
+      voice: "marin",
+      quota: { usedSessions: 1, maxSessions: 200 },
+    });
+  }) as typeof fetch;
+
+  const fakeConnectWebRtc = async (connOpts: ConnectRealtimeWebRtcOptions): Promise<RealtimeWebRtcClient> => {
+    const exchange = await connOpts.sdpExchange("v=0\r\nm=audio 9\r\nm=video 9\r\n", new AbortController().signal);
+    const rec = { opts: connOpts, sent: [] as Array<Record<string, unknown>>, closed: false };
+    conns.push(rec);
+    return {
+      send(ev) {
+        rec.sent.push(ev);
+        return true;
+      },
+      async setTrack() {},
+      async setVideoTrack() {
+        return serverHasVideo;
+      },
+      hasVideoTransceiver: () => serverHasVideo,
+      close() {
+        rec.closed = true;
+      },
+      getState: () => (rec.closed ? "closed" : "connected"),
+      callId: exchange.callId ?? null,
+      maxDurationMs: exchange.maxDurationMs ?? null,
+    };
+  };
+
+  const fakeMicStream = {
+    getAudioTracks: () => [{ kind: "audio", readyState: "live", enabled: true, stop() {} }],
+  } as unknown as MediaStream;
+  let controller: ReturnType<typeof useLiveVoice> | null = null;
+  const setCtrl = (c: ReturnType<typeof useLiveVoice>) => {
+    controller = c;
+  };
+  const voiceThreadIdRef = { current: "thread_adv" };
+  const inputAnalyserRef = { current: null };
+  const outputAnalyserRef = { current: null };
+
+  type AdvProps = {
+    ambientMode: boolean;
+    assistantMessages: Array<{ id: string; text: string }>;
+    isChatActive: boolean;
+    onCtrl: (c: ReturnType<typeof useLiveVoice>) => void;
+  };
+
+  function AdvHarness(props: AdvProps) {
+    const c = useLiveVoice({
+      activeThreadId: "thread_adv",
+      voiceThreadIdRef,
+      agentName: "Botley",
+      assistantMessages: props.assistantMessages,
+      isChatActive: props.isChatActive,
+      liveEngine: "gpt-live",
+      ambientMode: props.ambientMode,
+      ambientWakeWord: "Botley",
+      isAmbientFollowUpActive: () => ambientFollowUpActive,
+      onAmbientWake: () => {
+        ambientWakeCalls += 1;
+        ambientFollowUpActive = true;
+      },
+      earconsEnabled: false,
+      onSubmitMessage: (text) => {
+        submittedPrompts.push(text);
+      },
+      onStateChange: (s) => states.push(s),
+      onCaptionChange: (cap) => captions.push(cap),
+      onErrorChange: (err) => errors.push(err),
+      onHeardSpeechChange: () => {},
+      inputAnalyserRef,
+      outputAnalyserRef,
+      debugBus: bus,
+      fetchImpl: fakeFetch,
+      connectWebRtc: fakeConnectWebRtc,
+      gptLiveCloseFlushMs: 40,
+      gptLiveDelegationFlushMs: 25,
+      screenShareSupportedOverride: true,
+      startScreenShareImpl: async () => {
+        pickerCalls += 1;
+        if (pickerCalls === 1) {
+          await new Promise<void>((resolve) => {
+            resolveSecondPicker = resolve;
+          });
+        }
+        const track = {
+          kind: "video",
+          label: "Window",
+          readyState: "live",
+          stop() {
+            stoppedVideoTracks += 1;
+          },
+        } as unknown as MediaStreamTrack;
+        return {
+          ok: true,
+          session: {
+            stream: { getTracks: () => [track] } as unknown as MediaStream,
+            track,
+            label: "Window",
+            getFps: () => 1,
+            updateFps: async () => {},
+            stop() {
+              stoppedVideoTracks += 1;
+            },
+          },
+        };
+      },
+    });
+    React.useEffect(() => {
+      props.onCtrl(c);
+    });
+    return null;
+  }
+
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(AdvHarness, {
+          ambientMode: true,
+          assistantMessages: [],
+          isChatActive: false,
+          onCtrl: setCtrl,
+        }),
+      );
+    });
+
+    // Connect GPT-Live with serverHasVideo: false -> verify Minor 5 in-flight guard + declined video check
+    await act(async () => {
+      assert.equal(
+        await controller!.connect({ threadId: "thread_adv", stream: fakeMicStream, audioCtx: null }),
+        true,
+      );
+    });
+    const conn1 = conns[0];
+
+    // Double-click startScreenShare -> second call ignored while first picker is open
+    const p1 = controller!.startScreenShare();
+    const p2 = controller!.startScreenShare();
+    assert.equal(await p2, false, "in-flight guard must block second concurrent picker");
+    assert.equal(pickerCalls, 1);
+    await act(async () => {
+      resolveSecondPicker?.();
+      const shared = await p1;
+      assert.equal(shared, false, "declined remote video must not activate screen share");
+    });
+    assert.equal(controller!.screenSharing, false, "red Sharing pill must stay off when remote rejected video");
+    assert.ok(stoppedVideoTracks >= 1, "declined video track must be stopped immediately");
+    assert.ok(errors.some((e) => e && /declined video/i.test(e)));
+
+    // Major 3: Ambient mode blocks un-woken delegation chatter, allows wake-word & follow-up delegations
+    await act(async () => {
+      conn1.opts.onEvent?.({
+        type: "session.input_transcript.delta",
+        delta: "Did you see the game last night?",
+        start_ms: 100,
+        end_ms: 900,
+      });
+      conn1.opts.onEvent?.({
+        type: "session.delegation.created",
+        offset_ms: 910,
+        delegation: { id: "del_chatter", type: "delegation", target: "client" },
+      });
+    });
+    assert.deepEqual(submittedPrompts, [], "un-woken Ambient chatter must NEVER delegate to brain");
+    assert.ok(
+      conn1.sent.some((ev) => ev.type === "session.thinking.append" && ev.delegation_id === "del_chatter"),
+      "Ambient drop should send silent thinking note",
+    );
+
+    // Woken turn with wake word passes Ambient gate & opens follow-up window
+    await act(async () => {
+      conn1.opts.onEvent?.({
+        type: "session.input_transcript.delta",
+        delta: "Hey Botley, run the unit tests",
+        start_ms: 1500,
+        end_ms: 2100,
+      });
+      // offset_ms ahead of end_ms triggers short flush wait; trailing delta completes it
+      conn1.opts.onEvent?.({
+        type: "session.delegation.created",
+        offset_ms: 2400,
+        delegation: { id: "del_A", type: "delegation", target: "client" },
+      });
+      conn1.opts.onEvent?.({
+        type: "session.input_transcript.delta",
+        delta: " right now.",
+        start_ms: 2100,
+        end_ms: 2450,
+      });
+    });
+    assert.equal(ambientWakeCalls, 1);
+    assert.deepEqual(submittedPrompts, ["Hey Botley, run the unit tests right now."]);
+
+    // Major 2: Duplicate delegation with NO new user speech does not re-submit; asks user to repeat
+    await act(async () => {
+      conn1.opts.onEvent?.({
+        type: "session.delegation.created",
+        offset_ms: 2600,
+        delegation: { id: "del_empty", type: "delegation", target: "client" },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    assert.equal(submittedPrompts.length, 1, "empty delegation must never re-submit previous turn");
+    assert.ok(
+      conn1.sent.some(
+        (ev) => ev.type === "session.commentary.append" && ev.delegation_id === "del_empty" && /repeat/i.test(String(ev.content)),
+      ),
+    );
+
+    // Minor 6: Second delegation in follow-up window queues behind del_A in FIFO order
+    await act(async () => {
+      conn1.opts.onEvent?.({
+        type: "session.input_transcript.delta",
+        delta: "Also check lint.",
+        start_ms: 3000,
+        end_ms: 3500,
+      });
+      conn1.opts.onEvent?.({
+        type: "session.delegation.created",
+        offset_ms: 3520,
+        delegation: { id: "del_B", type: "delegation", target: "client" },
+      });
+    });
+    assert.deepEqual(submittedPrompts, [
+      "Hey Botley, run the unit tests right now.",
+      "Also check lint.",
+    ]);
+
+    // First brain reply delivers del_A; second delivers del_B
+    await act(async () => {
+      root.render(
+        React.createElement(AdvHarness, {
+          ambientMode: true,
+          assistantMessages: [{ id: "r1", text: "Unit tests passed." }],
+          isChatActive: false,
+          onCtrl: setCtrl,
+        }),
+      );
+    });
+    await act(async () => {
+      root.render(
+        React.createElement(AdvHarness, {
+          ambientMode: true,
+          assistantMessages: [
+            { id: "r1", text: "Unit tests passed." },
+            { id: "r2", text: "Lint is clean." },
+          ],
+          isChatActive: false,
+          onCtrl: setCtrl,
+        }),
+      );
+    });
+    assert.ok(conn1.sent.some((ev) => ev.type === "session.commentary.append" && ev.delegation_id === "del_A"));
+    assert.ok(conn1.sent.some((ev) => ev.type === "session.commentary.append" && ev.delegation_id === "del_B"));
+
+    // Minor 1: GPT-Live barge-in sends ZERO Realtime-only cancel/clear events
+    const sentBeforeBarge = conn1.sent.length;
+    await act(async () => {
+      controller!.bargeIn();
+    });
+    assert.equal(conn1.sent.length, sentBeforeBarge, "GPT-Live bargeIn must not send Realtime buffer clear/cancel events");
+    assert.equal(states[states.length - 1], "listening");
+
+    // Minor 2: Graceful close sends session.close and waits for session.closed before closing pc
+    await act(async () => {
+      controller!.disconnect();
+    });
+    assert.ok(conn1.sent.some((ev) => ev.type === "session.close"));
+    assert.equal(conn1.closed, false, "client should wait briefly for session.closed flush");
+    await act(async () => {
+      conn1.opts.onEvent?.({ type: "session.closed", reason: "close_requested" });
+    });
+    assert.equal(conn1.closed, true, "client must close immediately once session.closed arrives");
+
+    // Major 1c: Client maxDurationMs timer enforces session ceiling and disconnects automatically
+    serverMaxDurationMs = 30;
+    await act(async () => {
+      assert.equal(
+        await controller!.connect({ threadId: "thread_adv", stream: fakeMicStream, audioCtx: null }),
+        true,
+      );
+    });
+    const conn2 = conns[1];
+    assert.equal(controller!.connected, true);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 85));
+    });
+    assert.equal(controller!.connected, false, "client maxDurationMs timer must disconnect GPT-Live session");
+    assert.ok(conn2.sent.some((ev) => ev.type === "session.close"));
+    assert.ok(captions.some((c) => /max session duration/i.test(c)));
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  }
+});
+
+test("Minor 3: selecting GPT-Live 1.2 in prefs while already upgraded via Share Screen does not reconnect or drop screen share", async () => {
+  const prevAudioCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+  const prevWinAudioCtx = (win as unknown as { AudioContext?: unknown }).AudioContext;
+  const prevMediaRecorder = (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+  const prevWinMediaRecorder = (win as unknown as { MediaRecorder?: unknown }).MediaRecorder;
+  const prevFetch = globalThis.fetch;
+  const prevMediaDevices = win.navigator.mediaDevices;
+
+  class MiniAudioContext {
+    state: "running" | "closed" = "running";
+    destination = {};
+    createAnalyser() {
+      return { fftSize: 512, smoothingTimeConstant: 0.6, getByteTimeDomainData(b: Uint8Array) { b.fill(128); }, connect() {}, disconnect() {} };
+    }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+    createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
+    async resume() { this.state = "running"; }
+    async close() { this.state = "closed"; }
+  }
+  class MiniMediaRecorder {
+    static isTypeSupported() { return true; }
+    state = "inactive";
+    start() { this.state = "recording"; }
+    stop() { this.state = "inactive"; }
+  }
+
+  let connectCalls = 0;
+  let shareStopped = false;
+  const fakeMicTrack = { kind: "audio", readyState: "live", enabled: true, stop() {} };
+  const fakeMicStream = {
+    getAudioTracks: () => [fakeMicTrack],
+    getTracks: () => [fakeMicTrack],
+  } as unknown as MediaStream;
+  const fakeScreenTrack = {
+    kind: "video",
+    label: "Editor Window",
+    readyState: "live",
+    addEventListener() {},
+    removeEventListener() {},
+    stop() {
+      shareStopped = true;
+    },
+  } as unknown as MediaStreamTrack;
+  const fakeScreenStream = {
+    getVideoTracks: () => [fakeScreenTrack],
+    getTracks: () => [fakeScreenTrack],
+  } as unknown as MediaStream;
+
+  setFeatures([
+    { id: "chat.voice", label: "Voice mode", stage: "beta", default: false, enabled: true, override: true },
+  ]);
+  (globalThis as { AudioContext?: unknown }).AudioContext = MiniAudioContext;
+  (win as unknown as { AudioContext?: unknown }).AudioContext = MiniAudioContext;
+  (globalThis as { MediaRecorder?: unknown }).MediaRecorder = MiniMediaRecorder;
+  (win as unknown as { MediaRecorder?: unknown }).MediaRecorder = MiniMediaRecorder;
+  Object.defineProperty(win.navigator, "mediaDevices", {
+    configurable: true,
+    value: {
+      getUserMedia: async () => fakeMicStream,
+      getDisplayMedia: async () => fakeScreenStream,
+    },
+  });
+  win.localStorage.setItem(
+    voice.VOICE_PREFS_STORAGE_KEY,
+    JSON.stringify({ ...voice.DEFAULT_VOICE_PREFS, mode: "live", liveEngine: "realtime" }),
+  );
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === "DELETE") return Response.json({ ok: true, hungUp: true });
+    if (url.includes("/api/voice/live/session")) {
+      return Response.json({
+        sdp: "v=0\r\nm=audio 9\r\nm=video 9\r\n",
+        callId: "live_m3",
+        sessionId: "live_m3",
+        maxDurationMs: 900_000,
+        model: "gpt-live-1.2",
+        voice: "marin",
+        hasVideo: true,
+        quota: { usedSessions: 1, maxSessions: 200 },
+      });
+    }
+    return Response.json({
+      sdp: "v=0\r\nm=audio 9\r\n",
+      callId: "rtc_m3",
+      maxDurationMs: 900_000,
+      model: "gpt-realtime-2.1-mini",
+      voice: "marin",
+      quota: { usedSessions: 1, maxSessions: 200 },
+    });
+  }) as typeof fetch;
+
+  let latestVoice: ComposerVoice | null = null;
+  const onVoice = (v: ComposerVoice) => {
+    latestVoice = v;
+  };
+
+  function ModeHarness({ report }: { report: (v: ComposerVoice) => void }) {
+    const v = useVoiceMode({
+      enabled: true,
+      activeThreadId: "t_m3",
+      agentName: "Botley",
+      assistantMessages: [],
+      isChatActive: false,
+      onSubmitMessage: () => {},
+      liveConnectWebRtc: async (connOpts) => {
+        connectCalls += 1;
+        const ex = await connOpts.sdpExchange("v=0\r\nm=audio 9\r\nm=video 9\r\n", new AbortController().signal);
+        return {
+          send: () => true,
+          setTrack: async () => {},
+          setVideoTrack: async () => true,
+          hasVideoTransceiver: () => Boolean(connOpts.video?.enabled),
+          close: () => {},
+          getState: () => "connected",
+          callId: ex.callId ?? null,
+          maxDurationMs: ex.maxDurationMs ?? null,
+        };
+      },
+    });
+    React.useEffect(() => {
+      report(v);
+    });
+    return null;
+  }
+
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(ModeHarness, { report: onVoice }));
+    });
+    await act(async () => {
+      await latestVoice!.start();
+    });
+    assert.equal(connectCalls, 1);
+    assert.equal(latestVoice!.liveEngine, "realtime");
+    assert.equal(latestVoice!.prefs.liveEngine, "realtime");
+
+    // Clicking Share Screen upgrades the active session to GPT-Live 1.2 without mutating prefs.liveEngine
+    await act(async () => {
+      await latestVoice!.toggleScreenShare?.();
+    });
+    assert.equal(connectCalls, 2);
+    assert.equal(latestVoice!.liveEngine, "gpt-live");
+    assert.equal(latestVoice!.screenSharing, true);
+    assert.equal(latestVoice!.prefs.liveEngine, "realtime");
+
+    // Selecting "GPT-Live 1.2" in prefs must persist pref WITHOUT reconnecting or stopping the active screen share!
+    await act(async () => {
+      latestVoice!.updatePrefs({ liveEngine: "gpt-live" });
+    });
+    assert.equal(connectCalls, 2, "must not reconnect when activeLiveEngine is already gpt-live");
+    assert.equal(latestVoice!.screenSharing, true, "active screen share must stay alive");
+    assert.equal(shareStopped, false, "video track must not be stopped");
+    assert.equal(latestVoice!.prefs.liveEngine, "gpt-live");
+
+    await act(async () => {
+      latestVoice!.stop();
+    });
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    win.localStorage.removeItem(voice.VOICE_PREFS_STORAGE_KEY);
+    (globalThis as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+    (win as unknown as { AudioContext?: unknown }).AudioContext = prevWinAudioCtx;
+    (globalThis as { MediaRecorder?: unknown }).MediaRecorder = prevMediaRecorder;
+    (win as unknown as { MediaRecorder?: unknown }).MediaRecorder = prevWinMediaRecorder;
+    globalThis.fetch = prevFetch;
+    Object.defineProperty(win.navigator, "mediaDevices", { configurable: true, value: prevMediaDevices });
   }
 });
 
