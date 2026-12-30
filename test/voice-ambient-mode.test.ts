@@ -6,6 +6,7 @@ import { register } from "node:module";
 import { JSDOM } from "jsdom";
 import type { ComposerVoice } from "../lib/use-voice-mode";
 import type { VoiceAssistantMessage, VoiceBlockedState } from "../lib/voice";
+import type * as VoiceClockModule from "./fixtures/voice-clock";
 
 register("./fixtures/tsx-loader.mjs", import.meta.url);
 
@@ -169,6 +170,9 @@ const { setFeatures } = await import("../lib/features-client" + ".ts");
 const voice = await import("../lib/voice" + ".ts");
 const { useVoiceMode } = await import("../lib/use-voice-mode" + ".ts");
 const { VoiceOrbDock } = await import("../components/voice-orb-dock" + ".tsx");
+const { enableVoiceClock, advanceClock, flushVoiceTicks } = (await import(
+  "./fixtures/voice-clock" + ".ts"
+)) as typeof VoiceClockModule;
 
 setFeatures([
   { id: "chat.voice", label: "Voice mode", stage: "beta", default: false, enabled: true, override: true },
@@ -180,11 +184,7 @@ after(() => {
 });
 
 async function flushTicks(count = 5) {
-  for (let i = 0; i < count; i++) {
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 0));
-    });
-  }
+  await flushVoiceTicks(act, count);
 }
 
 type HarnessProps = {
@@ -479,7 +479,8 @@ test("Ambient OFF parity: Dictate submits unaddressed speech verbatim and Live c
 
 // ─── 3. Ambient Dictate: Per-slot wake gating, turn latch across chunk split, bare wake, follow-up expiry, unsolicited wake guard ───
 
-test("Ambient Dictate: drops unaddressed chatter silently, latches multi-chunk turns (even out-of-order), opens/expires follow-up on bare wake, and ignores unsolicited wakes for follow-up", async () => {
+test("Ambient Dictate: drops unaddressed chatter silently, latches multi-chunk turns (even out-of-order), opens/expires follow-up on bare wake, and ignores unsolicited wakes for follow-up", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
     mode: "dictate",
@@ -569,7 +570,7 @@ test("Ambient Dictate: drops unaddressed chatter silently, latches multi-chunk t
     await act(async () => { latestVoice.resumeRamble(); });
     // Speak loudly for >260ms so heardSpeech becomes true, then pauseRamble to capture chunk 1 as background draft slot
     fakeMicByteValue = 210;
-    await act(async () => { await new Promise((r) => setTimeout(r, 340)); });
+    await advanceClock(t, act, 340);
     fakeMicByteValue = 128;
     await act(async () => { latestVoice.pauseRamble(); });
     await act(async () => { latestVoice.resumeRamble(); });
@@ -590,7 +591,7 @@ test("Ambient Dictate: drops unaddressed chatter silently, latches multi-chunk t
     assert.ok(latestVoice.ambientFollowUpRemainingSec > 0);
 
     // Wait for follow-up window (140ms) to expire back to Standby
-    await act(async () => { await new Promise((r) => setTimeout(r, 220)); });
+    await advanceClock(t, act, 220);
     await flushTicks(3);
     assert.equal(latestVoice.ambientStandby, true, "follow-up window must auto-expire back to Standby");
     assert.equal(latestVoice.ambientFollowUpRemainingSec, 0);
@@ -616,7 +617,7 @@ test("Ambient Dictate: drops unaddressed chatter silently, latches multi-chunk t
     await renderProps({ isChatActive: true, assistantMessages: [{ id: "m1", text: "Redis looks healthy." }] });
     await renderProps({ isChatActive: false, assistantMessages: [{ id: "m1", text: "Redis looks healthy." }, { id: "m2", text: "Latest deploy is green." }] });
     await flushTicks(8);
-    await act(async () => { await new Promise((r) => setTimeout(r, 220)); });
+    await advanceClock(t, act, 220);
     await flushTicks(3);
     assert.equal(latestVoice.ambientStandby, true);
 
@@ -649,12 +650,14 @@ test("Ambient Dictate: drops unaddressed chatter silently, latches multi-chunk t
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
 // ─── 4. Universal Live Idle Timer Bug Fix (Ambient OFF) ───
 
-test("Live idle timer bug fix (Ambient OFF): speech_started, junk, and filler NEVER reset idle timer, while accepted turns do", async () => {
+test("Live idle timer bug fix (Ambient OFF): speech_started, junk, and filler NEVER reset idle timer, while accepted turns do", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
     mode: "live",
@@ -726,7 +729,7 @@ test("Live idle timer bug fix (Ambient OFF): speech_started, junk, and filler NE
     assert.equal(latestVoice.liveConnected, true);
 
     // At 70ms, emit speech_started + junk + filler -> MUST NOT reset the 160ms idle timer!
-    await act(async () => { await new Promise((r) => setTimeout(r, 70)); });
+    await advanceClock(t, act, 70);
     await act(async () => {
       activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "i_junk" });
       activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
@@ -747,7 +750,7 @@ test("Live idle timer bug fix (Ambient OFF): speech_started, junk, and filler NE
     });
 
     // Wait another 120ms (total ~190ms > 160ms) -> MUST have hung up because noise never reset timer!
-    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    await advanceClock(t, act, 120);
     await flushTicks(3);
     assert.equal(latestVoice.liveConnected, false, "noise/junk/filler must never keep Live call alive");
     assert.equal(latestVoice.liveSuspended, true);
@@ -758,7 +761,7 @@ test("Live idle timer bug fix (Ambient OFF): speech_started, junk, and filler NE
     await act(async () => { await latestVoice.reconnectLive(); });
     await flushTicks(4);
     assert.equal(latestVoice.liveConnected, true);
-    await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+    await advanceClock(t, act, 90);
     await act(async () => {
       activeClient.emitEvent({
         type: "conversation.item.input_audio_transcription.completed",
@@ -768,18 +771,20 @@ test("Live idle timer bug fix (Ambient OFF): speech_started, junk, and filler NE
       });
     });
     // 100ms after the accepted turn (total 190ms > 160ms from connect, <160ms since accepted turn) -> STILL connected!
-    await act(async () => { await new Promise((r) => setTimeout(r, 100)); });
+    await advanceClock(t, act, 100);
     assert.equal(latestVoice.liveConnected, true, "real accepted turn must reset the idle timer");
   } finally {
     win.localStorage.clear();
     await act(async () => { latestVoice?.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
 // ─── 5. Ambient Live Standby -> Wake-Reconnect (command + bare wake) + 75s Idle Sleep + 429 Recovery ───
 
-test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input_text + response.create, handles bare wake, sleeps after idle, and recovers from HTTP 429", async () => {
+test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input_text + response.create, handles bare wake, sleeps after idle, and recovers from HTTP 429", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
     mode: "live",
@@ -910,7 +915,7 @@ test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input
     });
 
     // Wait for 90ms follow-up window to expire while Live is still connected (<180ms idle)
-    await act(async () => { await new Promise((r) => setTimeout(r, 110)); });
+    await advanceClock(t, act, 110);
     await flushTicks(2);
     assert.equal(latestVoice.liveConnected, true);
     assert.equal(latestVoice.ambientStandby, true);
@@ -945,7 +950,7 @@ test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input
     await act(async () => {
       activeClient.emitEvent({ type: "response.done", response: { id: "r2" } });
     });
-    await act(async () => { await new Promise((r) => setTimeout(r, 110)); });
+    await advanceClock(t, act, 110);
     await act(async () => {
       activeClient.emitEvent({
         type: "conversation.item.input_audio_transcription.completed",
@@ -954,7 +959,7 @@ test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input
         logprobs: [{ logprob: -0.05 }],
       });
     });
-    await act(async () => { await new Promise((r) => setTimeout(r, 110)); });
+    await advanceClock(t, act, 110);
     await flushTicks(4);
     assert.equal(latestVoice.liveConnected, false, "Ambient Live must disconnect after idle timeout");
     assert.equal(latestVoice.ambientStandby, true, "Ambient Live must return to local Ambient Standby");
@@ -972,7 +977,7 @@ test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input
     assert.equal(activeClient.sent.some((e) => e.type === "response.create"), false);
 
     // Wait for idle sleep again, then verify HTTP 429 recovery!
-    await act(async () => { await new Promise((r) => setTimeout(r, 230)); });
+    await advanceClock(t, act, 230);
     await flushTicks(4);
     assert.equal(latestVoice.liveConnected, false);
     assert.equal(latestVoice.ambientStandby, true);
@@ -989,12 +994,14 @@ test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input
     win.localStorage.clear();
     await act(async () => { latestVoice?.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
 // ─── 6. Loudness Barge-In Suppressed in Ambient Mode (Dictate + Live) ───
 
-test("Loudness barge-in suppressed when Ambient is ON (Dictate + Live), while Stop button & addressed Live transcript barge-in still work", async () => {
+test("Loudness barge-in suppressed when Ambient is ON (Dictate + Live), while Stop button & addressed Live transcript barge-in still work", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
     mode: "dictate",
@@ -1077,7 +1084,7 @@ test("Loudness barge-in suppressed when Ambient is ON (Dictate + Live), while St
 
     // Blast loud gaming noise RMS for 650ms -> MUST NOT trigger Dictate loudness barge-in!
     fakeMicByteValue = 235;
-    await act(async () => { await new Promise((r) => setTimeout(r, 650)); });
+    await advanceClock(t, act, 650);
     fakeMicByteValue = 128;
     assert.equal(latestVoice.state, "speaking", "Ambient Dictate must suppress local RMS loudness barge-in");
     assert.equal(activePlaybacks[0].stopped, false);
@@ -1106,7 +1113,7 @@ test("Loudness barge-in suppressed when Ambient is ON (Dictate + Live), while St
     await act(async () => {
       activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "item_combat_noise" });
     });
-    await act(async () => { await new Promise((r) => setTimeout(r, 450)); });
+    await advanceClock(t, act, 450);
     fakeMicByteValue = 128;
     assert.equal(activeClient.sent.some((e) => e.type === "response.cancel"), false, "Ambient Live must suppress RMS loudness barge-in");
 
@@ -1128,6 +1135,7 @@ test("Loudness barge-in suppressed when Ambient is ON (Dictate + Live), while St
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -1293,7 +1301,8 @@ test("Ambient precedence (muted, manual, pausedAway), custom wake word on short 
 
 // ─── 8. Advisor R1 M1: Dictate follow-up mid-turn cutoff (reservedAtMs + latch on follow-up) ───
 
-test("Advisor R1 M1: Dictate multi-chunk turn started inside follow-up window keeps ALL chunks even after window expires mid-sentence", async () => {
+test("Advisor R1 M1: Dictate multi-chunk turn started inside follow-up window keeps ALL chunks even after window expires mid-sentence", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
     mode: "dictate",
@@ -1345,13 +1354,13 @@ test("Advisor R1 M1: Dictate multi-chunk turn started inside follow-up window ke
 
     // Start speaking inside window (t ~ 0..340ms < 550ms) and pauseRamble to reserve Chunk 1 while inside window!
     fakeMicByteValue = 215;
-    await act(async () => { await new Promise((r) => setTimeout(r, 340)); });
+    await advanceClock(t, act, 340);
     fakeMicByteValue = 128;
     await act(async () => { latestVoice.pauseRamble(); });
     await act(async () => { latestVoice.resumeRamble(); });
 
     // Wait past the 550ms follow-up window expiry (total ~640ms > 550ms) BEFORE Chunk 1 finishes and BEFORE Chunk 2 commits!
-    await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
+    await advanceClock(t, act, 300);
     await flushTicks(2);
     assert.equal(latestVoice.ambientFollowUpRemainingSec, 0, "follow-up window must have expired mid-turn");
 
@@ -1371,6 +1380,7 @@ test("Advisor R1 M1: Dictate multi-chunk turn started inside follow-up window ke
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -1508,7 +1518,8 @@ test("Advisor R1 M2: Live standby does not split on chunkPauseMs and forwards sp
 
 // ─── 10. Advisor R1 M3 + m2 + m6: Live standby pending updates preserved & delivered on wake, m2 active-reply stop + brain reply refresh, m6 mid-connect pausedAway gate ───
 
-test("Advisor R1 M3, m2, m6: updates arriving during Live Standby are counted, chimed once, and injected on wake; stop works over long replies; pausedAway mid-connect gates immediately", async () => {
+test("Advisor R1 M3, m2, m6: updates arriving during Live Standby are counted, chimed once, and injected on wake; stop works over long replies; pausedAway mid-connect gates immediately", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
     mode: "live",
@@ -1631,7 +1642,7 @@ test("Advisor R1 M3, m2, m6: updates arriving during Live Standby are counted, c
     await act(async () => {
       activeClient.emitEvent({ type: "response.done", response: { id: "r_bg" } });
     });
-    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    await advanceClock(t, act, 120);
     await flushTicks(2);
     assert.equal(latestVoice.ambientStandby, true, "follow-up expired before long reply");
 
@@ -1669,7 +1680,7 @@ test("Advisor R1 M3, m2, m6: updates arriving during Live Standby are counted, c
       activeClient.emitEvent({ type: "response.done", response: { id: "r_tool_out" } });
     });
     // Wait past 90ms follow-up window so it expires while brain is working
-    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    await advanceClock(t, act, 120);
     await flushTicks(2);
     assert.equal(latestVoice.ambientStandby, true);
 
@@ -1721,10 +1732,12 @@ test("Advisor R1 M3, m2, m6: updates arriving during Live Standby are counted, c
     win.localStorage.clear();
     await act(async () => { latestVoice?.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
-test("Ambient mode scopes non-matching wake prompt to standby checks, rejects prompt echoes, and emits standby_error on non-abort failures", async () => {
+test("Ambient mode scopes non-matching wake prompt to standby checks, rejects prompt echoes, and emits standby_error on non-abort failures", async (t) => {
+  const resetClock = enableVoiceClock(t);
   fakeMicTrack.enabled = true;
   fakeMicByteValue = 128;
   activeRecorders.length = 0;
@@ -1794,7 +1807,7 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
     const rec1 = activeRecorders[activeRecorders.length - 1];
     assert.ok(rec1, "expected standby MediaRecorder");
     fakeMicByteValue = 180;
-    await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+    await advanceClock(t, act, 90);
     fakeMicByteValue = 128;
     await act(async () => { rec1.stop(); });
     await flushTicks(6);
@@ -1809,7 +1822,7 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
     const recEcho = activeRecorders[activeRecorders.length - 1];
     assert.ok(recEcho, "expected echo standby MediaRecorder");
     fakeMicByteValue = 180;
-    await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+    await advanceClock(t, act, 90);
     fakeMicByteValue = 128;
     await act(async () => { recEcho.stop(); });
     await flushTicks(6);
@@ -1823,7 +1836,7 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
     const rec2 = activeRecorders[activeRecorders.length - 1];
     assert.ok(rec2, "expected second standby MediaRecorder");
     fakeMicByteValue = 180;
-    await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+    await advanceClock(t, act, 90);
     fakeMicByteValue = 128;
     await act(async () => { rec2.stop(); });
     await flushTicks(6);
@@ -1839,7 +1852,7 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
     const rec3 = activeRecorders[activeRecorders.length - 1];
     assert.ok(rec3, "expected third standby MediaRecorder");
     fakeMicByteValue = 180;
-    await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+    await advanceClock(t, act, 90);
     fakeMicByteValue = 128;
     await act(async () => { rec3.stop(); });
     await flushTicks(6);
@@ -1880,7 +1893,7 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
     const idxLatchFirst = capturedPrompts.length;
     // Speak >260ms so heardSpeech becomes true, then pauseRamble to capture chunk 1 as background draft slot
     fakeMicByteValue = 210;
-    await act(async () => { await new Promise((r) => setTimeout(r, 340)); });
+    await advanceClock(t, act, 340);
     fakeMicByteValue = 128;
     await act(async () => { latestVoice.pauseRamble(); });
     await flushTicks(6);
@@ -1923,12 +1936,14 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
     win.localStorage.clear();
     await act(async () => { latestVoice?.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
 // ─── Ambient Dictate wake word while a turn is in flight (thinking / speaking) ───
 
-test("Ambient Dictate: wake word while thinking or speaking is captured and sent as a steer; chatter is ignored; dock is honest", async () => {
+test("Ambient Dictate: wake word while thinking or speaking is captured and sent as a steer; chatter is ignored; dock is honest", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
     mode: "dictate",
@@ -1989,9 +2004,9 @@ test("Ambient Dictate: wake word while thinking or speaking is captured and sent
   // Loud speech then enough silence for the quick cadence (1400ms) to end the utterance.
   const speak = async () => {
     fakeMicByteValue = 215;
-    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    await advanceClock(t, act, 420);
     fakeMicByteValue = 128;
-    await act(async () => { await new Promise((r) => setTimeout(r, 1650)); });
+    await advanceClock(t, act, 1650);
     await flushTicks(6);
   };
 
@@ -2051,7 +2066,7 @@ test("Ambient Dictate: wake word while thinking or speaking is captured and sent
     assert.equal(activePlaybacks.length > 0, true);
     const countBeforeEcho = submitted.length;
     // Playback is still running well past the echo window; the playing chunk must still count as an echo source.
-    await act(async () => { await new Promise((r) => setTimeout(r, 500)); });
+    await advanceClock(t, act, 500);
     transcribeQueue.push("Flint, Redis restarted and the disk check is running");
     await speak();
     assert.equal(submitted.length, countBeforeEcho, "the agent's own TTS echo must never steer");
@@ -2111,6 +2126,7 @@ test("Ambient Dictate: wake word while thinking or speaking is captured and sent
     win.localStorage.clear();
     await act(async () => { latestVoice?.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -2154,7 +2170,8 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-test("Ambient wake watch races: a used follow-up window needs the wake word again, and an overlapping steer queues behind the in-flight one", async () => {
+test("Ambient wake watch races: a used follow-up window needs the wake word again, and an overlapping steer queues behind the in-flight one", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
     mode: "dictate",
@@ -2193,9 +2210,9 @@ test("Ambient wake watch races: a used follow-up window needs the wake word agai
   };
   const speak = async () => {
     fakeMicByteValue = 215;
-    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    await advanceClock(t, act, 420);
     fakeMicByteValue = 128;
-    await act(async () => { await new Promise((r) => setTimeout(r, 1650)); });
+    await advanceClock(t, act, 1650);
     await flushTicks(4);
   };
 
@@ -2251,7 +2268,7 @@ test("Ambient wake watch races: a used follow-up window needs the wake word agai
     assert.equal(submitted.includes("and page the on-call"), false, "second steer waits while the first submit is in flight");
     submitGate = null;
     await act(async () => { gate.resolve(); });
-    await act(async () => { await new Promise((r) => setTimeout(r, 250)); });
+    await advanceClock(t, act, 250);
     await flushTicks(6);
     assert.deepEqual(submitted.slice(-2), ["pause the deploy", "and page the on-call"], "queued steer is sent after the in-flight one");
 
@@ -2270,6 +2287,7 @@ test("Ambient wake watch races: a used follow-up window needs the wake word agai
     win.localStorage.clear();
     await act(async () => { latestVoice?.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -2299,7 +2317,8 @@ function installAmbientMockWorklet() {
   };
 }
 
-test("Ambient wake watch on the AudioWorklet path: steers from the ring buffer, re-pauses a worklet it unpaused, and hands capture back to the listener", async () => {
+test("Ambient wake watch on the AudioWorklet path: steers from the ring buffer, re-pauses a worklet it unpaused, and hands capture back to the listener", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
     mode: "dictate",
@@ -2351,10 +2370,10 @@ test("Ambient wake watch on the AudioWorklet path: steers from the ring buffer, 
   const speak = async () => {
     fakeMicByteValue = 215;
     mock.pushPcm(sine(420, 0.35));
-    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    await advanceClock(t, act, 420);
     fakeMicByteValue = 128;
     mock.pushPcm(new Float32Array(Math.round(48_000 * 0.2)));
-    await act(async () => { await new Promise((r) => setTimeout(r, 1650)); });
+    await advanceClock(t, act, 1650);
     await flushTicks(4);
   };
 
@@ -2416,10 +2435,12 @@ test("Ambient wake watch on the AudioWorklet path: steers from the ring buffer, 
     win.localStorage.clear();
     await act(async () => { latestVoice?.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
-test("Ambient wake watch: a steer still queued at the deadline is dropped with a toast and the error earcon", async () => {
+test("Ambient wake watch: a steer still queued at the deadline is dropped with a toast and the error earcon", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
     mode: "dictate",
@@ -2455,9 +2476,9 @@ test("Ambient wake watch: a steer still queued at the deadline is dropped with a
   };
   const speak = async () => {
     fakeMicByteValue = 215;
-    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    await advanceClock(t, act, 420);
     fakeMicByteValue = 128;
-    await act(async () => { await new Promise((r) => setTimeout(r, 1650)); });
+    await advanceClock(t, act, 1650);
     await flushTicks(4);
   };
 
@@ -2487,7 +2508,7 @@ test("Ambient wake watch: a steer still queued at the deadline is dropped with a
     await flushTicks(2);
     const earconsBefore = earconStartCount;
     assert.equal(latestVoice.voiceToast ?? null, null);
-    await act(async () => { await new Promise((r) => setTimeout(r, 650)); });
+    await advanceClock(t, act, 650);
     await flushTicks(4);
     assert.ok(latestVoice.voiceToast?.includes("Didn't send that steer"), "give-up must show a toast");
     assert.ok(earconStartCount > earconsBefore, "give-up must play the error earcon");
@@ -2496,7 +2517,7 @@ test("Ambient wake watch: a steer still queued at the deadline is dropped with a
     // Releasing A afterwards never sends the stale steer.
     submitGate = null;
     await act(async () => { gate.resolve(); });
-    await act(async () => { await new Promise((r) => setTimeout(r, 250)); });
+    await advanceClock(t, act, 250);
     await flushTicks(4);
     assert.equal(submitted.includes("and page the on-call"), false);
   } finally {
@@ -2505,10 +2526,12 @@ test("Ambient wake watch: a steer still queued at the deadline is dropped with a
     win.localStorage.clear();
     await act(async () => { latestVoice?.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
-test("Ambient wake watch on the AudioWorklet path: a steer's commit keeps the next steer the watch is still recording", async () => {
+test("Ambient wake watch on the AudioWorklet path: a steer's commit keeps the next steer the watch is still recording", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
     mode: "dictate",
@@ -2551,14 +2574,14 @@ test("Ambient wake watch on the AudioWorklet path: a steer's commit keeps the ne
   // Stream speech in 100ms frames like a real worklet, running `during` at `atMs` into the utterance.
   const speak = async (ms: number, during?: { atMs: number; run: () => Promise<void> }) => {
     fakeMicByteValue = 215;
-    for (let t = 0; t < ms; t += 100) {
-      if (during && t === during.atMs) await during.run();
+    for (let elapsed = 0; elapsed < ms; elapsed += 100) {
+      if (during && elapsed === during.atMs) await during.run();
       mock.pushPcm(sine(100));
-      await act(async () => { await new Promise((r) => setTimeout(r, 100)); });
+      await advanceClock(t, act, 100);
     }
     fakeMicByteValue = 128;
     mock.pushPcm(new Float32Array(Math.round(48_000 * 0.2)));
-    await act(async () => { await new Promise((r) => setTimeout(r, 1650)); });
+    await advanceClock(t, act, 1650);
     await flushTicks(4);
   };
 
@@ -2598,5 +2621,6 @@ test("Ambient wake watch on the AudioWorklet path: a steer's commit keeps the ne
     win.localStorage.clear();
     await act(async () => { latestVoice?.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
