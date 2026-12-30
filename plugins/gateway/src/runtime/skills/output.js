@@ -138,6 +138,66 @@ async function postTextSection({ client, channelId, threadTs, text, formatter })
 export async function postSkillOutput({ client, channelId, threadTs, rawOutput, frontmatter = {}, skillName, params = {}, platform = "slack", allowedRoots, extraRoots }) {
   const formatter = getFormatter(platform);
   const sections = splitReplyBreaks(rawOutput);
+
+  // X bundles caption + media into a single reply and never posts internal path
+  // or missing-file errors publicly.
+  if (platform === "x") {
+    const combinedRaw = sections.length ? sections.join("\n\n") : String(rawOutput || "");
+    const { cleanOutput, uploadPaths } = extractUploadMarkers(combinedRaw);
+    const { valid, missing, placeholders, denied } = screenUploadPaths(uploadPaths, { allowedRoots, extraRoots });
+    for (const { path, reason } of denied) {
+      console.warn(`[skills] x upload skipped: ${path} (${reason})`);
+    }
+    for (const filePath of missing) {
+      console.warn(`[skills] x upload missing: ${filePath}`);
+    }
+    if (placeholders.length) {
+      console.warn(`[skills] x dropped placeholder upload path(s): ${placeholders.join(", ")}`);
+    }
+
+    if (!cleanOutput && !valid.length) {
+      if (uploadPaths.length > 0 && typeof client.postFailure === "function") {
+        await client.postFailure({
+          channel: channelId,
+          thread_ts: threadTs,
+          publicText: "Couldn't finish the render this time — check the gateway logs for details.",
+          internalReason: `${skillName || "skill"}: no valid upload files (missing=${missing.length}, denied=${denied.length}, placeholders=${placeholders.length})`,
+          skillName,
+        });
+      }
+      return { sectionsPosted: 0, filesUploaded: 0 };
+    }
+
+    if (typeof client.postCombined === "function") {
+      const delivered = await client.postCombined({
+        channel: channelId,
+        thread_ts: threadTs,
+        text: cleanOutput,
+        filePaths: valid,
+        extraRoots,
+        skillName,
+      });
+      if (!delivered?.posted && !delivered?.muted && valid.length > 0 && typeof client.postFailure === "function") {
+        await client.postFailure({
+          channel: channelId,
+          thread_ts: threadTs,
+          publicText: "Couldn't finish the render this time — check the gateway logs for details.",
+          internalReason: `${skillName || "skill"}: X media upload failed for ${valid.length} file(s)`,
+          skillName,
+        });
+      }
+      return {
+        sectionsPosted: delivered?.posted ? 1 : 0,
+        filesUploaded: delivered?.mediaCount || 0,
+      };
+    }
+
+    if (cleanOutput) {
+      await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: cleanOutput });
+    }
+    return { sectionsPosted: cleanOutput ? 1 : 0, filesUploaded: 0 };
+  }
+
   const isMultiReply = sections.length > 1;
   const isSnippet = String(frontmatter.output || "").toLowerCase() === "snippet";
 

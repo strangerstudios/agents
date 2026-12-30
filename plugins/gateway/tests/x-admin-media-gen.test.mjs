@@ -1,0 +1,545 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { normalizeXConfig } from "../src/platforms/x/config.js";
+import { XClient } from "../src/platforms/x/client.js";
+import { createXMessenger } from "../src/platforms/x/messenger.js";
+import { ActivityRelay } from "../src/platforms/relay.js";
+import { postSkillOutput } from "../src/runtime/skills/output.js";
+import { buildOutputContext, start as startSkillRunner, X_SKILL_FAILURE_REPLY } from "../src/runtime/skills/runner.js";
+import { registerWorkerKind } from "../src/runtime/skills/workers/index.js";
+import { buildTools } from "../src/runtime/tools.js";
+import { handleTurn } from "../src/runtime/turn-handler.js";
+import { xWeightedLength } from "../src/platforms/x/format.js";
+
+const DIR = mkdtempSync(join(tmpdir(), "x-admin-media-gen-"));
+const DB_PATH = join(DIR, "messages.db");
+test.after(() => rmSync(DIR, { recursive: true, force: true }));
+
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function makeHarness({ workspace, allowedRoot, maxPostChars = 280, rejectLong = false } = {}) {
+  const postedTweets = [];
+  const sentDms = [];
+  const uploadedInit = [];
+  const relayPosts = [];
+  let mediaSeq = 0;
+
+  const relay = new ActivityRelay({
+    deployment: { identity: { assistant_name: "Botley" } },
+    relayConfig: { enabled: true, platform: "ember", workspace: "ws-relay", channel: "DM_RELAY" },
+    sourceLabel: "x",
+    inboundIcon: "𝕏",
+    outboundIcon: "↩️",
+    logger: { log: () => {}, warn: () => {} },
+    getMessengerImpl: () => ({
+      chat: {
+        async postMessage(payload) {
+          relayPosts.push(payload);
+          return { ok: true, ts: `rel_${relayPosts.length}`, channel: payload.channel };
+        },
+      },
+    }),
+  });
+
+  const deployment = {
+    deployment: { id: "test-x" },
+    identity: { assistant_name: "Botley" },
+    history: { enabled: true, db_path: DB_PATH },
+    memory: { enabled: false },
+    uploads: { allowed_roots: [allowedRoot] },
+    people: {
+      alice: { x_ids: { global: "1001" }, admin: true },
+      bob: { x_ids: { global: "1002" }, admin: false },
+    },
+    profiles: { defaults: { admin: { label: "admin" }, chat: { label: "chat" } } },
+    acl: { workspaces: { [workspace]: { default_group: "chat" } } },
+  };
+
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.pathname === "/2/users/500/mentions") return jsonResponse({ meta: { result_count: 0 } });
+    if (u.pathname === "/2/dm_events") return jsonResponse({ data: [] });
+    if (u.pathname === "/2/media/upload/initialize") {
+      mediaSeq += 1;
+      uploadedInit.push(JSON.parse(init.body));
+      return jsonResponse({ data: { id: `xm_${mediaSeq}` } });
+    }
+    if (/\/append$/.test(u.pathname)) return new Response(null, { status: 204 });
+    if (/\/finalize$/.test(u.pathname)) return jsonResponse({ data: { id: u.pathname.split("/")[4] } });
+    if (u.pathname === "/2/tweets" && init.method === "POST") {
+      const body = JSON.parse(init.body);
+      if (rejectLong && (body.text || "").length > 280) {
+        return jsonResponse({ title: "Forbidden", detail: "Your post exceeds the 280 character limit." }, 403);
+      }
+      const id = String(81000 + postedTweets.length);
+      postedTweets.push({ id, ...body });
+      return jsonResponse({ data: { id, text: body.text || "" } }, 201);
+    }
+    if (/^\/2\/dm_conversations\/.*\/messages$/.test(u.pathname) && init.method === "POST") {
+      const body = JSON.parse(init.body);
+      sentDms.push({ path: u.pathname, ...body });
+      return jsonResponse({ data: { dm_event_id: `xdm_${sentDms.length}`, dm_conversation_id: "500-1001" } }, 201);
+    }
+    return jsonResponse({}, 404);
+  };
+
+  const settings = normalizeXConfig(
+    {
+      enabled: true,
+      bearer_token: "bt",
+      workspace,
+      user_id: "500",
+      username: "botley",
+      access_mode: "public",
+      max_post_chars: maxPostChars,
+      max_thread_posts: 3,
+      dms: { enabled: true, access_mode: "public" },
+    },
+    { env: {}, logger: { warn: () => {}, log: () => {} } },
+  );
+
+  const xClient = new XClient({
+    deployment,
+    settings,
+    relay,
+    fetchImpl,
+    logger: { log: () => {}, warn: () => {}, error: () => {} },
+    turnHandler: async () => ({ text: "" }),
+  });
+
+  return { xClient, deployment, relay, postedTweets, sentDms, uploadedInit, relayPosts };
+}
+
+test("createXMessenger: rejects non-admin resolution as defense-in-depth", () => {
+  const root = join(DIR, "guard-root");
+  mkdirSync(root, { recursive: true });
+  const { xClient } = makeHarness({ workspace: "x-guard", allowedRoot: root });
+  assert.throws(
+    () => createXMessenger(xClient, { conversationId: "c1", authorId: "1002", resolution: { permissionLevel: "chat" } }),
+    /restricted to admins/i,
+  );
+});
+
+test("postSkillOutput + XMessenger: bundles caption and media in ONE X reply, formats cleanly, persists DB, and hides path errors", async (t) => {
+  const root = join(DIR, "combined-root");
+  mkdirSync(root, { recursive: true });
+  const imgPath = join(root, "cube.png");
+  const vidPath = join(root, "cube.mp4");
+  const secretPath = join(root, "secret.env");
+  writeFileSync(imgPath, Buffer.from("png-bytes"));
+  writeFileSync(vidPath, Buffer.from("mp4-bytes"));
+  writeFileSync(secretPath, "SECRET=1");
+
+  const { xClient, relay, postedTweets, sentDms, uploadedInit, relayPosts } = makeHarness({
+    workspace: "x-combined",
+    allowedRoot: root,
+  });
+  await relay.init();
+  t.mock.method(console, "warn", () => {});
+
+  const stored = [];
+  const messenger = createXMessenger(xClient, {
+    isDM: false,
+    conversationId: "9001",
+    replyToTweetId: "900100",
+    authorId: "1001",
+    authorUsername: "alice",
+    authorDisplay: "Alice (@alice)",
+    resolution: { permissionLevel: "admin" },
+    profile: { label: "admin" },
+    store: (row) => stored.push(row),
+    assistantName: "Botley",
+  });
+
+  // 1. Caption + image + missing path + sensitive path -> ONE tweet with clean formatted text and image; ZERO path leaks.
+  const out = await postSkillOutput({
+    client: messenger,
+    channelId: "9001",
+    threadTs: "9001",
+    platform: "x",
+    skillName: "imgen",
+    allowedRoots: [root],
+    rawOutput: [
+      "@alice **Holographic cube** mockup at https://example.com/demo",
+      `[UPLOAD:${imgPath}]`,
+      `[UPLOAD:${join(root, "missing.png")}]`,
+      `[UPLOAD:${secretPath}]`,
+    ].join("\n"),
+  });
+
+  assert.equal(out.sectionsPosted, 1);
+  assert.equal(out.filesUploaded, 1);
+  assert.equal(postedTweets.length, 1, "caption + media land in ONE tweet, not two");
+  assert.equal(postedTweets[0].reply.in_reply_to_tweet_id, "900100", "replies to triggering tweetId");
+  assert.deepEqual(postedTweets[0].media, { media_ids: ["xm_1"] });
+  assert.equal(postedTweets[0].text, "Holographic cube mockup at example[.]com/demo");
+  assert.doesNotMatch(postedTweets[0].text, /secret\.env|missing\.png|\[UPLOAD:/);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].platformMessageId, postedTweets[0].id);
+  assert.equal(xClient.replyTimestamps.length, 1, "rate-limit counter updated");
+  assert.ok(relayPosts.some((p) => p.text.includes("Holographic cube")));
+
+  // 2. X DM messenger bundles caption + MP4 video in ONE DM message with dm_video category.
+  const dmMessenger = createXMessenger(xClient, {
+    isDM: true,
+    conversationId: "500-1001",
+    authorId: "1001",
+    authorUsername: "alice",
+    resolution: { permissionLevel: "admin" },
+    profile: { label: "admin" },
+    assistantName: "Botley",
+  });
+  const dmOut = await postSkillOutput({
+    client: dmMessenger,
+    channelId: "500-1001",
+    threadTs: "500-1001",
+    platform: "x",
+    skillName: "videogen",
+    allowedRoots: [root],
+    rawOutput: `Cube animation ready.\n[UPLOAD:${vidPath}]`,
+  });
+  assert.equal(dmOut.sectionsPosted, 1);
+  assert.equal(dmOut.filesUploaded, 1);
+  assert.equal(sentDms.length, 1);
+  assert.equal(sentDms[0].text, "Cube animation ready.");
+  assert.deepEqual(sentDms[0].attachments, [{ media_id: "xm_2" }]);
+  assert.equal(uploadedInit[1].media_category, "dm_video");
+
+  // 3. Muted conversation suppresses posting the finished render.
+  xClient.muteConversation("9001", { by: "@alice" });
+  const mutedOut = await postSkillOutput({
+    client: messenger,
+    channelId: "9001",
+    threadTs: "9001",
+    platform: "x",
+    skillName: "imgen",
+    allowedRoots: [root],
+    rawOutput: `Should not post\n[UPLOAD:${imgPath}]`,
+  });
+  assert.equal(mutedOut.sectionsPosted, 0);
+  assert.equal(postedTweets.length, 1, "muted conversation prevents posting finished render");
+  assert.ok(relayPosts.some((p) => p.text.includes("thread muted")));
+});
+
+test("runner.js on X: buildOutputContext, zero progress/watchdog spam, sanitized failures + private relay", async (t) => {
+  const ctx = buildOutputContext({ platform: "x", frontmatter: {} });
+  assert.match(ctx, /Output destination: X \(Twitter\)/);
+  assert.match(ctx, /240 characters/);
+  assert.match(ctx, /\[UPLOAD:\/absolute\/path\]/);
+  assert.equal(buildOutputContext({ platform: "x", frontmatter: { output_format: "raw" } }), "");
+
+  const root = join(DIR, "runner-root");
+  mkdirSync(root, { recursive: true });
+  const imgPath = join(root, "out.png");
+  writeFileSync(imgPath, Buffer.from("png-data"));
+
+  // Register a fast synthetic worker kind so we can drive success, failure, contract miss, and timeout deterministically.
+  let nextBehavior = null;
+  class FakeXWorker extends EventEmitter {
+    async start({ prompt }) {
+      nextBehavior.prompt = prompt;
+      setImmediate(() => nextBehavior.run(this));
+    }
+    async kill() { return true; }
+  }
+  registerWorkerKind("fake-x-worker", FakeXWorker);
+
+  const { xClient, deployment, relay, postedTweets, relayPosts } = makeHarness({
+    workspace: "x-runner",
+    allowedRoot: root,
+  });
+  await relay.init();
+  deployment.skills = {
+    cache_dir: join(DIR, "skill-cache"),
+    workers: { default: "fake-x-worker" },
+    watchdog: { enabled: true, start_after_minutes: 1, interval_minutes: 1, max_timeout_minutes: 5 },
+  };
+  t.mock.method(console, "error", () => {});
+  t.mock.method(console, "warn", () => {});
+  t.mock.method(console, "log", () => {});
+
+  const makeMessenger = (convId, tweetId) => createXMessenger(xClient, {
+    isDM: false,
+    conversationId: convId,
+    replyToTweetId: tweetId,
+    authorId: "1001",
+    authorUsername: "alice",
+    resolution: { permissionLevel: "admin" },
+    profile: { label: "admin" },
+    assistantName: "Botley",
+  });
+
+  // 1. Successful skill run posts EXACTLY ONE combined tweet (zero "_Still working_" progress tweets).
+  nextBehavior = {
+    run(emitter) {
+      emitter.emit("stdout", `Rendered the mockup.\n[UPLOAD:${imgPath}]`);
+      emitter.emit("close", 0);
+    },
+  };
+  const h1 = await startSkillRunner({
+    deployment,
+    userId: "1001",
+    userName: "Alice",
+    skillName: "imgen",
+    params: { PROMPT: "glass cube" },
+    channelId: "9101",
+    threadTs: "9101",
+    client: makeMessenger("9101", "910100"),
+    frontmatter: { worker: "fake-x-worker", watchdog: true },
+    body: "Make {{PROMPT}}",
+    platform: "x",
+  });
+  await new Promise((resolve) => h1.on("close", resolve));
+  assert.match(nextBehavior.prompt, /Output destination: X \(Twitter\)/);
+  assert.equal(postedTweets.length, 1, "only the final combined tweet is posted (no progress spam)");
+  assert.equal(postedTweets[0].text, "Rendered the mockup.");
+  assert.deepEqual(postedTweets[0].media, { media_ids: ["xm_1"] });
+
+  // 2. Non-zero exit with stack trace / local path stderr posts ONE sanitized tweet and relays details privately.
+  nextBehavior = {
+    run(emitter) {
+      emitter.emit("stderr", "Error: ENOENT at /home/secret/internal/script.mjs:42\nAPI_KEY_TRACE=leaked");
+      emitter.emit("close", 1);
+    },
+  };
+  const h2 = await startSkillRunner({
+    deployment,
+    userId: "1001",
+    userName: "Alice",
+    skillName: "imgen",
+    params: { PROMPT: "broken" },
+    channelId: "9102",
+    threadTs: "9102",
+    client: makeMessenger("9102", "910200"),
+    frontmatter: { worker: "fake-x-worker" },
+    body: "Make {{PROMPT}}",
+    platform: "x",
+  });
+  await new Promise((resolve) => h2.on("close", resolve));
+  assert.equal(postedTweets.length, 2);
+  assert.equal(postedTweets[1].text, X_SKILL_FAILURE_REPLY);
+  assert.doesNotMatch(postedTweets[1].text, /ENOENT|\/home\/|API_KEY_TRACE|exit code/i);
+  assert.ok(relayPosts.some((p) => p.text.includes("ENOENT") && p.text.includes("imgen")), "full failure relayed privately");
+
+  // 3. Timeout posts ONE sanitized tweet without leaking local paths or !skill REFRESH hints.
+  nextBehavior = {
+    run(emitter) {
+      emitter.emit("timeout");
+      emitter.emit("close", null);
+    },
+  };
+  const h3 = await startSkillRunner({
+    deployment,
+    userId: "1001",
+    userName: "Alice",
+    skillName: "videogen",
+    params: { PROMPT: "slow" },
+    channelId: "9103",
+    threadTs: "9103",
+    client: makeMessenger("9103", "910300"),
+    frontmatter: { worker: "fake-x-worker", timeout: 2 },
+    body: "Make {{PROMPT}}",
+    platform: "x",
+  });
+  await new Promise((resolve) => h3.on("close", resolve));
+  assert.equal(postedTweets.length, 3);
+  assert.equal(postedTweets[2].text, X_SKILL_FAILURE_REPLY);
+  assert.doesNotMatch(postedTweets[2].text, /REFRESH=1|Workspace kept/i);
+  assert.ok(relayPosts.some((p) => p.text.includes("timed out")));
+
+  // 4. Contract mismatch (exit 0 without required UPLOAD marker) posts ONE sanitized tweet.
+  nextBehavior = {
+    run(emitter) {
+      emitter.emit("stdout", "Still waiting on /var/private/render.log...");
+      emitter.emit("close", 0);
+    },
+  };
+  const h4 = await startSkillRunner({
+    deployment,
+    userId: "1001",
+    userName: "Alice",
+    skillName: "videogen",
+    params: { PROMPT: "bad output" },
+    channelId: "9104",
+    threadTs: "9104",
+    client: makeMessenger("9104", "910400"),
+    frontmatter: { worker: "fake-x-worker", output_must_match: "UPLOAD:/" },
+    body: "Make {{PROMPT}}",
+    platform: "x",
+  });
+  await new Promise((resolve) => h4.on("close", resolve));
+  assert.equal(postedTweets.length, 4);
+  assert.equal(postedTweets[3].text, X_SKILL_FAILURE_REPLY);
+  assert.doesNotMatch(postedTweets[3].text, /\/var\/private|render\.log/i);
+});
+
+test("run_skill tool on X: succeeds with admin XMessenger, fails cleanly with platformClient=null for non-admins", async () => {
+  const skillsDir = mkdtempSync(join(DIR, "skills-"));
+  writeFileSync(
+    join(skillsDir, "imgen.md"),
+    "---\nname: imgen\ndescription: generate image\nexecution: background\nrequired_params: [PROMPT]\n---\nGenerate {{PROMPT}}\n",
+  );
+  const root = join(DIR, "tool-root");
+  mkdirSync(root, { recursive: true });
+  const { xClient, deployment, postedTweets } = makeHarness({ workspace: "x-tool", allowedRoot: root });
+  deployment.skills = { dir: skillsDir };
+
+  const adminAcl = {
+    tools: { enabled: true, allow: ["run_skill"] },
+    skills: { enabled: true, allowed: ["*"], concurrency_limit: 4 },
+  };
+  const xContext = {
+    platform: "x",
+    workspace: "x-tool",
+    userId: "1001",
+    userName: "@alice",
+    channelId: "9201",
+    threadId: "9201",
+    permissionLevel: "admin",
+  };
+
+  // Non-admin path (platformClient = null) cannot start skills even if ACL mistakenly allows run_skill.
+  const noClientTools = buildTools({ context: xContext, profile: {}, deployment, acl: adminAcl, client: null });
+  const blocked = await noClientTools.run_skill.execute({ skill: "imgen", params: { PROMPT: "cube" } });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error, /No platform client/i);
+
+  // Admin path with XMessenger starts run_skill cleanly.
+  const messenger = createXMessenger(xClient, {
+    isDM: false,
+    conversationId: "9201",
+    replyToTweetId: "920100",
+    authorId: "1001",
+    authorUsername: "alice",
+    resolution: { permissionLevel: "admin" },
+    profile: { label: "admin" },
+    assistantName: "Botley",
+  });
+  process.env.STRANGER_AGENTS_GATEWAY_SKILLS_DRY_RUN = "1";
+  try {
+    const adminTools = buildTools({ context: xContext, profile: {}, deployment, acl: adminAcl, client: messenger });
+    const started = await adminTools.run_skill.execute({ skill: "imgen", params: { PROMPT: "holographic cube" } });
+    assert.equal(started.ok, true, `unexpected run_skill error: ${JSON.stringify(started)}`);
+    assert.equal(started.started, true);
+    assert.equal(postedTweets.length, 1);
+    assert.match(postedTweets[0].text, /DRY RUN/);
+  } finally {
+    delete process.env.STRANGER_AGENTS_GATEWAY_SKILLS_DRY_RUN;
+  }
+});
+
+test("XMessenger: falls back to balanced 280-char split with media on post 1 when X rejects long post", async () => {
+  const root = join(DIR, "fallback-root");
+  mkdirSync(root, { recursive: true });
+  const imgPath = join(root, "render.png");
+  writeFileSync(imgPath, Buffer.from("png-bytes"));
+
+  const { xClient, postedTweets } = makeHarness({
+    workspace: "x-fallback",
+    allowedRoot: root,
+    maxPostChars: 1500,
+    rejectLong: true,
+  });
+
+  const messenger = createXMessenger(xClient, {
+    isDM: false,
+    conversationId: "9301",
+    replyToTweetId: "930100",
+    authorId: "1001",
+    authorUsername: "alice",
+    resolution: { permissionLevel: "admin" },
+    profile: { label: "admin" },
+    assistantName: "Botley",
+  });
+
+  const longCaption =
+    "Rendered the holographic glass cube concept with clean studio lighting and sharp internal reflections.\n\nSecond paragraph explains the camera angle, warm rim lighting, subtle glass caustics on the base, and crisp silhouette edges so the avatar reads clearly even at small feed sizes.";
+  assert.ok(xWeightedLength(longCaption) > 280);
+
+  const out = await postSkillOutput({
+    client: messenger,
+    channelId: "9301",
+    threadTs: "9301",
+    platform: "x",
+    skillName: "imgen",
+    allowedRoots: [root],
+    rawOutput: `${longCaption}\n[UPLOAD:${imgPath}]`,
+  });
+
+  assert.equal(out.sectionsPosted, 1);
+  assert.equal(out.filesUploaded, 1);
+  assert.equal(postedTweets.length, 2);
+  assert.ok(xWeightedLength(postedTweets[0].text) <= 280);
+  assert.ok(xWeightedLength(postedTweets[1].text) <= 280);
+  assert.equal(postedTweets[0].reply.in_reply_to_tweet_id, "930100");
+  assert.equal(postedTweets[1].reply.in_reply_to_tweet_id, postedTweets[0].id);
+  assert.deepEqual(postedTweets[0].media, { media_ids: ["xm_1"] });
+  assert.equal(postedTweets[1].media, undefined);
+});
+
+test("turn-handler: skips detectSkillIntent on X so turns reach the LLM instead of reaction/bang interception", async () => {
+  const skillsDir = mkdtempSync(join(DIR, "turn-skills-"));
+  writeFileSync(
+    join(skillsDir, "imgen.md"),
+    "---\nname: imgen\ndescription: generate image\nexecution: background\nrequired_params: [PROMPT]\n---\nGenerate {{PROMPT}}\n",
+  );
+
+  const deployment = {
+    deployment: { id: "test" },
+    identity: { assistant_name: "Botley" },
+    memory: { enabled: false },
+    history: { enabled: false },
+    skills: { dir: skillsDir },
+    acl: {
+      permission_levels: {
+        admin: {
+          tools: { enabled: true, allow: ["run_skill"] },
+          skills: { enabled: true, allowed: ["*"], concurrency_limit: 4 },
+          model: { allowed_policies: ["missing-policy"] },
+        },
+      },
+    },
+    model_policies: {},
+  };
+  const fakeClient = { chat: { postMessage: async () => ({ ts: "1" }) } };
+  const baseContext = {
+    workspace: "x-test",
+    channelId: "C1",
+    threadId: "T1",
+    userId: "1001",
+    userName: "@alice",
+    permissionLevel: "admin",
+    profileName: "admin",
+    profile: { label: "admin", model_policy: "missing-policy" },
+    skipPassiveRecall: true,
+  };
+
+  // On Slack, detectSkillIntent intercepts `!skill help` before model resolution.
+  const slackRes = await handleTurn({
+    deployment,
+    context: { ...baseContext, platform: "slack" },
+    text: "!skill help",
+    platformClient: fakeClient,
+  });
+  assert.equal(slackRes.model, "skill-bang");
+
+  // On X, detectSkillIntent is skipped so the turn proceeds past skill interception into model resolution.
+  await assert.rejects(
+    () => handleTurn({
+      deployment,
+      context: { ...baseContext, platform: "x" },
+      text: "!skill help",
+      platformClient: fakeClient,
+    }),
+    /Unknown model policy: missing-policy/,
+  );
+});

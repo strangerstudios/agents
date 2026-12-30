@@ -25,7 +25,7 @@ import {
   stripLeadingMentions,
   xWeightedLength,
 } from "../src/platforms/x/format.js";
-import { XApiClient, XApiError, extractTweetText, resolveXMediaInfo } from "../src/platforms/x/api.js";
+import { XApiClient, XApiError, X_IMAGE_MIME_BY_EXT, X_MEDIA_MIME_BY_EXT, extractTweetText, resolveXMediaInfo } from "../src/platforms/x/api.js";
 import { XClient, hasExplicitBotMentionInReply, isXStopCommand } from "../src/platforms/x/client.js";
 import { ActivityRelay } from "../src/platforms/relay.js";
 import { resolveXUserProfile } from "../src/config/resolve-profile.js";
@@ -1476,6 +1476,7 @@ test("XApiClient: DEFAULT_OAUTH2_SCOPES includes media.write, chunked uploadMedi
     mediaType: "image/png",
     mediaCategory: "tweet_image",
     maxBytes: 5 * 1024 * 1024,
+    kind: "image",
   });
   assert.equal(resolveXMediaInfo("/tmp/notes.pdf"), null);
 
@@ -1881,4 +1882,365 @@ test("XClient: an oversized image is refused from its size before being read int
   assert.equal(uploads.length, 1, "only the small image reached the API");
   assert.ok(warnings.some((line) => /huge\.png.*exceeds 5 MB limit/.test(line)), warnings.join("\n"));
   assert.ok(allocations.every((size) => size <= 5 * 1024 * 1024 + 1), `largest allocation ${Math.max(...allocations)}`);
+});
+
+test("XApiClient: video uploadMedia supports MP4/MOV (tweet_video & dm_video), 512MB cap, >5 polls, timeout & failure XApiError", async () => {
+  assert.ok(X_IMAGE_MIME_BY_EXT[".png"], "X_IMAGE_MIME_BY_EXT remains exported");
+  assert.ok(X_MEDIA_MIME_BY_EXT[".mp4"] && X_MEDIA_MIME_BY_EXT[".mov"], "X_MEDIA_MIME_BY_EXT includes video formats");
+
+  assert.deepEqual(resolveXMediaInfo("/tmp/clip.MP4"), {
+    mediaType: "video/mp4",
+    mediaCategory: "tweet_video",
+    maxBytes: 512 * 1024 * 1024,
+    kind: "video",
+  });
+  assert.deepEqual(resolveXMediaInfo("/tmp/clip.mov"), {
+    mediaType: "video/quicktime",
+    mediaCategory: "tweet_video",
+    maxBytes: 512 * 1024 * 1024,
+    kind: "video",
+  });
+  assert.deepEqual(resolveXMediaInfo("/tmp/clip.mp4", { dm: true }), {
+    mediaType: "video/mp4",
+    mediaCategory: "dm_video",
+    maxBytes: 512 * 1024 * 1024,
+    kind: "video",
+  });
+  assert.deepEqual(resolveXMediaInfo("/tmp/pic.png", { dm: true }), {
+    mediaType: "image/png",
+    mediaCategory: "dm_image",
+    maxBytes: 5 * 1024 * 1024,
+    kind: "image",
+  });
+  assert.deepEqual(resolveXMediaInfo("/tmp/anim.gif", { dm: true }), {
+    mediaType: "image/gif",
+    mediaCategory: "dm_gif",
+    maxBytes: 15 * 1024 * 1024,
+    kind: "gif",
+  });
+
+  const vidDir = join(DIR, "api-video");
+  mkdirSync(vidDir, { recursive: true });
+  const mp4Path = join(vidDir, "render.mp4");
+  const movPath = join(vidDir, "render.mov");
+  const hugeMp4 = join(vidDir, "huge.mp4");
+  writeFileSync(mp4Path, Buffer.from("mp4-bytes-0123456789"));
+  writeFileSync(movPath, Buffer.from("mov-bytes-0123"));
+  writeFileSync(hugeMp4, "");
+  truncateSync(hugeMp4, 513 * 1024 * 1024);
+
+  // 1. Video polling >5 polls succeeds cleanly (default video poll limit is 60) and waits check_after_secs capped at 15s.
+  let statusPolls = 0;
+  const sleptMs = [];
+  const initBodies = [];
+  const api = new XApiClient({
+    apiBase: "https://api.x.com",
+    auth: { mode: "oauth2", bearerToken: "bt" },
+    fetchImpl: async (url, init = {}) => {
+      const u = new URL(url);
+      if (u.pathname === "/2/media/upload/initialize") {
+        initBodies.push(JSON.parse(init.body));
+        return jsonResponse({ data: { id: "vid_1" } });
+      }
+      if (u.pathname === "/2/media/upload/vid_1/append") return new Response(null, { status: 204 });
+      if (u.pathname === "/2/media/upload/vid_1/finalize") {
+        return jsonResponse({ data: { id: "vid_1", processing_info: { state: "pending", check_after_secs: 2 } } });
+      }
+      if (u.pathname === "/2/media/upload" && u.searchParams.get("command") === "STATUS") {
+        statusPolls += 1;
+        if (statusPolls < 8) {
+          return jsonResponse({
+            data: { id: "vid_1", processing_info: { state: "in_progress", check_after_secs: statusPolls === 2 ? 30 : 3 } },
+          });
+        }
+        return jsonResponse({ data: { id: "vid_1", processing_info: { state: "succeeded" } } });
+      }
+      return jsonResponse({}, 404);
+    },
+  });
+
+  const mp4Res = await api.uploadMedia({
+    filePath: mp4Path,
+    sleepImpl: async (ms) => { sleptMs.push(ms); },
+  });
+  assert.deepEqual(mp4Res, { id: "vid_1", mediaType: "video/mp4", mediaCategory: "tweet_video" });
+  assert.equal(statusPolls, 8, "video polling continues past the old 5-poll cap");
+  assert.equal(sleptMs[0], 2000);
+  assert.equal(sleptMs[2], 15000, "check_after_secs capped at 15s");
+  assert.equal(initBodies[0].media_category, "tweet_video");
+
+  // 2. MOV with dm: true uses dm_video + video/quicktime.
+  statusPolls = 7; // next poll succeeds immediately
+  const movRes = await api.uploadMedia({
+    filePath: movPath,
+    dm: true,
+    sleepImpl: async () => {},
+  });
+  assert.deepEqual(movRes, { id: "vid_1", mediaType: "video/quicktime", mediaCategory: "dm_video" });
+  assert.equal(initBodies[1].media_category, "dm_video");
+  assert.equal(initBodies[1].media_type, "video/quicktime");
+
+  // 3. Over 512 MB limit throws XApiError before reading.
+  await assert.rejects(
+    () => api.uploadMedia({ filePath: hugeMp4, sleepImpl: async () => {} }),
+    (err) => err instanceof XApiError && /512 MB limit/.test(err.message),
+  );
+
+  // 4. Polling timeout (still in_progress after maxStatusPolls) throws XApiError instead of returning unready id.
+  let timeoutPolls = 0;
+  const timeoutApi = new XApiClient({
+    apiBase: "https://api.x.com",
+    auth: { mode: "oauth2", bearerToken: "bt" },
+    fetchImpl: async (url) => {
+      const u = new URL(url);
+      if (u.pathname === "/2/media/upload/initialize") return jsonResponse({ data: { id: "vid_slow" } });
+      if (u.pathname === "/2/media/upload/vid_slow/append") return new Response(null, { status: 204 });
+      if (u.pathname === "/2/media/upload/vid_slow/finalize") {
+        return jsonResponse({ data: { id: "vid_slow", processing_info: { state: "pending", check_after_secs: 1 } } });
+      }
+      if (u.pathname === "/2/media/upload") {
+        timeoutPolls += 1;
+        return jsonResponse({ data: { id: "vid_slow", processing_info: { state: "in_progress", check_after_secs: 1 } } });
+      }
+      return jsonResponse({}, 404);
+    },
+  });
+  await assert.rejects(
+    () => timeoutApi.uploadMedia({ filePath: mp4Path, maxStatusPolls: 3, sleepImpl: async () => {} }),
+    (err) => err instanceof XApiError && /timed out.*3 poll/i.test(err.message),
+  );
+  assert.equal(timeoutPolls, 3);
+
+  // 5. Failed processing throws XApiError with detail.
+  const failApi = new XApiClient({
+    apiBase: "https://api.x.com",
+    auth: { mode: "oauth2", bearerToken: "bt" },
+    fetchImpl: async (url) => {
+      const u = new URL(url);
+      if (u.pathname === "/2/media/upload/initialize") return jsonResponse({ data: { id: "vid_bad" } });
+      if (u.pathname === "/2/media/upload/vid_bad/append") return new Response(null, { status: 204 });
+      if (u.pathname === "/2/media/upload/vid_bad/finalize") {
+        return jsonResponse({ data: { id: "vid_bad", processing_info: { state: "pending", check_after_secs: 1 } } });
+      }
+      if (u.pathname === "/2/media/upload") {
+        return jsonResponse({ data: { id: "vid_bad", processing_info: { state: "failed", error: { message: "Unsupported codec" } } } });
+      }
+      return jsonResponse({}, 404);
+    },
+  });
+  await assert.rejects(
+    () => failApi.uploadMedia({ filePath: mp4Path, sleepImpl: async () => {} }),
+    (err) => err instanceof XApiError && /Unsupported codec/.test(err.message),
+  );
+});
+
+test("XApiClient: sendDm attaches optional mediaId as attachments array", async () => {
+  const bodies = [];
+  const api = new XApiClient({
+    apiBase: "https://api.x.com",
+    auth: { mode: "oauth2", bearerToken: "bt" },
+    fetchImpl: async (url, init) => {
+      const u = new URL(url);
+      if (u.pathname === "/2/dm_conversations/conv_1/messages" && init.method === "POST") {
+        bodies.push(JSON.parse(init.body));
+        return jsonResponse({ data: { dm_event_id: `ev_${bodies.length}`, dm_conversation_id: "conv_1" } }, 201);
+      }
+      return jsonResponse({}, 404);
+    },
+  });
+
+  await api.sendDm({ conversationId: "conv_1", text: "plain text" });
+  await api.sendDm({ conversationId: "conv_1", text: "here is the render", mediaId: "med_77" });
+  await api.sendDm({ conversationId: "conv_1", text: "", mediaId: "med_88" });
+
+  assert.deepEqual(bodies, [
+    { text: "plain text" },
+    { text: "here is the render", attachments: [{ media_id: "med_77" }] },
+    { attachments: [{ media_id: "med_88" }] },
+  ]);
+});
+
+test("XClient: admin-only platformClient gate, video upload gate, media mixing, and X DM media uploads", async () => {
+  const allowedRoot = join(DIR, "admin-media-uploads");
+  mkdirSync(allowedRoot, { recursive: true });
+  const vidPath = join(allowedRoot, "render.mp4");
+  const img1 = join(allowedRoot, "frame1.png");
+  const img2 = join(allowedRoot, "frame2.png");
+  writeFileSync(vidPath, Buffer.from("mp4-data"));
+  writeFileSync(img1, Buffer.from("png-1"));
+  writeFileSync(img2, Buffer.from("png-2"));
+
+  const initPayloads = [];
+  const postedTweets = [];
+  const sentDms = [];
+  let mediaSeq = 0;
+
+  const deployment = makeDeployment({
+    uploads: { allowed_roots: [allowedRoot] },
+    people: {
+      alice: { x_ids: { global: "1001" }, admin: true },
+      bob: { x_ids: { global: "1002" }, admin: false },
+    },
+    profiles: {
+      defaults: { admin: { label: "admin" }, chat: { label: "chat" } },
+      named: { uploader: { label: "uploader", can_upload_files: true } },
+    },
+    acl: {
+      workspaces: {
+        "x-admin-gate": { default_group: "chat", members: { bob: "uploader" } },
+      },
+    },
+  });
+
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.pathname === "/2/users/500/mentions") return jsonResponse({ meta: { result_count: 0 } });
+    if (u.pathname === "/2/dm_events") return jsonResponse({ data: [] });
+    if (u.pathname === "/2/media/upload/initialize") {
+      mediaSeq += 1;
+      initPayloads.push(JSON.parse(init.body));
+      return jsonResponse({ data: { id: `am_${mediaSeq}` } });
+    }
+    if (/\/append$/.test(u.pathname)) return new Response(null, { status: 204 });
+    if (/\/finalize$/.test(u.pathname)) return jsonResponse({ data: { id: u.pathname.split("/")[4] } });
+    if (u.pathname === "/2/tweets" && init.method === "POST") {
+      const body = JSON.parse(init.body);
+      const id = String(77000 + postedTweets.length);
+      postedTweets.push({ id, ...body });
+      return jsonResponse({ data: { id, text: body.text || "" } }, 201);
+    }
+    if (/^\/2\/dm_conversations\/.*\/messages$/.test(u.pathname) && init.method === "POST") {
+      const body = JSON.parse(init.body);
+      sentDms.push({ path: u.pathname, ...body });
+      return jsonResponse({ data: { dm_event_id: `dm_${sentDms.length}`, dm_conversation_id: "500-1001" } }, 201);
+    }
+    return jsonResponse({}, 404);
+  };
+
+  const turnCaptures = [];
+  let nextReply = "ok";
+  const client = new XClient({
+    deployment,
+    settings: makeSettings({
+      workspace: "x-admin-gate",
+      user_id: "500",
+      username: "botley",
+      access_mode: "public",
+      dms: { enabled: true, access_mode: "public" },
+    }),
+    fetchImpl,
+    logger: { log: () => {}, warn: () => {}, error: () => {} },
+    turnHandler: async ({ context, platformClient }) => {
+      turnCaptures.push({ userId: context.userId, isDM: context.isDM, permissionLevel: context.permissionLevel, platformClient });
+      return { text: nextReply };
+    },
+  });
+
+  setPlatformState({ dbPath: DB_PATH, key: "x:x-admin-gate:since_id", value: "77000" });
+  setPlatformState({ dbPath: DB_PATH, key: "x:x-admin-gate:dm_since_id", value: "77000" });
+  await client.start();
+
+  const usersById = new Map([
+    ["1001", { id: "1001", username: "alice", name: "Alice" }],
+    ["1002", { id: "1002", username: "bob", name: "Bob" }],
+  ]);
+
+  // 1. Admin mention receives a non-null platformClient and can upload video; mixing video + image drops extra images cleanly.
+  nextReply = `Video ready!\n[UPLOAD:${vidPath}]\n[UPLOAD:${img1}]\n[UPLOAD:${img2}]`;
+  await client.acceptMention(
+    { id: "77101", text: "@botley render clip", author_id: "1001", conversation_id: "77101" },
+    { usersById },
+  );
+  await client.whenIdle();
+  assert.ok(turnCaptures[0].platformClient, "admin mention passes platformClient");
+  assert.equal(postedTweets.length, 1);
+  assert.deepEqual(postedTweets[0].media, { media_ids: ["am_1"] });
+  assert.equal(initPayloads[0].media_category, "tweet_video");
+
+  // 2. Non-admin (even with can_upload_files: true) receives platformClient: null, video is blocked, image still attaches.
+  nextReply = `Trying video + image\n[UPLOAD:${vidPath}]\n[UPLOAD:${img1}]`;
+  await client.acceptMention(
+    { id: "77102", text: "@botley try video", author_id: "1002", conversation_id: "77102" },
+    { usersById },
+  );
+  await client.whenIdle();
+  assert.equal(turnCaptures[1].platformClient, null, "non-admin mention gets platformClient: null");
+  assert.deepEqual(postedTweets[1].media, { media_ids: ["am_2"] });
+  assert.equal(initPayloads[1].media_category, "tweet_image");
+
+  // 3. Admin X DM receives platformClient and can attach 1 media file with dm: true (dm_video); extra attachments dropped.
+  nextReply = `DM clip attached\n[UPLOAD:${vidPath}]\n[UPLOAD:${img1}]`;
+  await client.acceptDmEvent(
+    { id: "77201", text: "send me the video", sender_id: "1001", dm_conversation_id: "500-1001" },
+    { usersById },
+  );
+  await client.whenIdle();
+  assert.ok(turnCaptures[2].platformClient, "admin DM passes platformClient");
+  assert.equal(sentDms.length, 1);
+  assert.deepEqual(sentDms[0].attachments, [{ media_id: "am_3" }]);
+  assert.equal(initPayloads[2].media_category, "dm_video");
+
+  // 4. Non-admin X DM gets platformClient: null and cannot upload any media (even with can_upload_files: true).
+  nextReply = `No DM upload for non-admin\n[UPLOAD:${img1}]`;
+  await client.acceptDmEvent(
+    { id: "77202", text: "send me an image", sender_id: "1002", dm_conversation_id: "500-1002" },
+    { usersById },
+  );
+  await client.whenIdle();
+  assert.equal(turnCaptures[3].platformClient, null, "non-admin DM gets platformClient: null");
+  assert.equal(sentDms.length, 2);
+  assert.equal(sentDms[1].attachments, undefined);
+  assert.equal(initPayloads.length, 3, "no media upload API call for non-admin DM");
+
+  await client.stop();
+});
+
+test("prompt-builder: admin X prompt advertises run_skill (imgen/videogen) and video uploads; non-admin X prompt blocks skills", () => {
+  const config = { identity: { assistant_name: "Botley" }, history: { enabled: false } };
+  const adminAcl = {
+    tools: { enabled: true, allow: ["run_skill"], deny: [] },
+    skills: { enabled: true, allowed: ["*"], concurrency_limit: 4 },
+  };
+  const chatAcl = {
+    tools: { enabled: false, allow: [], deny: [] },
+    skills: { enabled: false, allowed: [], concurrency_limit: 0 },
+  };
+
+  const adminPublic = buildSystemPromptParts({
+    config,
+    acl: adminAcl,
+    profile: { label: "admin" },
+    context: { platform: "x", isDM: false, permissionLevel: "admin", userName: "@alice", workspace: "x-test" },
+  }).dynamic;
+  assert.match(adminPublic, /CAN generate images \(`imgen`\) and videos \(`videogen`\) for this admin on X via the `run_skill` tool/);
+  assert.match(adminPublic, /NEVER via `run_command`/);
+  assert.match(adminPublic, /MP4\/MOV video/);
+  assert.match(adminPublic, /NEVER claim image or video generation can't run on X for an admin/);
+
+  const adminDm = buildSystemPromptParts({
+    config,
+    acl: adminAcl,
+    profile: { label: "admin" },
+    context: { platform: "x", isDM: true, permissionLevel: "admin", userName: "@alice", workspace: "x-test" },
+  }).dynamic;
+  assert.match(adminDm, /CAN generate images \(`imgen`\) and videos \(`videogen`\) for this admin on X via the `run_skill` tool/);
+  assert.match(adminDm, /1 attachment per DM/);
+
+  const nonAdminPublic = buildSystemPromptParts({
+    config,
+    acl: chatAcl,
+    profile: { label: "chat" },
+    context: { platform: "x", isDM: false, permissionLevel: "chat", userName: "@bob", workspace: "x-test" },
+  }).dynamic;
+  assert.match(nonAdminPublic, /no non-image file uploads, emoji reactions, skill runs, or media generation on X for non-admins/i);
+  assert.doesNotMatch(nonAdminPublic, /CAN generate images/);
+
+  const nonAdminDm = buildSystemPromptParts({
+    config,
+    acl: chatAcl,
+    profile: { label: "chat" },
+    context: { platform: "x", isDM: true, permissionLevel: "chat", userName: "@bob", workspace: "x-test" },
+  }).dynamic;
+  assert.match(nonAdminDm, /no file uploads, emoji reactions, or skill runs on X/i);
+  assert.doesNotMatch(nonAdminDm, /CAN generate images/);
 });
