@@ -84,7 +84,7 @@ context:
   input_budget_tokens: 128000
   reserve_tokens: 16384
   keep_recent_tokens: 20000
-  compaction_model: google/gemini-3.1-flash-lite-preview  # or "same" to use the active chat model
+  compaction_model: google/gemini-3.1-flash-lite  # or "same" to use the active chat model
 ```
 
 `compaction_enabled: false` turns off the proactive triggers (history
@@ -628,7 +628,7 @@ language:
   mirror: true
 verification:
   mode: auto          # off | on | auto
-  model: google/gemini-3.1-flash-lite-preview   # keep cheap — outside review
+  model: google/gemini-3.1-flash-lite   # keep cheap — outside review
   max_regens: 1
   rules_files: [verification/rules.md]
   evidence_sources: []

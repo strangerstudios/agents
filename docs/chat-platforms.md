@@ -459,7 +459,7 @@ language:
 
 verification:
   mode: ${STRANGER_AGENTS_GATEWAY_VERIFICATION_MODE:-off}
-  model: ${STRANGER_AGENTS_GATEWAY_VERIFIER_MODEL:-google/gemini-3.1-flash-lite-preview}
+  model: ${STRANGER_AGENTS_GATEWAY_VERIFIER_MODEL:-google/gemini-3.1-flash-lite}
   max_regens: 1
   interim: ${STRANGER_AGENTS_GATEWAY_VERIFICATION_INTERIM:-true}
   # interim_text: "Checking a detail, full answer in a moment."

@@ -2,7 +2,7 @@ import type { JSONValue } from "@ai-sdk/provider";
 import { decisionsReachable, isDecisionsModel } from "./decisions";
 export type ModelProvider = "anthropic" | "anthropic-compatible" | "openai" | "google" | "openai-compatible" | "autohub" | "auto";
 export type AutoTier = "base" | "mid" | "top";
-export const AUTO_CLASSIFIER_MODEL_ID = "google/gemini-3.1-flash-lite-preview";
+export const AUTO_CLASSIFIER_MODEL_ID = "google/gemini-3.1-flash-lite";
 
 export type ReasoningLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max";
 

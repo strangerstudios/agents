@@ -1,4 +1,4 @@
-export const AUTO_CLASSIFIER_MODEL_ID = "google/gemini-3.1-flash-lite-preview";
+export const AUTO_CLASSIFIER_MODEL_ID = "google/gemini-3.1-flash-lite";
 
 // supportsImages verified against OpenRouter input_modalities 2026-06-09
 // (z-ai/glm-5.1 is text-only; the rest accept image inputs).

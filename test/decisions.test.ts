@@ -8,7 +8,7 @@ test("recognizes Decisions model ids", () => {
   assert.equal(isDecisionsModel("typesafe/jev-1.14"), true);
   assert.equal(isDecisionsModel("perplexity/pplx-decider-v1.2"), true);
   assert.equal(isDecisionsModel("microsoft/microsoft-decision-1-20261009"), true);
-  assert.equal(isDecisionsModel("google/gemini-3.1-flash-lite-preview"), false);
+  assert.equal(isDecisionsModel("google/gemini-3.1-flash-lite"), false);
   assert.equal(isDecisionsModel(undefined), false);
 });
 

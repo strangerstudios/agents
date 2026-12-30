@@ -199,7 +199,7 @@ language:
 # rules_files paths are relative to this config dir (@include supported).
 verification:
   mode: ${STRANGER_AGENTS_GATEWAY_VERIFICATION_MODE:-off}
-  model: ${STRANGER_AGENTS_GATEWAY_VERIFIER_MODEL:-google/gemini-3.1-flash-lite-preview}
+  model: ${STRANGER_AGENTS_GATEWAY_VERIFIER_MODEL:-google/gemini-3.1-flash-lite}
   max_regens: 1
   interim: ${STRANGER_AGENTS_GATEWAY_VERIFICATION_INTERIM:-true}
   rules_files: []
@@ -494,7 +494,7 @@ model_policies:
     # OpenRouter Decisions model (e.g. typesafe/jev-1.14), which answers typed questions in
     # one fast call. Decisions needs an OpenRouter OPENAI_COMPATIBLE_BASE_URL (or
     # OPENROUTER_DECISIONS_URL) and falls back to the default chat classifier on errors.
-    classifier_model: ${STRANGER_AGENTS_GATEWAY_CLASSIFIER_MODEL:-google/gemini-3.1-flash-lite-preview}
+    classifier_model: ${STRANGER_AGENTS_GATEWAY_CLASSIFIER_MODEL:-google/gemini-3.1-flash-lite}
     # classifier_guidance: optional deployment rules for the tier classifier
     # (string or list). They override the lowest-tier preference.
     # classifier_guidance:
@@ -511,7 +511,7 @@ model_policies:
       top: ${STRANGER_AGENTS_GATEWAY_TOP_MODEL:-anthropic/claude-sonnet-5}
   admin-default:
     strategy: auto
-    classifier_model: ${STRANGER_AGENTS_GATEWAY_CLASSIFIER_MODEL:-google/gemini-3.1-flash-lite-preview}
+    classifier_model: ${STRANGER_AGENTS_GATEWAY_CLASSIFIER_MODEL:-google/gemini-3.1-flash-lite}
     minimum_tier: mid
     vision_model: ${STRANGER_AGENTS_GATEWAY_VISION_MODEL:-}
     # image_routing: upgrade (default) forces turns with images to the top tier,
