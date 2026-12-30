@@ -28,8 +28,19 @@ export function createXMessenger(xClient, {
   const recipient = authorUsername ? `@${authorUsername}` : authorId;
   const relayKey = isDM ? `x:dm:${conversationId}` : `x:mention:${conversationId}`;
   const relayLabel = isDM ? "X DM" : "X mention";
+  const maxThreadPosts = isDM
+    ? (xClient.settings?.dms?.maxMessagesPerReply ?? 3)
+    : (xClient.settings?.maxThreadPosts ?? 3);
 
-  async function deliver({ text = "", filePaths = [], extraRoots = [], skillName = null } = {}) {
+  async function deliver({
+    text = "",
+    filePaths = [],
+    extraRoots = [],
+    skillName = null,
+    allowUrls = false,
+    replyToTweetId: overrideReplyTo = null,
+    maxPosts = null,
+  } = {}) {
     if (!isDM && xClient.isConversationMuted(conversationId)) {
       xClient.logger?.log?.(
         `[agents-gateway][x] skill output suppressed (muted) conv=${conversationId}${skillName ? ` skill=${skillName}` : ""}`,
@@ -43,6 +54,10 @@ export function createXMessenger(xClient, {
     }
 
     const metadataExtra = skillName ? { source: "skill", skillName } : { source: "skill" };
+    // Per-skill x_allow_urls: true enables links for this delivery only;
+    // otherwise fall back to the X platform setting.
+    const effectiveAllowUrls = allowUrls === true ? true : null;
+
     if (isDM) {
       return xClient.postDmReply({
         text,
@@ -57,6 +72,8 @@ export function createXMessenger(xClient, {
         store,
         assistantName,
         metadataExtra,
+        allowUrls: effectiveAllowUrls,
+        maxPosts,
       });
     }
 
@@ -65,7 +82,7 @@ export function createXMessenger(xClient, {
       uploadPaths: filePaths,
       extraRoots,
       conversationId,
-      replyToTweetId,
+      replyToTweetId: overrideReplyTo || replyToTweetId,
       authorId,
       authorUsername,
       resolution,
@@ -74,6 +91,8 @@ export function createXMessenger(xClient, {
       store,
       assistantName,
       metadataExtra,
+      allowUrls: effectiveAllowUrls,
+      maxPosts,
     });
   }
 
@@ -81,9 +100,26 @@ export function createXMessenger(xClient, {
     isDM,
     conversationId,
     replyToTweetId,
+    maxThreadPosts,
 
-    async postCombined({ text = "", filePaths = [], extraRoots = [], skillName = null } = {}) {
-      return deliver({ text, filePaths, extraRoots, skillName });
+    async postCombined({
+      text = "",
+      filePaths = [],
+      extraRoots = [],
+      skillName = null,
+      allowUrls = false,
+      replyToTweetId: overrideReplyTo = null,
+      maxPosts = null,
+    } = {}) {
+      return deliver({
+        text,
+        filePaths,
+        extraRoots,
+        skillName,
+        allowUrls,
+        replyToTweetId: overrideReplyTo,
+        maxPosts,
+      });
     },
 
     async postFailure({ publicText, internalReason = "", skillName = null } = {}) {

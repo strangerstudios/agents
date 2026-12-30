@@ -1036,6 +1036,8 @@ export class XClient {
     assistantName = "Assistant",
     metadataExtra = {},
     turnResult = null,
+    allowUrls = null,
+    maxPosts = null,
   }) {
     const { workspace } = this.settings;
     if (this.isConversationMuted(conversationId)) {
@@ -1051,13 +1053,20 @@ export class XClient {
       dm: false,
     });
 
+    const effectiveAllowUrls = allowUrls === null || allowUrls === undefined
+      ? this.settings.allowUrlsInReplies
+      : Boolean(allowUrls);
+    const effectiveMaxPosts = Number.isFinite(maxPosts) && maxPosts > 0
+      ? Math.min(this.settings.maxThreadPosts, Math.floor(maxPosts))
+      : this.settings.maxThreadPosts;
+
     const formatted = stripLeadingAuthorMention(
-      markdownToXText(text, { allowUrls: this.settings.allowUrlsInReplies }),
+      markdownToXText(text, { allowUrls: effectiveAllowUrls }),
       authorUsername,
     );
     const splitPosts = splitForX(formatted, {
       maxChars: this.settings.maxPostChars,
-      maxPosts: this.settings.maxThreadPosts,
+      maxPosts: effectiveMaxPosts,
     });
     let posts = splitPosts.length ? splitPosts : (mediaIds.length ? [""] : []);
     if (!posts.length) return { posted: false, postedIds: [], mediaCount: 0 };
@@ -1088,7 +1097,7 @@ export class XClient {
           fellBackToStandard = true;
           const fallbackPosts = splitForX(formatted, {
             maxChars: STANDARD_X_POST_CHARS,
-            maxPosts: this.settings.maxThreadPosts,
+            maxPosts: effectiveMaxPosts,
           });
           if (fallbackPosts.length) {
             this.logger.warn?.(
@@ -1153,6 +1162,8 @@ export class XClient {
     assistantName = "Assistant",
     metadataExtra = {},
     turnResult = null,
+    allowUrls = null,
+    maxPosts = null,
   }) {
     const { workspace } = this.settings;
     const dmSettings = this.settings.dms;
@@ -1166,10 +1177,17 @@ export class XClient {
       dm: true,
     });
 
-    const formatted = markdownToXText(text, { allowUrls: dmSettings.allowUrlsInReplies });
+    const effectiveAllowUrls = allowUrls === null || allowUrls === undefined
+      ? dmSettings.allowUrlsInReplies
+      : Boolean(allowUrls);
+    const effectiveMaxPosts = Number.isFinite(maxPosts) && maxPosts > 0
+      ? Math.min(dmSettings.maxMessagesPerReply, Math.floor(maxPosts))
+      : dmSettings.maxMessagesPerReply;
+
+    const formatted = markdownToXText(text, { allowUrls: effectiveAllowUrls });
     const splitChunks = splitForX(formatted, {
       maxChars: dmSettings.maxMessageChars,
-      maxPosts: dmSettings.maxMessagesPerReply,
+      maxPosts: effectiveMaxPosts,
     });
     const chunks = splitChunks.length ? splitChunks : (mediaIds.length ? [""] : []);
     if (!chunks.length) return { posted: false, postedIds: [], mediaCount: 0 };

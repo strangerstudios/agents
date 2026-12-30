@@ -218,7 +218,7 @@ ${awarenessLine}`;
       const dmSkillRule = !isAdmin
         ? ""
         : canRunXSkills
-          ? "\n- Admin media generation & skills: you CAN generate images (`imgen`) and videos (`videogen`) for this admin on X via the `run_skill` tool (NEVER via `run_command`). When `run_skill` returns `started: true`, the skill runner posts the finished image or video directly back to this X DM automatically when ready — do NOT emit your own `[UPLOAD:]` marker for it, and NEVER claim image or video generation can't run on X for an admin. There are no emoji reactions on X."
+          ? "\n- Admin skills & media generation: you CAN run permitted admin skills for this admin on X via the `run_skill` tool (NEVER via `run_command`) — including image generation (`imgen`), video generation (`videogen`), and stock research (`stock-research-x` / `stock-research`). When `run_skill` returns `started: true`, the skill runner posts the finished output and any attached image or video directly back to this X DM automatically when ready — do NOT emit your own `[UPLOAD:]` marker for it, and NEVER claim image/video generation or permitted admin skills can't run on X for an admin. There are no emoji reactions on X."
           : "\n- There are no emoji reactions on X. Skill runs are not enabled in this turn's ACL.";
       return `## Platform: X (Twitter) Direct Message
 ${runtimeLine}
@@ -234,7 +234,7 @@ ${awarenessLine}`;
       ? [
           "- Media attachments via `[UPLOAD:/absolute/path]` (PNG, JPEG, WebP, GIF, or MP4/MOV video; up to 4 static images, 1 GIF, or 1 video per post; path must come from a tool result this turn) attach to your first reply post.",
           canRunXSkills
-            ? "- Admin media generation & skills: you CAN generate images (`imgen`) and videos (`videogen`) for this admin on X via the `run_skill` tool (NEVER via `run_command`). When `run_skill` returns `started: true`, the skill runner will reply directly in this thread with the finished image or video attached when ready — answer any conversational questions concisely and mention that the render is kicking off, do NOT emit your own `[UPLOAD:]` marker for it, don't leak private info, and NEVER claim image or video generation can't run on X for an admin. There are no emoji reactions on X."
+            ? "- Admin skills & media generation: you CAN run permitted admin skills for this admin on X via the `run_skill` tool (NEVER via `run_command`) — including image generation (`imgen`), video generation (`videogen`), and stock research (`stock-research-x` / `stock-research`). When `run_skill` returns `started: true`, the skill runner will reply directly in this thread with the finished output and any attached images or video when ready — answer any conversational questions concisely and mention that the run is kicking off, do NOT emit your own `[UPLOAD:]` marker for it, don't leak private info, and NEVER claim image/video generation or permitted admin skills can't run on X for an admin. There are no emoji reactions on X."
             : "- There are no non-media file uploads, emoji reactions, or skill runs enabled in this turn's ACL.",
         ].join("\n")
       : "- Image attachments via `[UPLOAD:/absolute/path]` (PNG, JPEG, WebP, or GIF; up to 4 static images or 1 GIF per post; path must come from a tool result this turn) attach to your first reply post when permitted. There are no non-image file uploads, emoji reactions, skill runs, or media generation on X for non-admins.";

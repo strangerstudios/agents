@@ -139,63 +139,101 @@ export async function postSkillOutput({ client, channelId, threadTs, rawOutput, 
   const formatter = getFormatter(platform);
   const sections = splitReplyBreaks(rawOutput);
 
-  // X bundles caption + media into a single reply and never posts internal path
-  // or missing-file errors publicly.
+  // X bundles each section's caption + media into a single reply, chains
+  // [REPLY_BREAK] sections sequentially (starting from the triggering tweet),
+  // respects per-skill x_allow_urls, and never leaks path errors publicly.
   if (platform === "x") {
-    const combinedRaw = sections.length ? sections.join("\n\n") : String(rawOutput || "");
-    const { cleanOutput, uploadPaths } = extractUploadMarkers(combinedRaw);
-    const { valid, missing, placeholders, denied } = screenUploadPaths(uploadPaths, { allowedRoots, extraRoots });
-    for (const { path, reason } of denied) {
-      console.warn(`[skills] x upload skipped: ${path} (${reason})`);
-    }
-    for (const filePath of missing) {
-      console.warn(`[skills] x upload missing: ${filePath}`);
-    }
-    if (placeholders.length) {
-      console.warn(`[skills] x dropped placeholder upload path(s): ${placeholders.join(", ")}`);
+    const allowUrls = frontmatter?.x_allow_urls === true
+      || String(frontmatter?.x_allow_urls || "").trim().toLowerCase() === "true";
+    const xSections = sections.length ? sections : [String(rawOutput || "")];
+    let remainingPosts = Number.isFinite(client.maxThreadPosts) && client.maxThreadPosts > 0
+      ? client.maxThreadPosts
+      : Infinity;
+    let nextReplyTo = null;
+    let sectionsPosted = 0;
+    let filesUploaded = 0;
+    let totalUploadMarkers = 0;
+    let totalValidUploads = 0;
+    let totalMissing = 0;
+    let totalDenied = 0;
+    let totalPlaceholders = 0;
+    let muted = false;
+
+    for (const section of xSections) {
+      if (remainingPosts <= 0) break;
+      const { cleanOutput, uploadPaths } = extractUploadMarkers(section);
+      totalUploadMarkers += uploadPaths.length;
+      const { valid, missing, placeholders, denied } = screenUploadPaths(uploadPaths, { allowedRoots, extraRoots });
+      totalValidUploads += valid.length;
+      totalMissing += missing.length;
+      totalDenied += denied.length;
+      totalPlaceholders += placeholders.length;
+      for (const { path, reason } of denied) {
+        console.warn(`[skills] x upload skipped: ${path} (${reason})`);
+      }
+      for (const filePath of missing) {
+        console.warn(`[skills] x upload missing: ${filePath}`);
+      }
+      if (placeholders.length) {
+        console.warn(`[skills] x dropped placeholder upload path(s): ${placeholders.join(", ")}`);
+      }
+      if (!cleanOutput && !valid.length) continue;
+
+      if (typeof client.postCombined === "function") {
+        const delivered = await client.postCombined({
+          channel: channelId,
+          thread_ts: threadTs,
+          text: cleanOutput,
+          filePaths: valid,
+          extraRoots,
+          skillName,
+          allowUrls,
+          replyToTweetId: nextReplyTo,
+          maxPosts: Number.isFinite(remainingPosts) ? remainingPosts : undefined,
+        });
+        if (delivered?.muted) {
+          muted = true;
+          break;
+        }
+        if (delivered?.posted) {
+          sectionsPosted += 1;
+          filesUploaded += delivered.mediaCount || 0;
+          const ids = Array.isArray(delivered.postedIds) ? delivered.postedIds : [];
+          if (ids.length) {
+            nextReplyTo = ids[ids.length - 1];
+            if (Number.isFinite(remainingPosts)) remainingPosts -= ids.length;
+          } else if (Number.isFinite(remainingPosts)) {
+            remainingPosts -= 1;
+          }
+        }
+      } else if (cleanOutput) {
+        await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: cleanOutput });
+        sectionsPosted += 1;
+        if (Number.isFinite(remainingPosts)) remainingPosts -= 1;
+      }
     }
 
-    if (!cleanOutput && !valid.length) {
-      if (uploadPaths.length > 0 && typeof client.postFailure === "function") {
+    if (sectionsPosted === 0 && !muted && typeof client.postFailure === "function") {
+      if (totalValidUploads > 0) {
         await client.postFailure({
           channel: channelId,
           thread_ts: threadTs,
           publicText: "Couldn't finish the render this time — check the gateway logs for details.",
-          internalReason: `${skillName || "skill"}: no valid upload files (missing=${missing.length}, denied=${denied.length}, placeholders=${placeholders.length})`,
+          internalReason: `${skillName || "skill"}: X media upload failed for ${totalValidUploads} file(s)`,
           skillName,
         });
-      }
-      return { sectionsPosted: 0, filesUploaded: 0 };
-    }
-
-    if (typeof client.postCombined === "function") {
-      const delivered = await client.postCombined({
-        channel: channelId,
-        thread_ts: threadTs,
-        text: cleanOutput,
-        filePaths: valid,
-        extraRoots,
-        skillName,
-      });
-      if (!delivered?.posted && !delivered?.muted && valid.length > 0 && typeof client.postFailure === "function") {
+      } else if (totalUploadMarkers > 0) {
         await client.postFailure({
           channel: channelId,
           thread_ts: threadTs,
           publicText: "Couldn't finish the render this time — check the gateway logs for details.",
-          internalReason: `${skillName || "skill"}: X media upload failed for ${valid.length} file(s)`,
+          internalReason: `${skillName || "skill"}: no valid upload files (missing=${totalMissing}, denied=${totalDenied}, placeholders=${totalPlaceholders})`,
           skillName,
         });
       }
-      return {
-        sectionsPosted: delivered?.posted ? 1 : 0,
-        filesUploaded: delivered?.mediaCount || 0,
-      };
     }
 
-    if (cleanOutput) {
-      await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: cleanOutput });
-    }
-    return { sectionsPosted: cleanOutput ? 1 : 0, filesUploaded: 0 };
+    return { sectionsPosted, filesUploaded };
   }
 
   const isMultiReply = sections.length > 1;

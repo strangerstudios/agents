@@ -2212,10 +2212,13 @@ test("prompt-builder: admin X prompt advertises run_skill (imgen/videogen) and v
     profile: { label: "admin" },
     context: { platform: "x", isDM: false, permissionLevel: "admin", userName: "@alice", workspace: "x-test" },
   }).dynamic;
-  assert.match(adminPublic, /CAN generate images \(`imgen`\) and videos \(`videogen`\) for this admin on X via the `run_skill` tool/);
+  assert.match(adminPublic, /CAN run permitted admin skills for this admin on X via the `run_skill` tool/);
+  assert.match(adminPublic, /`imgen`/);
+  assert.match(adminPublic, /`videogen`/);
+  assert.match(adminPublic, /`stock-research-x` \/ `stock-research`/);
   assert.match(adminPublic, /NEVER via `run_command`/);
   assert.match(adminPublic, /MP4\/MOV video/);
-  assert.match(adminPublic, /NEVER claim image or video generation can't run on X for an admin/);
+  assert.match(adminPublic, /NEVER claim image\/video generation or permitted admin skills can't run on X for an admin/);
 
   const adminDm = buildSystemPromptParts({
     config,
@@ -2223,7 +2226,8 @@ test("prompt-builder: admin X prompt advertises run_skill (imgen/videogen) and v
     profile: { label: "admin" },
     context: { platform: "x", isDM: true, permissionLevel: "admin", userName: "@alice", workspace: "x-test" },
   }).dynamic;
-  assert.match(adminDm, /CAN generate images \(`imgen`\) and videos \(`videogen`\) for this admin on X via the `run_skill` tool/);
+  assert.match(adminDm, /CAN run permitted admin skills for this admin on X via the `run_skill` tool/);
+  assert.match(adminDm, /`stock-research-x` \/ `stock-research`/);
   assert.match(adminDm, /1 attachment per DM/);
 
   const nonAdminPublic = buildSystemPromptParts({
@@ -2233,7 +2237,7 @@ test("prompt-builder: admin X prompt advertises run_skill (imgen/videogen) and v
     context: { platform: "x", isDM: false, permissionLevel: "chat", userName: "@bob", workspace: "x-test" },
   }).dynamic;
   assert.match(nonAdminPublic, /no non-image file uploads, emoji reactions, skill runs, or media generation on X for non-admins/i);
-  assert.doesNotMatch(nonAdminPublic, /CAN generate images/);
+  assert.doesNotMatch(nonAdminPublic, /CAN run permitted admin skills/);
 
   const nonAdminDm = buildSystemPromptParts({
     config,
@@ -2242,5 +2246,5 @@ test("prompt-builder: admin X prompt advertises run_skill (imgen/videogen) and v
     context: { platform: "x", isDM: true, permissionLevel: "chat", userName: "@bob", workspace: "x-test" },
   }).dynamic;
   assert.match(nonAdminDm, /no file uploads, emoji reactions, or skill runs on X/i);
-  assert.doesNotMatch(nonAdminDm, /CAN generate images/);
+  assert.doesNotMatch(nonAdminDm, /CAN run permitted admin skills/);
 });

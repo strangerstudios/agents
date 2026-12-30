@@ -193,6 +193,11 @@ export function buildOutputContext({ platform, frontmatter }) {
   if (frontmatter?.output_format === "raw") return "";
 
   if (platform === "x") {
+    const allowUrls = frontmatter?.x_allow_urls === true
+      || String(frontmatter?.x_allow_urls || "").trim().toLowerCase() === "true";
+    const urlLine = allowUrls
+      ? "   - Including the published article URL is permitted; NEVER include local filesystem paths, command output, or technical logs in the visible text."
+      : "   - No URLs or bare domains, and NEVER include local filesystem paths, command output, or technical logs in the visible text.";
     return [
       "Output destination: X (Twitter) reply (public mention or DM).",
       "",
@@ -201,13 +206,13 @@ export function buildOutputContext({ platform, frontmatter }) {
       "1. Concise plain text only:",
       "   - Write 1-2 tight sentences under 240 characters.",
       "   - No Markdown (`**bold**`, `#` headings, code fences, bullet lists, or pipe tables).",
-      "   - No URLs or bare domains unless explicitly allowed, and NEVER include local filesystem paths, command output, or technical logs in the visible text.",
+      urlLine,
       "",
       "2. Attach generated media with `[UPLOAD:/absolute/path]`:",
-      "   - Put each `[UPLOAD:/absolute/path]` marker on its own line for the finished image (PNG/JPEG/WebP/GIF) or video (MP4/MOV).",
-      "   - Do not repeat the file path in the prose caption; the runner strips the marker and attaches the file together with your caption in a single X reply.",
+      "   - Put each `[UPLOAD:/absolute/path]` marker on its own line for the finished image(s) (PNG/JPEG/WebP/GIF; up to 4 static images per post) or video (MP4/MOV).",
+      "   - Do not repeat the file path in the prose caption; the runner strips the marker and attaches the file(s) together with your caption in a single X reply.",
       "",
-      "3. Don't post anywhere yourself. Don't call any X API. Just emit the caption and `[UPLOAD:...]` marker — the runner posts it.",
+      "3. Don't post anywhere yourself. Don't call any X API. Just emit the caption and `[UPLOAD:...]` marker(s) — the runner posts it.",
       "",
       "---",
       "",

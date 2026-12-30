@@ -9,6 +9,7 @@ import { XClient } from "../src/platforms/x/client.js";
 import { createXMessenger } from "../src/platforms/x/messenger.js";
 import { ActivityRelay } from "../src/platforms/relay.js";
 import { postSkillOutput } from "../src/runtime/skills/output.js";
+import { parseFrontmatter } from "../src/runtime/skills/discover.js";
 import { buildOutputContext, start as startSkillRunner, X_SKILL_FAILURE_REPLY } from "../src/runtime/skills/runner.js";
 import { registerWorkerKind } from "../src/runtime/skills/workers/index.js";
 import { buildTools } from "../src/runtime/tools.js";
@@ -542,4 +543,159 @@ test("turn-handler: skips detectSkillIntent on X so turns reach the LLM instead 
     }),
     /Unknown model policy: missing-policy/,
   );
+});
+
+test("X skill output: frontmatter x_allow_urls preserves live URLs + 3 chart PNGs in one reply; skills without it defang URLs", async () => {
+  const root = join(DIR, "stock-charts-root");
+  mkdirSync(root, { recursive: true });
+  const c1 = join(root, "acme-1yr.png");
+  const c3 = join(root, "acme-3yr.png");
+  const c5 = join(root, "acme-5yr.png");
+  writeFileSync(c1, Buffer.from("png-1yr"));
+  writeFileSync(c3, Buffer.from("png-3yr"));
+  writeFileSync(c5, Buffer.from("png-5yr"));
+
+  // Verify buildOutputContext reflects x_allow_urls (both boolean and parseFrontmatter string "true").
+  const parsedFm = parseFrontmatter("---\nname: stock-research-x\nx_allow_urls: true\n---\nbody").frontmatter;
+  assert.match(buildOutputContext({ platform: "x", frontmatter: parsedFm }), /published article URL is permitted/i);
+  assert.match(buildOutputContext({ platform: "x", frontmatter: { x_allow_urls: true } }), /published article URL is permitted/i);
+  assert.match(buildOutputContext({ platform: "x", frontmatter: {} }), /No URLs or bare domains/i);
+
+  const { xClient, postedTweets } = makeHarness({ workspace: "x-urls", allowedRoot: root, maxPostChars: 1500 });
+  assert.equal(xClient.settings.allowUrlsInReplies, false, "platform default keeps URLs defanged");
+
+  const messenger = createXMessenger(xClient, {
+    isDM: false,
+    conversationId: "9401",
+    replyToTweetId: "940100",
+    authorId: "1001",
+    authorUsername: "alice",
+    resolution: { permissionLevel: "admin" },
+    profile: { label: "admin" },
+    assistantName: "Botley",
+  });
+
+  // 1. Skill with x_allow_urls: true (parsed from YAML frontmatter) keeps live URL and attaches 3 chart PNGs in ONE tweet.
+  const withUrl = await postSkillOutput({
+    client: messenger,
+    channelId: "9401",
+    threadTs: "9401",
+    platform: "x",
+    skillName: "stock-research-x",
+    frontmatter: parsedFm,
+    allowedRoots: [root],
+    rawOutput: [
+      "ACME thesis holds with accelerating free cash flow and expanding margins. Full breakdown: https://blog.example.com/research/acme-2026",
+      `[UPLOAD:${c1}]`,
+      `[UPLOAD:${c3}]`,
+      `[UPLOAD:${c5}]`,
+    ].join("\n"),
+  });
+
+  assert.equal(withUrl.sectionsPosted, 1);
+  assert.equal(withUrl.filesUploaded, 3);
+  assert.equal(postedTweets.length, 1, "3 chart PNGs + summary + link land in ONE tweet");
+  assert.equal(postedTweets[0].reply.in_reply_to_tweet_id, "940100");
+  assert.deepEqual(postedTweets[0].media, { media_ids: ["xm_1", "xm_2", "xm_3"] });
+  assert.ok(
+    postedTweets[0].text.includes("https://blog.example.com/research/acme-2026"),
+    `expected live URL to be preserved, got: ${postedTweets[0].text}`,
+  );
+
+  // 2. Skill without x_allow_urls still defangs URLs when settings.allowUrlsInReplies is false.
+  const withoutUrl = await postSkillOutput({
+    client: messenger,
+    channelId: "9401",
+    threadTs: "9401",
+    platform: "x",
+    skillName: "imgen",
+    frontmatter: {},
+    allowedRoots: [root],
+    rawOutput: `Reference link https://blog.example.com/research/acme-2026\n[UPLOAD:${c1}]`,
+  });
+  assert.equal(withoutUrl.sectionsPosted, 1);
+  assert.equal(postedTweets.length, 2);
+  assert.ok(postedTweets[1].text.includes("blog[.]example[.]com/research/acme-2026"));
+  assert.ok(!postedTweets[1].text.includes("https://blog.example.com"));
+});
+
+test("X skill output: [REPLY_BREAK] chains replies sequentially, enforces maxThreadPosts, and stops if muted", async () => {
+  const root = join(DIR, "reply-break-root");
+  mkdirSync(root, { recursive: true });
+  const imgA = join(root, "a.png");
+  const imgB = join(root, "b.png");
+  writeFileSync(imgA, Buffer.from("png-a"));
+  writeFileSync(imgB, Buffer.from("png-b"));
+
+  const { xClient, postedTweets } = makeHarness({ workspace: "x-chain", allowedRoot: root });
+  xClient.settings.maxThreadPosts = 2;
+
+  const messenger = createXMessenger(xClient, {
+    isDM: false,
+    conversationId: "9501",
+    replyToTweetId: "950100",
+    authorId: "1001",
+    authorUsername: "alice",
+    resolution: { permissionLevel: "admin" },
+    profile: { label: "admin" },
+    assistantName: "Botley",
+  });
+
+  // 3 sections with maxThreadPosts = 2 -> posts 1 and 2 chained cleanly, drops section 3.
+  const out = await postSkillOutput({
+    client: messenger,
+    channelId: "9501",
+    threadTs: "9501",
+    platform: "x",
+    skillName: "stock-research-x",
+    frontmatter: { x_allow_urls: true },
+    allowedRoots: [root],
+    rawOutput: [
+      `Part 1 summary https://blog.example.com/p1\n[UPLOAD:${imgA}]`,
+      "[REPLY_BREAK]",
+      `Part 2 charts\n[UPLOAD:${imgB}]`,
+      "[REPLY_BREAK]",
+      "Part 3 over budget",
+    ].join("\n"),
+  });
+
+  assert.equal(out.sectionsPosted, 2);
+  assert.equal(out.filesUploaded, 2);
+  assert.equal(postedTweets.length, 2);
+  assert.equal(postedTweets[0].reply.in_reply_to_tweet_id, "950100", "section 1 replies to triggering tweet");
+  assert.deepEqual(postedTweets[0].media, { media_ids: ["xm_1"] });
+  assert.ok(postedTweets[0].text.includes("https://blog.example.com/p1"));
+  assert.equal(postedTweets[1].reply.in_reply_to_tweet_id, postedTweets[0].id, "section 2 chains off section 1");
+  assert.deepEqual(postedTweets[1].media, { media_ids: ["xm_2"] });
+
+  // Muted mid-chain stops remaining sections immediately.
+  const origPost = xClient.api.createPost.bind(xClient.api);
+  let calls = 0;
+  xClient.api.createPost = async (args) => {
+    calls += 1;
+    const res = await origPost(args);
+    if (calls === 1) xClient.muteConversation("9502", { by: "@alice" });
+    return res;
+  };
+  const messenger2 = createXMessenger(xClient, {
+    isDM: false,
+    conversationId: "9502",
+    replyToTweetId: "950200",
+    authorId: "1001",
+    authorUsername: "alice",
+    resolution: { permissionLevel: "admin" },
+    profile: { label: "admin" },
+    assistantName: "Botley",
+  });
+  const mutedOut = await postSkillOutput({
+    client: messenger2,
+    channelId: "9502",
+    threadTs: "9502",
+    platform: "x",
+    skillName: "stock-research-x",
+    allowedRoots: [root],
+    rawOutput: "First section\n[REPLY_BREAK]\nSecond section suppressed",
+  });
+  assert.equal(mutedOut.sectionsPosted, 1);
+  assert.equal(calls, 1, "muting after section 1 suppresses section 2");
 });
