@@ -191,7 +191,6 @@ export function noteOrchestratorTurn(threadId: string, prompt: TurnItem | null, 
   const lastTool = items.findLastIndex((it) => it.role === "tool" || !!it.tool);
   const assistant = (list: TurnItem[]) => list.filter((it) => it.role === "assistant" && typeof it.text === "string" && it.text).map((it) => it.text as string);
   const allTexts = assistant(items);
-  const dismissals = allTexts.flatMap(dismissalReasons);
   const since = sqliteTime(prompt?.ts);
   const filedViaApi = since
     ? !!getDb().prepare("SELECT 1 FROM orchestrator_decisions WHERE thread_id = ? AND worker_thread_id IS NULL AND created_at >= ? LIMIT 1").get(threadId, since)
@@ -208,6 +207,9 @@ export function noteOrchestratorTurn(threadId: string, prompt: TurnItem | null, 
     : filed
       ? { nudge: false, reason: "decision_filed" }
       : evaluateOrchestratorTurn({ prompt: prompt?.text ?? null, finalTexts: assistant(items.slice(lastTool + 1)), allTexts }, { mode });
+  // A ```decision-none fence counts only as the answer to a nudge: after the Stop hook's feedback, or in a turn a platform nudge started.
+  const answer = hookNote ? items.slice(items.indexOf(hookNote) + 1) : platformNudge ? items : [];
+  const dismissals = assistant(answer).flatMap(dismissalReasons);
   if (hookNote) logHookBlock(threadId, turnKey, hookNote.text as string, filed, dismissals, now);
   if (!verdict.nudge) {
     if (platformNudge && !hookNote) noteNudgeAnswered(threadId, filed, now, dismissals);

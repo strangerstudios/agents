@@ -198,9 +198,11 @@ test("detector: a ```decision-none fence dismisses the nudge and is read for its
   assert.equal(isDismissalOnly("```decision-none\nRhet", { partial: true }), true);
   assert.equal(isDismissalOnly("```decision\n{}\n```"), false);
   assert.equal(isDismissalOnly("```decision-nonesuch\n```"), false);
-  // Not a decision card, and never read as an ask.
-  assert.deepEqual(evaluateOrchestratorTurn({ finalTexts: [`Want me to merge it?\n${fence}`] }), { nudge: false, reason: "dismissed" });
+  // Never read as an ask, and outside a nudge turn it doesn't excuse a real one.
   assert.deepEqual(findUnfiledAsks(fence), []);
+  assert.deepEqual(evaluateOrchestratorTurn({ prompt: "status?", finalTexts: [`Want me to merge it?\n${fence}`] }), { nudge: true, asks: ["Want me to merge it?"] });
+  assert.deepEqual(evaluateOrchestratorTurn({ prompt: "status?", finalTexts: [fence] }), { nudge: false, reason: "no_ask" });
+  assert.deepEqual(evaluateOrchestratorTurn({ prompt: formatNudge(["Go?"]), finalTexts: [fence] }), { nudge: false, reason: "nudge_turn" });
   // Both nudges tell the agent to answer with the fence alone.
   for (const text of [formatNudge(["Go?"]), formatNudge(["Go?"], "session"), formatStopReason(["Go?"]), formatStopReason(["Go?"], "session")]) {
     assert.ok(text.includes("only a ```decision-none code block") && text.includes("no other text"), text);
@@ -367,6 +369,23 @@ test("nudges: a ```decision-none answer is logged as dismissed with its reason, 
   const hookFeedback = { id: "s47", role: "system", text: `Stop hook: ${NUDGE_MARKER} Your reply asks the user something without a decision card: "Go?".` };
   nudges.noteOrchestratorTurn("t-ask-orch", turn("u47", "status?"), [reply("a47", "Done. Go?"), hookFeedback, reply("a48", "```decision-none\n```")], now + 30);
   assert.deepEqual(nudgeRows().map((r) => [r.turn_key, r.status, r.result, r.dismiss_reason]), [["u47", "hook", "dismissed", ""]]);
+});
+
+test("nudges: a ```decision-none fence outside a nudge answer is ignored for detection and logging", () => {
+  reset();
+  const now = 1_900_000_470_000;
+  // An ordinary turn: the fence doesn't excuse a real ask, and a fence alone files nothing.
+  const res = nudges.noteOrchestratorTurn("t-ask-orch", turn("u48", "status?"), [reply("a49", "Done. Want me to merge it?\n```decision-none\nrhetorical\n```")], now);
+  assert.deepEqual(res.nudge?.asks, ["Want me to merge it?"]);
+  assert.deepEqual(nudgeRows().map((r) => [r.turn_key, r.status, r.result, r.dismiss_reason]), [["u48", "pending", null, null]]);
+  reset();
+  assert.equal(nudges.noteOrchestratorTurn("t-ask-orch", turn("u50", "status?"), [reply("a50", "```decision-none\n```")], now + 10).nudge, null);
+  assert.equal(nudgeRows().length, 0);
+  // A fence before the Stop hook's feedback isn't the answer to it.
+  reset();
+  const hookFeedback = { id: "s51", role: "system", text: `Stop hook: ${NUDGE_MARKER} Your reply asks the user something without a decision card: "Go?".` };
+  nudges.noteOrchestratorTurn("t-ask-orch", turn("u51", "status?"), [reply("a51", "Done. Go?\n```decision-none\n```"), hookFeedback, reply("a52", "Filing nothing, sorry.")], now + 20);
+  assert.deepEqual(nudgeRows().map((r) => [r.turn_key, r.status, r.result, r.dismiss_reason]), [["u51", "hook", "no_card", null]]);
 });
 
 // Claude Code's own record of a blocked Stop: a hidden isMeta prompt plus a hook_blocking_error attachment.

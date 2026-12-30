@@ -36,7 +36,7 @@ export type AskMode = "orchestrator" | "session";
 
 export type TurnVerdict =
   | { nudge: true; asks: string[] }
-  | { nudge: false; reason: "no_ask" | "decision_filed" | "nudge_turn" | "dismissed" };
+  | { nudge: false; reason: "no_ask" | "decision_filed" | "nudge_turn" };
 
 const DISMISS_RE = /(?:^|\n)[ \t]*```decision-none[ \t]*(?:\r?\n([\s\S]*?))?```[ \t]*(?=\r?\n|$)/g;
 
@@ -269,7 +269,6 @@ export function evaluateOrchestratorTurn(turn: OrchestratorTurn, opts: { mode?: 
   // Only a prompt that is just a nudge is exempt; a nudge merged into a worker digest still gets its reply checked.
   if (turn.prompt && (turn.prompt.trimStart().startsWith(NUDGE_MARKER) || /^\s*Stop hook feedback/i.test(turn.prompt))) return { nudge: false, reason: "nudge_turn" };
   if (turnFiledDecision(turn)) return { nudge: false, reason: "decision_filed" };
-  if ((turn.allTexts ?? turn.finalTexts).some((t) => dismissalReasons(t).length)) return { nudge: false, reason: "dismissed" };
   const asks: string[] = [];
   for (const t of turn.finalTexts) for (const a of findUnfiledAsks(t)) if (!asks.includes(a) && (opts.mode !== "session" || isBlockingAsk(a))) asks.push(a);
   return asks.length ? { nudge: true, asks } : { nudge: false, reason: "no_ask" };
