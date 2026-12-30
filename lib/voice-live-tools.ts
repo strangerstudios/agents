@@ -40,7 +40,79 @@ export const ALLOWED_LIVE_TOOLS = new Set<string>([
   "check_work_status",
   "list_decisions",
   "resolve_decision",
+  "peek_worker",
+  "steer_worker",
 ]);
+
+const MAX_WORKER_QUERY_CHARS = 160;
+const MAX_PEEK_WORKERS = 12;
+const MAX_PEEK_TRANSCRIPT_ITEMS = 6;
+const MAX_PEEK_SNIPPET_CHARS = 200;
+
+type WorkerMatchResult =
+  | { ok: true; worker: ManagedWorker }
+  | { ok: false; error: "worker_not_found" | "worker_ambiguous"; candidates: ManagedWorker[] };
+
+function matchManagedWorker(workers: ReadonlyArray<ManagedWorker>, rawNeedle: string): WorkerMatchResult {
+  const needle = rawNeedle.trim().toLowerCase();
+  if (!needle) {
+    return { ok: false, error: "worker_not_found", candidates: [] };
+  }
+
+  // 1. Exact workerThreadId match
+  const exactId = workers.find((w) => w.workerThreadId.toLowerCase() === needle);
+  if (exactId) return { ok: true, worker: exactId };
+
+  // 2. Exact title or roleLabel match
+  const exactTitle = workers.filter(
+    (w) =>
+      w.title.trim().toLowerCase() === needle ||
+      (w.roleLabel && w.roleLabel.trim().toLowerCase() === needle),
+  );
+  if (exactTitle.length === 1) return { ok: true, worker: exactTitle[0] };
+  if (exactTitle.length > 1) return { ok: false, error: "worker_ambiguous", candidates: exactTitle };
+
+  // 3. Substring match on workerThreadId, title, or roleLabel
+  const sub = workers.filter(
+    (w) =>
+      w.workerThreadId.toLowerCase().includes(needle) ||
+      w.title.toLowerCase().includes(needle) ||
+      (w.roleLabel && w.roleLabel.toLowerCase().includes(needle)),
+  );
+  if (sub.length === 1) return { ok: true, worker: sub[0] };
+  if (sub.length > 1) return { ok: false, error: "worker_ambiguous", candidates: sub };
+
+  // 4. All-tokens match across title + roleLabel
+  const tokens = needle.split(/\s+/).filter(Boolean);
+  if (tokens.length > 1) {
+    const tokenMatches = workers.filter((w) => {
+      const hay = `${w.title} ${w.roleLabel ?? ""} ${w.workerThreadId}`.toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    });
+    if (tokenMatches.length === 1) return { ok: true, worker: tokenMatches[0] };
+    if (tokenMatches.length > 1) return { ok: false, error: "worker_ambiguous", candidates: tokenMatches };
+  }
+
+  return { ok: false, error: "worker_not_found", candidates: [] };
+}
+
+function isSteerableWorker(w: ManagedWorker): boolean {
+  if (w.archived) return false;
+  if (w.status === "ended") return false;
+  if (w.sessionOpen === false) return false;
+  return true;
+}
+
+function clipSpokenSnippet(raw: string, maxChars: number = MAX_PEEK_SNIPPET_CHARS): string {
+  const clean = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
+}
+
+function formatWorkerCost(spentUsd: number | null | undefined): string | null {
+  if (typeof spentUsd !== "number" || !Number.isFinite(spentUsd)) return null;
+  return `$${spentUsd.toFixed(spentUsd < 0.01 && spentUsd > 0 ? 4 : 2)}`;
+}
 
 export type VerbatimVoiceTurn = {
   text: string;
@@ -742,6 +814,223 @@ export class LiveToolDispatcher {
           chosenIndex,
           optionLabel,
           prompt: `Confirm option ${chosenIndex + 1}, ${optionLabel}, for decision ${decision.seq}?`,
+        };
+      }
+
+      case "peek_worker": {
+        const rawWorkerId = typeof args.workerId === "string" ? args.workerId.trim().slice(0, MAX_WORKER_QUERY_CHARS) : "";
+        const rawQuery = typeof args.query === "string" ? args.query.trim().slice(0, MAX_WORKER_QUERY_CHARS) : "";
+        const lookupNeedle = rawWorkerId || rawQuery;
+
+        const workersRes = await this.fetchImpl(
+          `/api/orchestrator/workers?threadId=${encodeURIComponent(threadId)}`,
+        );
+        if (!workersRes.ok) {
+          return {
+            ok: false,
+            error: `Could not load managed workers (HTTP ${workersRes.status}).`,
+          };
+        }
+        if (!this.isPinnedActive()) {
+          return { ok: false, error: "paused_away" };
+        }
+        const workersData = (await workersRes.json().catch(() => ({}))) as { items?: ManagedWorker[] };
+        const allWorkers = Array.isArray(workersData.items) ? workersData.items : [];
+        const activeWorkers = allWorkers.filter((w) => !w.archived);
+        const listed = (activeWorkers.length > 0 ? activeWorkers : allWorkers).slice(0, MAX_PEEK_WORKERS);
+
+        if (!lookupNeedle) {
+          const compact = listed.map((w) => ({
+            workerId: w.workerThreadId,
+            title: w.title,
+            roleLabel: w.roleLabel ?? null,
+            status: w.status,
+            model: w.model ?? null,
+            spentUsd: w.spentUsd ?? null,
+            preview: clipSpokenSnippet(w.preview, 140),
+          }));
+          const summary =
+            compact.length === 0
+              ? "There are no managed workers on this orchestrator thread."
+              : compact
+                  .map((w) => {
+                    const cost = formatWorkerCost(w.spentUsd);
+                    const meta = [w.status, w.model, cost].filter(Boolean).join(", ");
+                    return `${w.title} (${meta})`;
+                  })
+                  .join("; ");
+          return {
+            ok: true,
+            count: compact.length,
+            workers: compact,
+            summary,
+          };
+        }
+
+        // Prefer active (non-archived) workers first; fall back to archived workers if none match.
+        let match = matchManagedWorker(activeWorkers, lookupNeedle);
+        if (!match.ok && match.error === "worker_not_found" && activeWorkers.length < allWorkers.length) {
+          match = matchManagedWorker(allWorkers, lookupNeedle);
+        }
+
+        if (!match.ok) {
+          return {
+            ok: false,
+            error: match.error,
+            message:
+              match.error === "worker_ambiguous"
+                ? "Multiple workers matched that query. Ask the user to clarify which worker they mean."
+                : "No managed worker on this orchestrator matched that name or ID.",
+            candidates: (match.candidates.length > 0 ? match.candidates : listed)
+              .slice(0, 6)
+              .map((w) => ({ workerId: w.workerThreadId, title: w.title, status: w.status })),
+          };
+        }
+
+        const worker = match.worker;
+        const transcriptRes = await this.fetchImpl(
+          `/api/sessions/${encodeURIComponent(worker.workerThreadId)}/transcript?limit=${MAX_PEEK_TRANSCRIPT_ITEMS}`,
+        ).catch(() => null);
+
+        if (!this.isPinnedActive()) {
+          return { ok: false, error: "paused_away" };
+        }
+
+        let recentTranscript: Array<{ role: string; text: string }> = [];
+        let transcriptUnavailable = false;
+        if (transcriptRes?.ok) {
+          const tData = (await transcriptRes.json().catch(() => ({}))) as {
+            items?: Array<{ role?: unknown; text?: unknown }>;
+          };
+          recentTranscript = (Array.isArray(tData.items) ? tData.items : [])
+            .map((item) => ({
+              role: typeof item?.role === "string" ? item.role : "assistant",
+              text: clipSpokenSnippet(typeof item?.text === "string" ? item.text : "", MAX_PEEK_SNIPPET_CHARS),
+            }))
+            .filter((item) => item.text.length > 0)
+            .slice(-MAX_PEEK_TRANSCRIPT_ITEMS);
+        } else {
+          transcriptUnavailable = true;
+        }
+
+        const lastAssistantSnippet =
+          [...recentTranscript].reverse().find((i) => i.role === "assistant")?.text ||
+          recentTranscript[recentTranscript.length - 1]?.text ||
+          clipSpokenSnippet(worker.preview, MAX_PEEK_SNIPPET_CHARS);
+        const costStr = formatWorkerCost(worker.spentUsd);
+        const metaParts = [
+          worker.status,
+          worker.model ? `running ${worker.model}` : null,
+          costStr ? `${costStr} spent` : null,
+        ].filter(Boolean);
+        const summary = lastAssistantSnippet
+          ? `${worker.title} is ${metaParts.join(", ")}. Latest update: ${lastAssistantSnippet}`
+          : `${worker.title} is ${metaParts.join(", ")}. No recent transcript output yet.`;
+
+        return {
+          ok: true,
+          worker: {
+            workerId: worker.workerThreadId,
+            title: worker.title,
+            roleLabel: worker.roleLabel ?? null,
+            status: worker.status,
+            model: worker.model ?? null,
+            spentUsd: worker.spentUsd ?? null,
+            preview: clipSpokenSnippet(worker.preview, 160),
+          },
+          recentTranscript,
+          ...(transcriptUnavailable ? { transcriptUnavailable: true } : {}),
+          summary,
+        };
+      }
+
+      case "steer_worker": {
+        const workerIdOrTitle =
+          typeof args.workerIdOrTitle === "string"
+            ? args.workerIdOrTitle.trim().slice(0, MAX_WORKER_QUERY_CHARS)
+            : "";
+        const rawInstruction = typeof args.instruction === "string" ? args.instruction : "";
+        const instruction = rawInstruction.trim().slice(0, MAX_SEND_TO_BRAIN_CHARS);
+        if (!workerIdOrTitle) {
+          return { ok: false, error: "worker_identifier_required" };
+        }
+        if (!instruction) {
+          return { ok: false, error: "instruction_required" };
+        }
+
+        // Security invariant: fetch the orchestrator's own worker list first and ONLY steer
+        // an active worker belonging to this browser-owned orchestrator thread (never arbitrary IDs).
+        const workersRes = await this.fetchImpl(
+          `/api/orchestrator/workers?threadId=${encodeURIComponent(threadId)}`,
+        );
+        if (!workersRes.ok) {
+          return {
+            ok: false,
+            error: `Could not verify managed workers (HTTP ${workersRes.status}).`,
+          };
+        }
+        if (!this.isPinnedActive()) {
+          return { ok: false, error: "paused_away" };
+        }
+        const workersData = (await workersRes.json().catch(() => ({}))) as { items?: ManagedWorker[] };
+        const activeWorkers = (Array.isArray(workersData.items) ? workersData.items : []).filter(
+          isSteerableWorker,
+        );
+
+        const match = matchManagedWorker(activeWorkers, workerIdOrTitle);
+        if (!match.ok) {
+          return {
+            ok: false,
+            error: match.error,
+            message:
+              match.error === "worker_ambiguous"
+                ? "Multiple active workers matched. Ask the user which worker to steer."
+                : "No active worker belonging to this orchestrator matched that name or ID.",
+            candidates: (match.candidates.length > 0 ? match.candidates : activeWorkers)
+              .slice(0, 6)
+              .map((w) => ({ workerId: w.workerThreadId, title: w.title, status: w.status })),
+          };
+        }
+
+        const target = match.worker;
+        const verbatimTurns = this.deps.getRecentVerbatimTurns?.() ?? [];
+        const finalInstruction =
+          verbatimTurns.length > 0
+            ? formatBrainHandoffMessage(instruction, verbatimTurns)
+            : instruction;
+
+        const promptRes = await this.fetchImpl(
+          `/api/sessions/${encodeURIComponent(target.workerThreadId)}/prompt`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: finalInstruction }),
+          },
+        );
+        if (!this.isPinnedActive()) {
+          return { ok: false, error: "paused_away" };
+        }
+        const promptData = (await promptRes.json().catch(() => ({}))) as { error?: string };
+        if (!promptRes.ok) {
+          return {
+            ok: false,
+            error: promptData.error || `Could not steer worker (HTTP ${promptRes.status}).`,
+            workerId: target.workerThreadId,
+            workerTitle: target.title,
+          };
+        }
+
+        if (verbatimTurns.length > 0) {
+          const lastTurnTs = verbatimTurns[verbatimTurns.length - 1].ts;
+          this.deps.onMarkBrainHandoff?.(lastTurnTs);
+        }
+
+        return {
+          ok: true,
+          workerId: target.workerThreadId,
+          workerTitle: target.title,
+          status: "steered",
+          note: "Steering instruction sent to the worker. Briefly confirm to the user.",
         };
       }
 

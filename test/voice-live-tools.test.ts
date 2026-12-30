@@ -495,3 +495,243 @@ test("M2 adjust_voice_settings validates allowlisted args, invokes handler, and 
   assert.equal(pausedRes.ok, false);
   assert.equal(pausedRes.error, "paused_away");
 });
+
+test("peek_worker lists orchestrator workers and fetches transcript snippet for a single matched worker", async () => {
+  const workers = [
+    {
+      orchestratorThreadId: "orch_1",
+      workerThreadId: "wrk_billing",
+      title: "Acme Billing Fix",
+      roleLabel: "Backend",
+      harness: "claude",
+      model: "claude-sonnet",
+      effort: "high",
+      taskId: "task_1",
+      attempt: 1,
+      spentUsd: 0.42,
+      status: "working",
+      sessionOpen: true,
+      archived: false,
+      pendingArchive: false,
+      preview: "Running unit tests on invoices",
+      pendingDecisions: 0,
+      subWorkers: 0,
+      updatedAt: "2026-12-30T14:00:00.000Z",
+      linkedAt: "2026-12-30T13:00:00.000Z",
+    },
+    {
+      orchestratorThreadId: "orch_1",
+      workerThreadId: "wrk_docs",
+      title: "Acme Docs Refresh",
+      roleLabel: "Docs",
+      harness: "claude",
+      model: "claude-sonnet",
+      effort: "medium",
+      taskId: "task_2",
+      attempt: 1,
+      spentUsd: 0.15,
+      status: "idle",
+      sessionOpen: true,
+      archived: false,
+      pendingArchive: false,
+      preview: "Updated README examples",
+      pendingDecisions: 0,
+      subWorkers: 0,
+      updatedAt: "2026-12-30T14:05:00.000Z",
+      linkedAt: "2026-12-30T13:05:00.000Z",
+    },
+  ];
+
+  const requestedUrls: string[] = [];
+  let pinned = true;
+  const dispatcher = new tools.LiveToolDispatcher({
+    getThreadId: () => "orch_1",
+    isPinnedThreadActive: () => pinned,
+    onSubmitMessage: () => {},
+    fetchImpl: (async (input: string | URL | Request) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url === "/api/orchestrator/workers?threadId=orch_1") {
+        return Response.json({ items: workers });
+      }
+      if (url === "/api/sessions/wrk_billing/transcript?limit=6") {
+        return Response.json({
+          items: [
+            { id: "i1", role: "user", text: "Fix billing rounding" },
+            { id: "i2", role: "assistant", text: "Fixed rounding and all 14 invoice tests pass." },
+          ],
+        });
+      }
+      if (url === "/api/sessions/wrk_docs/transcript?limit=6") {
+        return new Response("no transcript", { status: 404 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch,
+  });
+
+  // 1. Omitted args lists active workers with title, status, model, spentUsd, preview
+  const listRes = await dispatcher.dispatchToolCall("call_peek_list", "peek_worker", "{}");
+  assert.equal(listRes.ok, true);
+  assert.equal(listRes.count, 2);
+  const listWorkers = listRes.workers as Array<{ workerId: string; spentUsd: number }>;
+  assert.equal(listWorkers[0].workerId, "wrk_billing");
+  assert.equal(listWorkers[0].spentUsd, 0.42);
+  assert.match(String(listRes.summary), /Acme Billing Fix/);
+
+  // 2. Single match fetches transcript?limit=6 and returns concise spoken summary
+  const oneRes = await dispatcher.dispatchToolCall(
+    "call_peek_one",
+    "peek_worker",
+    JSON.stringify({ query: "billing" }),
+  );
+  assert.equal(oneRes.ok, true);
+  assert.equal((oneRes.worker as { workerId: string }).workerId, "wrk_billing");
+  assert.equal((oneRes.recentTranscript as Array<unknown>).length, 2);
+  assert.match(String(oneRes.summary), /all 14 invoice tests pass/);
+
+  // 3. Missing transcript (404) degrades gracefully to worker preview
+  const noTrRes = await dispatcher.dispatchToolCall(
+    "call_peek_docs",
+    "peek_worker",
+    JSON.stringify({ workerId: "wrk_docs" }),
+  );
+  assert.equal(noTrRes.ok, true);
+  assert.equal(noTrRes.transcriptUnavailable, true);
+  assert.match(String(noTrRes.summary), /Updated README examples/);
+
+  // 4. Ambiguous query ("Acme") refuses to guess
+  const ambRes = await dispatcher.dispatchToolCall(
+    "call_peek_amb",
+    "peek_worker",
+    JSON.stringify({ query: "Acme" }),
+  );
+  assert.equal(ambRes.ok, false);
+  assert.equal(ambRes.error, "worker_ambiguous");
+
+  // 5. pausedAway refuses peek_worker
+  pinned = false;
+  const pausedRes = await dispatcher.dispatchToolCall("call_peek_paused", "peek_worker", "{}");
+  assert.equal(pausedRes.ok, false);
+  assert.equal(pausedRes.error, "paused_away");
+
+  assert.equal(
+    requestedUrls.every((u) => u.includes("threadId=orch_1") || u.startsWith("/api/sessions/wrk_")),
+    true,
+  );
+});
+
+test("steer_worker validates active ownership on current orchestrator, rejects arbitrary IDs, and relays verbatim instruction", async () => {
+  const workers = [
+    {
+      orchestratorThreadId: "orch_1",
+      workerThreadId: "wrk_api",
+      title: "API Migration Worker",
+      roleLabel: "API",
+      harness: "claude",
+      model: "claude-sonnet",
+      effort: "high",
+      taskId: null,
+      attempt: null,
+      spentUsd: 0.25,
+      status: "working",
+      sessionOpen: true,
+      archived: false,
+      pendingArchive: false,
+      preview: "Updating endpoints",
+      pendingDecisions: 0,
+      subWorkers: 0,
+      updatedAt: "2026-12-30T14:00:00.000Z",
+      linkedAt: "2026-12-30T13:00:00.000Z",
+    },
+    {
+      orchestratorThreadId: "orch_1",
+      workerThreadId: "wrk_closed",
+      title: "Old Ended Worker",
+      roleLabel: null,
+      harness: "claude",
+      model: "claude-sonnet",
+      effort: null,
+      taskId: null,
+      attempt: null,
+      spentUsd: 0.1,
+      status: "ended",
+      sessionOpen: false,
+      archived: false,
+      pendingArchive: false,
+      preview: "Done",
+      pendingDecisions: 0,
+      subWorkers: 0,
+      updatedAt: "2026-12-30T12:00:00.000Z",
+      linkedAt: "2026-12-30T11:00:00.000Z",
+    },
+  ];
+
+  const postedPrompts: Array<{ url: string; text: string }> = [];
+  let watermarkTs = 0;
+  let verbatimTurns = [{ text: "Tell the API Migration Worker to run integration tests before pushing", ts: 1000 }];
+
+  const dispatcher = new tools.LiveToolDispatcher({
+    getThreadId: () => "orch_1",
+    onSubmitMessage: () => {},
+    getRecentVerbatimTurns: () => verbatimTurns.filter((t) => t.ts > watermarkTs),
+    onMarkBrainHandoff: (ts) => { watermarkTs = Math.max(watermarkTs, ts); },
+    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/orchestrator/workers?threadId=orch_1") {
+        return Response.json({ items: workers });
+      }
+      if (url.endsWith("/prompt") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body || "{}")) as { text?: string };
+        postedPrompts.push({ url, text: body.text || "" });
+        return Response.json({ ok: true });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch,
+  });
+
+  // 1. Arbitrary thread ID NOT in current orchestrator's worker list MUST be rejected without calling /prompt
+  const foreignRes = await dispatcher.dispatchToolCall(
+    "call_steer_foreign",
+    "steer_worker",
+    JSON.stringify({ workerIdOrTitle: "victim_other_thread", instruction: "drop everything" }),
+  );
+  assert.equal(foreignRes.ok, false);
+  assert.equal(foreignRes.error, "worker_not_found");
+  assert.equal(postedPrompts.length, 0);
+
+  // 2. Ended worker MUST be rejected
+  const endedRes = await dispatcher.dispatchToolCall(
+    "call_steer_ended",
+    "steer_worker",
+    JSON.stringify({ workerIdOrTitle: "wrk_closed", instruction: "do more" }),
+  );
+  assert.equal(endedRes.ok, false);
+  assert.equal(endedRes.error, "worker_not_found");
+  assert.equal(postedPrompts.length, 0);
+
+  // 3. Valid active worker posts to /api/sessions/<workerId>/prompt with verbatim relay
+  const okRes = await dispatcher.dispatchToolCall(
+    "call_steer_ok",
+    "steer_worker",
+    JSON.stringify({ workerIdOrTitle: "API Migration", instruction: "Run integration tests before pushing." }),
+  );
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.workerId, "wrk_api");
+  assert.equal(okRes.workerTitle, "API Migration Worker");
+  assert.equal(postedPrompts.length, 1);
+  assert.equal(postedPrompts[0].url, "/api/sessions/wrk_api/prompt");
+  assert.match(postedPrompts[0].text, /Run integration tests before pushing/);
+  assert.match(postedPrompts[0].text, /Verbatim spoken transcript/);
+  assert.equal(watermarkTs, 1000);
+
+  // 4. Direct steer with no unconsumed verbatim turns posts clean instruction text
+  verbatimTurns = [];
+  const cleanRes = await dispatcher.dispatchToolCall(
+    "call_steer_clean",
+    "steer_worker",
+    JSON.stringify({ workerIdOrTitle: "wrk_api", instruction: "Focus on pagination edge cases." }),
+  );
+  assert.equal(cleanRes.ok, true);
+  assert.equal(postedPrompts.length, 2);
+  assert.equal(postedPrompts[1].text, "Focus on pagination edge cases.");
+});

@@ -109,6 +109,7 @@ const { createVoiceDebugBus } = await import("../lib/voice-debug" + ".ts");
 const { useVoiceMode } = await import("../lib/use-voice-mode" + ".ts");
 const { WorkspaceViewMenu } = await import("../components/workspace/workspace-panel" + ".tsx");
 const { VoiceDebugPanel } = await import("../components/workspace/voice-debug-panel" + ".tsx");
+const { VoiceOrbDock } = await import("../components/voice-orb-dock" + ".tsx");
 
 setFeatures([
   { id: "chat.voice", label: "Voice mode", stage: "beta", default: false, enabled: true, override: true },
@@ -751,6 +752,263 @@ test("VoiceDebugPanel canvas drawFrame caches resolved CSS theme tokens and refr
     win.document.documentElement.style.removeProperty("--fg-elevated-border");
     win.document.documentElement.style.removeProperty("--fg-text-muted");
     win.document.documentElement.style.removeProperty("--fg-accent");
+    await m.unmount();
+  }
+});
+
+test("VoiceDebugPanel renders live cost, daily cap, context % thresholds (ok/warn/danger), and CLAIM WARN badge", async () => {
+  const m = mountContainer();
+  try {
+    const bus = createVoiceDebugBus();
+    bus.updateStatus({
+      mode: "live",
+      state: "listening",
+      peerStatus: "connected",
+      liveModel: "gpt-realtime-2.1-mini",
+      sessionCostUsd: 0.0145,
+      dailyCapUsed: 12,
+      dailyCapMax: 200,
+      contextUsedTokens: 32_000,
+      contextLimitTokens: 128_000,
+      contextWindowPct: 25,
+    });
+    bus.emit({
+      kind: "claim-warning",
+      code: "claim_warning",
+      label: "Unverified action claim — no tool ran",
+      detail: 'Matched "I deployed" (llm)',
+      text: "I deployed the fix.",
+    });
+
+    await act(async () => {
+      m.root.render(
+        React.createElement(VoiceDebugPanel, {
+          bus,
+          inputAnalyserRef: { current: null },
+          outputAnalyserRef: { current: null },
+          visible: true,
+        }),
+      );
+    });
+
+    const gauges = m.container.querySelector('[data-voice-debug-section="gauges"]');
+    assert.ok(gauges, "expected live resource gauges section");
+    assert.match(gauges.textContent || "", /Est\. \$0\.015/);
+    assert.match(gauges.textContent || "", /12\/200/);
+    assert.match(gauges.textContent || "", /25%/);
+
+    // Green (<60%)
+    const ctxElOk = m.container.querySelector("[data-context-level]") as HTMLElement | null;
+    assert.equal(ctxElOk?.getAttribute("data-context-level"), "ok");
+    assert.equal(ctxElOk?.style.color, "var(--fg-status-success-text)");
+
+    // CLAIM WARN badge rendered in Turn Verdicts feed
+    const claimBadge = [...m.container.querySelectorAll("span")].find(
+      (s) => s.textContent === "CLAIM WARN",
+    ) as HTMLElement | undefined;
+    assert.ok(claimBadge, "expected CLAIM WARN badge in verdicts");
+    assert.equal(claimBadge.style.color, "var(--fg-error-text)");
+    assert.equal(claimBadge.style.background, "var(--fg-error-bg)");
+
+    // Amber (60-80%)
+    await act(async () => {
+      bus.updateStatus({ contextUsedTokens: 89_600, contextWindowPct: 70 });
+    });
+    const ctxElWarn = m.container.querySelector("[data-context-level]") as HTMLElement | null;
+    assert.equal(ctxElWarn?.getAttribute("data-context-level"), "warn");
+    assert.equal(ctxElWarn?.style.color, "var(--fg-status-warn-text)");
+
+    // Red (>80%) with High warning tag
+    await act(async () => {
+      bus.updateStatus({ contextUsedTokens: 110_080, contextWindowPct: 86 });
+    });
+    const ctxElDanger = m.container.querySelector("[data-context-level]") as HTMLElement | null;
+    assert.equal(ctxElDanger?.getAttribute("data-context-level"), "danger");
+    assert.equal(ctxElDanger?.style.color, "var(--fg-error-text)");
+    assert.match(ctxElDanger?.textContent || "", /High/);
+  } finally {
+    await m.unmount();
+  }
+});
+
+test("useVoiceMode + useLiveVoice wire ambientWakeWord, session quota + response.done usage gauges, and anti-fabrication claimCheck guard", async () => {
+  win.localStorage.setItem(
+    VOICE_PREFS_STORAGE_KEY,
+    JSON.stringify({ mode: "live", ambientMode: true, ambientWakeWord: "Botley", voiceBargeIn: true }),
+  );
+
+  const fetchCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    fetchCalls.push({ url, body });
+    if (url === "/api/voice/realtime/session") {
+      return Response.json({
+        sdp: "v=0\r\n",
+        callId: "call_guard_1",
+        maxDurationMs: 900_000,
+        model: "gpt-realtime-2.1-mini",
+        voice: "marin",
+        quota: { usedSessions: 3, maxSessions: 200, remainingSessions: 197, windowSec: 86_400 },
+      });
+    }
+    if (url === "/api/voice/realtime/instructions") {
+      return Response.json({ instructions: "Updated server instructions" });
+    }
+    if (url === "/api/voice/claim-check") {
+      return Response.json({
+        flagged: true,
+        source: "llm",
+        matchedPhrase: "I've deployed",
+        reason: "Unverified action claim — no tool ran",
+      });
+    }
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+
+  let onLiveEvent: ((ev: Record<string, unknown>) => void) | null = null;
+  const sentClientEvents: Array<Record<string, unknown>> = [];
+  let latestVoice!: ComposerVoice;
+
+  function Harness({ onVoice }: { onVoice: (v: ComposerVoice) => void }) {
+    const v = useVoiceMode({
+      enabled: true,
+      activeThreadId: "t_live_guard",
+      agentName: "Botley",
+      assistantMessages: [],
+      transcriptReady: true,
+      isChatActive: false,
+      onSubmitMessage: () => {},
+      liveConnectWebRtc: async (opts: {
+        sdpExchange: (offerSdp: string, signal: AbortSignal) => Promise<{ sdp: string; callId?: string; maxDurationMs?: number }>;
+        onEvent: (ev: Record<string, unknown>) => void;
+      }) => {
+        onLiveEvent = opts.onEvent;
+        const ans = await opts.sdpExchange("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n", new AbortController().signal);
+        return {
+          callId: ans.callId ?? "call_guard_1",
+          send: (ev: Record<string, unknown>) => {
+            sentClientEvents.push(ev);
+            return true;
+          },
+          setTrack: async () => {},
+          close: () => {},
+        };
+      },
+    });
+    onVoice(v);
+    return React.createElement(VoiceOrbDock, { voice: v, agentName: "Botley" });
+  }
+
+  const m = mountContainer();
+  try {
+    await act(async () => {
+      m.root.render(React.createElement(Harness, { onVoice: (v: ComposerVoice) => { latestVoice = v; } }));
+    });
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+
+    // Wake Live from Ambient Standby -> triggers POST /api/voice/realtime/session with ambientMode + ambientWakeWord
+    await act(async () => { latestVoice.wakeAmbient(); });
+    await flushTicks(6);
+    assert.ok(onLiveEvent, "expected Live connection");
+
+    const sessionCall = fetchCalls.find((c) => c.url === "/api/voice/realtime/session");
+    assert.ok(sessionCall, "expected session POST");
+    assert.equal(sessionCall.body.ambientMode, true);
+    assert.equal(sessionCall.body.ambientWakeWord, "Botley");
+
+    // Quota metadata synced to debugBus
+    assert.equal(latestVoice.debugBus.getSnapshot().dailyCapUsed, 3);
+    assert.equal(latestVoice.debugBus.getSnapshot().dailyCapMax, 200);
+
+    // response.done usage updates sessionCostUsd and contextWindowPct
+    await act(async () => {
+      onLiveEvent!({
+        type: "response.done",
+        response: {
+          id: "resp_u1",
+          usage: {
+            input_tokens: 10_000,
+            output_tokens: 2_800,
+            input_token_details: { audio_tokens: 2_000, cached_tokens: 4_000 },
+            output_token_details: { audio_tokens: 2_000 },
+          },
+        },
+      });
+    });
+    const afterUsage = latestVoice.debugBus.getSnapshot();
+    assert.ok(afterUsage.sessionCostUsd > 0, "expected positive session cost estimate");
+    assert.equal(afterUsage.contextUsedTokens, 12_800);
+    assert.equal(afterUsage.contextWindowPct, 10);
+
+    // Assistant fabricates a side effect with ZERO mutating tools ran -> claimCheck triggers
+    await act(async () => {
+      onLiveEvent!({
+        type: "response.output_audio_transcript.done",
+        item_id: "item_fab_1",
+        response_id: "resp_fab_1",
+        transcript: "I've deployed the fix to staging for you.",
+      });
+    });
+    await flushTicks(5);
+
+    const claimCalls = fetchCalls.filter((c) => c.url === "/api/voice/claim-check");
+    assert.equal(claimCalls.length, 1);
+    assert.equal(latestVoice.liveClaimWarning, "Unverified action claim — no tool ran");
+    assert.ok(
+      m.container.querySelector('[data-voice-claim-warning="true"]'),
+      "expected non-blocking claim warning pill on VoiceOrbDock",
+    );
+    const claimEv = latestVoice.debugBus.getSnapshot().events.find((e) => e.kind === "claim-warning");
+    assert.ok(claimEv, "expected claim-warning event on debugBus");
+
+    // System reminder injected into Live conversation so the model doesn't double down
+    const reminderEv = sentClientEvents.find(
+      (e) =>
+        e.type === "conversation.item.create" &&
+        (e.item as { role?: string } | undefined)?.role === "system",
+    );
+    assert.ok(reminderEv, "expected system reminder conversation.item.create event");
+
+    // Updating ambientWakeWord mid-call refreshes /api/voice/realtime/instructions with the new wake word
+    await act(async () => {
+      latestVoice.updatePrefs({ ambientWakeWord: "Sparky" });
+    });
+    await flushTicks(5);
+    const instCall = fetchCalls.find((c) => c.url === "/api/voice/realtime/instructions");
+    assert.ok(instCall, "expected instructions refresh POST on wake word change");
+    assert.equal(instCall.body.ambientMode, true);
+    assert.equal(instCall.body.ambientWakeWord, "Sparky");
+
+    // Next turn where a mutating tool (send_to_brain) DOES run must NOT call claim-check
+    await act(async () => {
+      onLiveEvent!({
+        type: "response.function_call_arguments.done",
+        call_id: "call_mut_1",
+        name: "send_to_brain",
+        arguments: JSON.stringify({ request: "Deploy the fix to staging" }),
+      });
+    });
+    await flushTicks(5);
+    await act(async () => {
+      onLiveEvent!({
+        type: "response.output_audio_transcript.done",
+        item_id: "item_legit_1",
+        response_id: "resp_legit_1",
+        transcript: "I've sent that deployment request to the workspace.",
+      });
+    });
+    await flushTicks(5);
+    assert.equal(
+      fetchCalls.filter((c) => c.url === "/api/voice/claim-check").length,
+      1,
+      "claim-check must NOT fire when a mutating tool ran on the turn",
+    );
+    assert.equal(latestVoice.liveClaimWarning, null);
+
+    await act(async () => { latestVoice.stop(); });
+  } finally {
     await m.unmount();
   }
 });

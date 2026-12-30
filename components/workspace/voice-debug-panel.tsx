@@ -144,9 +144,36 @@ function verdictBadge(ev: VoiceDebugEvent): BadgeStyle {
       return { text: "TOOL", bg: "var(--fg-status-info-bg)", color: "var(--fg-status-info-text)" };
     case "tool_error":
       return { text: "TOOL ERR", bg: "var(--fg-error-bg)", color: "var(--fg-error-text)" };
+    case "claim_warning":
+      return { text: "CLAIM WARN", bg: "var(--fg-error-bg)", color: "var(--fg-error-text)" };
     default:
+      if (ev.kind === "claim-warning") {
+        return { text: "CLAIM WARN", bg: "var(--fg-error-bg)", color: "var(--fg-error-text)" };
+      }
       return { text: ev.code.toUpperCase().slice(0, 10), bg: "var(--fg-elevated)", color: "var(--fg-text-muted)" };
   }
+}
+
+function gaugeBarTone(pct: number): { fg: string; bg: string; level: "ok" | "warn" | "danger" } {
+  if (pct > 80) {
+    return { fg: "var(--fg-error-text)", bg: "var(--fg-error-bg)", level: "danger" };
+  }
+  if (pct >= 60) {
+    return { fg: "var(--fg-status-warn-text)", bg: "var(--fg-status-warn-bg)", level: "warn" };
+  }
+  return { fg: "var(--fg-status-success-text)", bg: "var(--fg-status-success-bg)", level: "ok" };
+}
+
+function formatUsdCost(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return "$0.00";
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(3)}`;
+}
+
+function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens >= 1000) return `${(tokens / 1000).toFixed(tokens >= 10_000 ? 0 : 1)}k`;
+  return String(Math.round(tokens));
 }
 
 function formatClockTime(ts: number): string {
@@ -457,7 +484,17 @@ function VoiceDebugPanelInner({
   }, [bus, inputAnalyserRef, outputAnalyserRef, visible]);
 
   const verdictEvents = useMemo(
-    () => snap.events.filter((e) => e.kind === "verdict" || e.kind === "barge" || e.kind === "tool").slice().reverse(),
+    () =>
+      snap.events
+        .filter(
+          (e) =>
+            e.kind === "verdict" ||
+            e.kind === "barge" ||
+            e.kind === "tool" ||
+            e.kind === "claim-warning",
+        )
+        .slice()
+        .reverse(),
     [snap.events],
   );
 
@@ -583,6 +620,121 @@ function VoiceDebugPanelInner({
           </span>
         )}
       </div>
+
+      {/* 1b. Live Session Cost, Daily Cap & Context-Window Gauges */}
+      {(snap.mode === "live" || snap.sessionCostUsd > 0 || snap.dailyCapMax !== null || snap.contextUsedTokens > 0) && (() => {
+        const capUsed = snap.dailyCapUsed;
+        const capMax = snap.dailyCapMax;
+        const capPct =
+          capUsed !== null && capMax !== null && capMax > 0
+            ? Math.min(100, Math.round((capUsed / capMax) * 1000) / 10)
+            : 0;
+        const capTone = gaugeBarTone(capPct);
+        const ctxPct = Math.max(0, Math.min(100, snap.contextWindowPct));
+        const ctxTone = gaugeBarTone(ctxPct);
+
+        return (
+          <div
+            aria-label="Live voice resource gauges"
+            className="flex shrink-0 min-w-0 flex-col gap-2 rounded-md border p-2"
+            data-voice-debug-section="gauges"
+            style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-elevated)" }}
+          >
+            <div className="flex min-w-0 items-center justify-between gap-2 text-[10px]">
+              <span className="font-semibold uppercase tracking-wider" style={{ color: "var(--fg-text-muted)" }}>
+                Session &amp; Quota
+              </span>
+              <span
+                className="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums"
+                data-voice-gauge="session-cost"
+                style={{ background: "var(--fg-input-bg)", color: "var(--fg-text)" }}
+                title="Estimated Live session token spend (USD)"
+              >
+                Est. {formatUsdCost(snap.sessionCostUsd)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {/* Daily Cap Gauge */}
+              <div className="flex min-w-0 flex-col gap-1" data-voice-gauge="daily-cap">
+                <div className="flex items-center justify-between gap-1 text-[10px] tabular-nums">
+                  <span className="font-medium" style={{ color: "var(--fg-text-muted)" }}>
+                    Daily cap
+                  </span>
+                  <span
+                    className="font-mono font-semibold"
+                    style={{ color: capMax !== null ? capTone.fg : "var(--fg-text-dim)" }}
+                  >
+                    {capUsed !== null && capMax !== null ? `${capUsed}/${capMax}` : "—"}
+                  </span>
+                </div>
+                <div
+                  aria-label="Daily session cap usage"
+                  aria-valuemax={capMax ?? 100}
+                  aria-valuemin={0}
+                  aria-valuenow={capUsed ?? 0}
+                  className="h-1.5 w-full overflow-hidden rounded-full"
+                  role="progressbar"
+                  style={{ background: "var(--fg-input-bg)" }}
+                >
+                  <div
+                    className="h-full rounded-full transition-[width] duration-200"
+                    style={{
+                      width: `${capMax !== null ? Math.min(100, capPct) : 0}%`,
+                      background: capTone.fg,
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Context Window % Gauge */}
+              <div className="flex min-w-0 flex-col gap-1" data-voice-gauge="context-window">
+                <div className="flex items-center justify-between gap-1 text-[10px] tabular-nums">
+                  <span className="font-medium" style={{ color: "var(--fg-text-muted)" }}>
+                    Context
+                  </span>
+                  <span
+                    className="inline-flex items-center gap-1 font-mono font-semibold"
+                    data-context-level={ctxTone.level}
+                    style={{ color: ctxTone.fg }}
+                    title={`${snap.contextUsedTokens.toLocaleString()} / ${snap.contextLimitTokens.toLocaleString()} tokens`}
+                  >
+                    <span>{ctxPct.toFixed(ctxPct >= 10 || ctxPct === 0 ? 0 : 1)}%</span>
+                    <span className="text-[9px] font-normal" style={{ color: "var(--fg-text-muted)" }}>
+                      ({formatCompactTokens(snap.contextUsedTokens)}/{formatCompactTokens(snap.contextLimitTokens)})
+                    </span>
+                    {ctxTone.level === "danger" && (
+                      <span
+                        className="rounded px-1 py-0 text-[9px] font-bold uppercase"
+                        style={{ background: ctxTone.bg, color: ctxTone.fg }}
+                      >
+                        High
+                      </span>
+                    )}
+                  </span>
+                </div>
+                <div
+                  aria-label="Context window usage percent"
+                  aria-valuemax={100}
+                  aria-valuemin={0}
+                  aria-valuenow={Math.round(ctxPct)}
+                  className="h-1.5 w-full overflow-hidden rounded-full"
+                  role="progressbar"
+                  style={{ background: "var(--fg-input-bg)" }}
+                >
+                  <div
+                    className="h-full rounded-full transition-[width] duration-200"
+                    style={{
+                      width: `${ctxPct}%`,
+                      background: ctxTone.fg,
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 2. Live Audio & VAD Meter */}
       <div

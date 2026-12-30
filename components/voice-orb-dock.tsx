@@ -574,7 +574,8 @@ function VoiceOrbDockActive({
   const showDraftPreview = !isLive && (hasDraft || hasInterim || voice.transcribingDraft || voice.draftPaused);
   const liveUserText = isLive ? (voice.liveUserTranscript || "") : "";
   const liveAssistantText = isLive ? (voice.liveAssistantTranscript || "") : "";
-  const showLiveTranscript = isLive && (liveUserText.length > 0 || liveAssistantText.length > 0);
+  const liveClaimWarning = isLive ? (voice.liveClaimWarning || null) : null;
+  const showLiveTranscript = isLive && (liveUserText.length > 0 || liveAssistantText.length > 0 || Boolean(liveClaimWarning));
   const pendingDecision = isLive ? (voice.pendingDecision ?? null) : null;
   const hasCancelableWork = !isLive && (hasDraft || hasInterim || voice.draftPaused || voice.transcribingDraft || (voice.heardSpeech && !ambientStandby));
   const heading = statusHeading(
@@ -1416,10 +1417,26 @@ function VoiceOrbDockActive({
               borderColor: "var(--fg-panel-border)",
             }}
           >
-            <div className="mb-1 flex items-center justify-between gap-2">
-              <span className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: "var(--fg-text-dim)" }}>
-                Live transcript
-              </span>
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: "var(--fg-text-dim)" }}>
+                  Live transcript
+                </span>
+                {liveClaimWarning && (
+                  <span
+                    className="rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none"
+                    data-voice-claim-warning="true"
+                    role="status"
+                    style={{
+                      background: "var(--fg-status-warn-bg)",
+                      borderColor: "var(--fg-status-warn-text)",
+                      color: "var(--fg-status-warn-text)",
+                    }}
+                  >
+                    {liveClaimWarning}
+                  </span>
+                )}
+              </div>
               {voice.state === "speaking" && (
                 <span className="text-[10px] font-medium" style={{ color: "var(--fg-accent)" }}>
                   Speaking…

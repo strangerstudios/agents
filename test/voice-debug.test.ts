@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 import {
   buildDiagnosticJson,
   createVoiceDebugBus,
+  DEFAULT_REALTIME_CONTEXT_WINDOW_TOKENS,
+  estimateRealtimeTurnUsage,
   MAX_VOICE_DEBUG_EVENTS,
   MAX_VOICE_DEBUG_TEXT_CHARS,
+  VOICE_MODEL_PRICING,
 } from "../lib/voice-debug.ts";
 
 test("VoiceDebugBus enforces 150-event ring buffer cap and monotonic event IDs", () => {
@@ -167,4 +170,83 @@ test("VoiceDebugBus caps transcript text at 80 chars, strips disallowed fields, 
   assert.equal(unredacted.includeRedactedChatter, true);
   assert.equal(unredacted.events[0].text, ev.text);
   assert.ok(String(unredacted.events[0].text).startsWith("hey teammates push mid"));
+});
+
+test("estimateRealtimeTurnUsage computes model-specific cost and context percentage, and VoiceDebugBus stores gauges & claim-warning events", () => {
+  // Missing / zero usage returns null
+  assert.equal(estimateRealtimeTurnUsage(null, "gpt-realtime-2.1-mini"), null);
+  assert.equal(estimateRealtimeTurnUsage({ input_tokens: 0, output_tokens: 0 }, "gpt-realtime-2.1-mini"), null);
+
+  // gpt-realtime-2.1-mini pricing with audio, text, and cached tokens
+  const miniEst = estimateRealtimeTurnUsage(
+    {
+      input_tokens: 10_000,
+      output_tokens: 2_800,
+      input_token_details: {
+        audio_tokens: 2_000,
+        cached_tokens: 6_000,
+      },
+      output_token_details: {
+        audio_tokens: 2_000,
+      },
+    },
+    "gpt-realtime-2.1-mini",
+  );
+  assert.ok(miniEst);
+  const expectedMini =
+    (2_000 * 0.6 + 6_000 * 0.06 + 2_000 * 10.0 + 800 * 2.4 + 2_000 * 20.0) / 1_000_000;
+  assert.ok(Math.abs(miniEst.costUsd - expectedMini) < 1e-9);
+  assert.equal(miniEst.contextUsedTokens, 12_800);
+  assert.equal(miniEst.contextLimitTokens, DEFAULT_REALTIME_CONTEXT_WINDOW_TOKENS);
+  assert.equal(miniEst.contextWindowPct, 10);
+
+  // Full model (gpt-realtime-2.1 / gpt-live-1.2) is strictly higher cost than mini
+  assert.ok(VOICE_MODEL_PRICING["gpt-realtime-2.1"].audioOutputPerMillion > VOICE_MODEL_PRICING["gpt-realtime-2.1-mini"].audioOutputPerMillion);
+  assert.equal(VOICE_MODEL_PRICING["gpt-live-1.2"].contextWindowTokens, 128_000);
+  const fullEst = estimateRealtimeTurnUsage(
+    {
+      input_tokens: 100_000,
+      output_tokens: 10_000,
+      input_token_details: { audio_tokens: 10_000, cached_tokens: 50_000 },
+      output_token_details: { audio_tokens: 8_000 },
+    },
+    "gpt-realtime-2.1",
+  );
+  assert.ok(fullEst);
+  assert.ok(fullEst.costUsd > miniEst.costUsd);
+  assert.equal(fullEst.contextWindowPct, 85.9);
+
+  // VoiceDebugBus persists gauge fields & claim-warning kind into snapshot + diagnostic JSON
+  const bus = createVoiceDebugBus();
+  bus.updateStatus({
+    mode: "live",
+    sessionCostUsd: 0.0412,
+    contextUsedTokens: 110_000,
+    contextLimitTokens: 128_000,
+    contextWindowPct: 85.9,
+    dailyCapUsed: 12,
+    dailyCapMax: 200,
+  });
+  bus.emit({
+    kind: "claim-warning",
+    code: "claim_warning",
+    label: "Unverified action claim — no tool ran",
+    text: "I deployed the release.",
+  });
+  const snap = bus.getSnapshot();
+  assert.equal(snap.sessionCostUsd, 0.0412);
+  assert.equal(snap.contextWindowPct, 85.9);
+  assert.equal(snap.dailyCapUsed, 12);
+  assert.equal(snap.dailyCapMax, 200);
+  assert.equal(snap.events[0].kind, "claim-warning");
+
+  const exported = JSON.parse(buildDiagnosticJson(snap)) as {
+    status: Record<string, unknown>;
+    events: Array<{ kind: string; code: string }>;
+  };
+  assert.equal(exported.status.sessionCostUsd, 0.0412);
+  assert.equal(exported.status.dailyCapUsed, 12);
+  assert.equal(exported.status.dailyCapMax, 200);
+  assert.equal(exported.status.contextWindowPct, 85.9);
+  assert.equal(exported.events[0].kind, "claim-warning");
 });

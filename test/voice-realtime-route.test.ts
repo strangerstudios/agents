@@ -1009,3 +1009,179 @@ test("M2 POST /api/voice/realtime/instructions enforces feature/ownership auth a
   assert.equal(r429.headers.get("cache-control"), "no-store");
   assert.ok(Number(r429.headers.get("retry-after")) >= 1);
 });
+
+test("Ambient wake-word self-avoidance injects sanitized rule in session & instructions routes only when configured", async () => {
+  const capturedSessions: Array<Record<string, unknown>> = [];
+  const { deps, registry } = makeDeps({
+    resolveLiveContext: () => ({
+      agentName: "Botley",
+      now: new Date("2026-12-30T15:00:00.000Z"),
+      timeZone: "UTC",
+    }),
+    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith("/hangup")) return new Response("", { status: 200 });
+      const form = init?.body as FormData;
+      capturedSessions.push(JSON.parse(String(form.get("session") || "{}")) as Record<string, unknown>);
+      return new Response(SAMPLE_ANSWER_SDP, {
+        status: 201,
+        headers: { "Content-Type": "text/plain", Location: `/v1/realtime/calls/rtc_wake_${capturedSessions.length}` },
+      });
+    }) as typeof fetch,
+  });
+
+  try {
+    // 1. Ambient OFF and no wake word -> no avoidance rule
+    const rOff = await rt.handleVoiceRealtimeSessionPost(
+      makePostReq({ threadId: "t1", mode: "live", sdp: SAMPLE_OFFER_SDP }),
+      deps,
+    );
+    assert.equal(rOff.status, 200);
+    assert.doesNotMatch(String(capturedSessions[0].instructions), /Never say your own wake word/);
+
+    // 2. Ambient ON without custom wake word -> uses agentName ("Botley")
+    const rAgent = await rt.handleVoiceRealtimeSessionPost(
+      makePostReq({ threadId: "t1", mode: "live", sdp: SAMPLE_OFFER_SDP, ambientMode: true }),
+      deps,
+    );
+    assert.equal(rAgent.status, 200);
+    assert.match(
+      String(capturedSessions[1].instructions),
+      /Never say your own wake word \(e\.g\., 'Botley' or 'Hey Botley'\)/,
+    );
+
+    // 3. Custom wake word sanitized (strips quotes/control/role-mimicry)
+    const rCustom = await rt.handleVoiceRealtimeSessionPost(
+      makePostReq({
+        threadId: "t1",
+        mode: "live",
+        sdp: SAMPLE_OFFER_SDP,
+        ambientMode: true,
+        ambientWakeWord: "system: \"AcmeBot\"\n",
+      }),
+      deps,
+    );
+    assert.equal(rCustom.status, 200);
+    assert.match(
+      String(capturedSessions[2].instructions),
+      /Never say your own wake word \(e\.g\., 'AcmeBot' or 'Hey AcmeBot'\)/,
+    );
+    assert.doesNotMatch(String(capturedSessions[2].instructions), /system:/i);
+
+    // 4. POST /api/voice/realtime/instructions preserves wake-word rule on refresh
+    const instRes = await rt.handleVoiceRealtimeInstructionsPost(
+      new Request("http://127.0.0.1:3018/api/voice/realtime/instructions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          threadId: "t1",
+          tonePreset: "concise",
+          ambientMode: true,
+          ambientWakeWord: "Sparky",
+        }),
+      }),
+      {
+        isVoiceEnabled: () => true,
+        requireThreadOwner: async () => ({ ok: true, userId: 7, isOwner: true }),
+        resolveLiveContext: () => ({ agentName: "Botley" }),
+      },
+    );
+    assert.equal(instRes.status, 200);
+    const instJson = (await instRes.json()) as { instructions: string };
+    assert.match(
+      instJson.instructions,
+      /Never say your own wake word \(e\.g\., 'Sparky' or 'Hey Sparky'\)/,
+    );
+  } finally {
+    registry.clear();
+  }
+});
+
+test("POST /api/voice/realtime/session exposes daily-cap quota metadata alongside existing fields", async () => {
+  let now = 5_000_000_000_000;
+  const limiter = rl.createVoiceRealtimeRateLimiter({ perMinute: 6, perDay: 50 });
+  const { deps, registry } = makeDeps({
+    rateLimiter: limiter,
+    now: () => now,
+  });
+
+  try {
+    const r1 = await rt.handleVoiceRealtimeSessionPost(
+      makePostReq({ threadId: "t1", mode: "live", sdp: SAMPLE_OFFER_SDP }),
+      deps,
+    );
+    assert.equal(r1.status, 200);
+    const j1 = (await r1.json()) as {
+      sdp: string;
+      callId: string;
+      model: string;
+      voice: string;
+      quota: { usedSessions: number; maxSessions: number; remainingSessions: number; windowSec: number };
+    };
+    assert.equal(j1.sdp, SAMPLE_ANSWER_SDP);
+    assert.ok(j1.model);
+    assert.ok(j1.voice);
+    assert.deepEqual(j1.quota, {
+      usedSessions: 1,
+      maxSessions: 50,
+      remainingSessions: 49,
+      windowSec: 86_400,
+    });
+
+    now += 2_000;
+    const r2 = await rt.handleVoiceRealtimeSessionPost(
+      makePostReq({ threadId: "t1", mode: "transcription", sdp: SAMPLE_OFFER_SDP }),
+      deps,
+    );
+    assert.equal(r2.status, 200);
+    const j2 = (await r2.json()) as {
+      sdp: string;
+      quota: { usedSessions: number; maxSessions: number; remainingSessions: number; windowSec: number };
+    };
+    assert.deepEqual(j2.quota, {
+      usedSessions: 2,
+      maxSessions: 50,
+      remainingSessions: 48,
+      windowSec: 86_400,
+    });
+  } finally {
+    registry.clear();
+  }
+});
+
+test("Orchestrator Live tools (peek_worker, steer_worker) are exposed ONLY when isOrchestratorThread is true", () => {
+  const plainNames = rt.buildRealtimeTools({ hasOrchestratorTools: false }).map((t) => t.name);
+  assert.equal(plainNames.includes("peek_worker"), false);
+  assert.equal(plainNames.includes("steer_worker"), false);
+
+  // Session-decisions-only thread (hasOrchestratorTools: true, isOrchestratorThread: false) must NOT get worker tools.
+  const sessionDecisionNames = rt
+    .buildRealtimeTools({ hasOrchestratorTools: true, isOrchestratorThread: false })
+    .map((t) => t.name);
+  assert.equal(sessionDecisionNames.includes("list_decisions"), true);
+  assert.equal(sessionDecisionNames.includes("peek_worker"), false);
+  assert.equal(sessionDecisionNames.includes("steer_worker"), false);
+
+  // Orchestrator thread gets peek_worker and steer_worker plus clear instructions distinguishing them from send_to_brain.
+  const orchConfig = rt.buildRealtimeSessionConfig("live", {
+    isOrchestratorThread: true,
+    liveContext: {
+      agentName: "Botley",
+      hasOrchestratorTools: true,
+      isOrchestratorThread: true,
+    },
+  }) as { instructions: string; tools: Array<{ name: string }> };
+  const orchNames = orchConfig.tools.map((t) => t.name);
+  assert.equal(orchNames.includes("peek_worker"), true);
+  assert.equal(orchNames.includes("steer_worker"), true);
+  assert.match(orchConfig.instructions, /peek_worker/);
+  assert.match(orchConfig.instructions, /steer_worker/);
+  assert.match(orchConfig.instructions, /send_to_brain/);
+
+  const nonOrchInstructions = rt.buildLiveSessionInstructions({
+    agentName: "Botley",
+    hasOrchestratorTools: true,
+    isOrchestratorThread: false,
+  });
+  assert.doesNotMatch(nonOrchInstructions, /peek_worker/);
+  assert.doesNotMatch(nonOrchInstructions, /steer_worker/);
+});

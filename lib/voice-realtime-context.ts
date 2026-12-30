@@ -44,7 +44,9 @@ export function resolveThreadLiveContext(
   const agentId = thread?.agent_id ?? null;
   const agent = agentId ? getAgent(agentId) : null;
   const agentName = agent?.name || appConfig.name || "Assistant";
-  const hasOrchestratorTools = decisionModeOf(threadId) !== null;
+  const decisionMode = decisionModeOf(threadId);
+  const hasOrchestratorTools = decisionMode !== null;
+  const isOrchestratorThread = decisionMode === "orchestrator";
   const hasWorkspaceFiles = checkThreadWorkspaceFilesAccess(threadId, { userId, isAdmin }).ok;
   const workspace = thread?.workspace_id ? getWorkspace(thread.workspace_id) : null;
   const workspaceName = workspace?.name ?? null;
@@ -75,6 +77,7 @@ export function resolveThreadLiveContext(
     appName: appConfig.name || null,
     appUrl: appConfig.url || null,
     hasOrchestratorTools,
+    isOrchestratorThread,
     hasWorkspaceFiles,
     recapLines: recapLines.slice(-6),
   };

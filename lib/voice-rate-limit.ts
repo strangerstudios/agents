@@ -19,6 +19,13 @@ export type VoiceRateLimitResult =
   | { allowed: true }
   | { allowed: false; retryAfterSec: number; reason: "minute" | "day" };
 
+export type VoiceDailyQuota = {
+  usedSessions: number;
+  maxSessions: number;
+  remainingSessions: number;
+  windowSec: number;
+};
+
 /** Sliding-window per-user rate limiter enforcing both per-minute and per-day ceilings. */
 export class VoiceUserRateLimiter {
   readonly perMinute: number;
@@ -28,6 +35,26 @@ export class VoiceUserRateLimiter {
   constructor(opts: VoiceRateLimitOptions = {}) {
     this.perMinute = Math.max(1, Math.floor(opts.perMinute ?? DEFAULT_VOICE_REALTIME_PER_MINUTE));
     this.perDay = Math.max(1, Math.floor(opts.perDay ?? DEFAULT_VOICE_REALTIME_PER_DAY));
+  }
+
+  /** Inspect current rolling 24-hour session usage & limit metadata for `userId`. */
+  getQuota(userId: number | string, nowMs: number = Date.now()): VoiceDailyQuota {
+    const key = String(userId);
+    const dayCutoff = nowMs - DAY_MS;
+    const existing = this.buckets.get(key) ?? [];
+    const pruned = existing.filter((ts) => ts > dayCutoff);
+    if (pruned.length === 0) {
+      this.buckets.delete(key);
+    } else if (pruned.length !== existing.length) {
+      this.buckets.set(key, pruned);
+    }
+    const usedSessions = pruned.length;
+    return {
+      usedSessions,
+      maxSessions: this.perDay,
+      remainingSessions: Math.max(0, this.perDay - usedSessions),
+      windowSec: Math.round(DAY_MS / 1000),
+    };
   }
 
   /** Attempt to consume one request token for `userId` at `nowMs`. */

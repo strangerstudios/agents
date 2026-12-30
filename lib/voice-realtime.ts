@@ -11,9 +11,11 @@
 import { randomUUID } from "node:crypto";
 import {
   ALLOWED_VOICE_OVERRIDES,
+  AMBIENT_WAKE_WORD_MAX_CHARS,
   clampVoiceSpeechRate,
   normalizeVoiceOverride,
   normalizeVoiceTonePreset,
+  resolveAmbientWakePhrase,
   resolveLiveTurnDetection,
   sanitizeVoiceCustomStyleNote,
   type LiveTurnDetectionConfig,
@@ -101,6 +103,8 @@ export type RealtimeSessionRequestInput = {
   speechRate?: number;
   tonePreset?: VoiceTonePreset;
   customStyleNote?: string;
+  ambientMode?: boolean;
+  ambientWakeWord?: string;
 };
 
 export type LiveRecapLine = {
@@ -116,13 +120,29 @@ export type LiveSessionContext = {
   appName?: string | null;
   appUrl?: string | null;
   hasOrchestratorTools?: boolean;
+  /** True only when the active thread is an orchestrator thread (exposes peek_worker / steer_worker). */
+  isOrchestratorThread?: boolean;
   hasWorkspaceFiles?: boolean;
   recapLines?: LiveRecapLine[];
   tonePreset?: VoiceTonePreset;
   customStyleNote?: string;
+  ambientMode?: boolean;
+  ambientWakeWord?: string;
   now?: Date;
   timeZone?: string;
 };
+
+/** Sanitize an optional client-supplied ambient wake word to a short, injection-safe spoken phrase. */
+export function sanitizeAmbientWakeWord(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f"'`[\]{}()<>\\]+/g, " ")
+    .replace(/\b(?:system|assistant|developer|user)\s*:/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, AMBIENT_WAKE_WORD_MAX_CHARS);
+  return cleaned || undefined;
+}
 
 /** Scrub secret-looking tokens and SDP payloads before writing any diagnostic string to logs. */
 export function sanitizeRealtimeLogDetail(raw: string): string {
@@ -218,6 +238,8 @@ export function validateRealtimeSessionRequest(body: unknown): RealtimeSessionRe
   let speechRate: number | undefined;
   let tonePreset: VoiceTonePreset | undefined;
   let customStyleNote: string | undefined;
+  let ambientMode: boolean | undefined;
+  let ambientWakeWord: string | undefined;
   if (obj.mode === "live") {
     if (typeof obj.pace === "string" && ALLOWED_LIVE_PACES.has(obj.pace as VoiceCadence)) {
       pace = obj.pace as VoiceCadence;
@@ -241,6 +263,11 @@ export function validateRealtimeSessionRequest(body: unknown): RealtimeSessionRe
     }
     const sanitizedNote = sanitizeVoiceCustomStyleNote(obj.customStyleNote);
     if (sanitizedNote) customStyleNote = sanitizedNote;
+    if (typeof obj.ambientMode === "boolean") {
+      ambientMode = obj.ambientMode;
+    }
+    const sanitizedWake = sanitizeAmbientWakeWord(obj.ambientWakeWord);
+    if (sanitizedWake) ambientWakeWord = sanitizedWake;
   }
 
   return {
@@ -253,6 +280,8 @@ export function validateRealtimeSessionRequest(body: unknown): RealtimeSessionRe
     ...(speechRate !== undefined ? { speechRate } : {}),
     ...(tonePreset !== undefined ? { tonePreset } : {}),
     ...(customStyleNote !== undefined ? { customStyleNote } : {}),
+    ...(ambientMode !== undefined ? { ambientMode } : {}),
+    ...(ambientWakeWord !== undefined ? { ambientWakeWord } : {}),
   };
 }
 
@@ -446,9 +475,17 @@ function formatLiveClock(now: Date, timeZone?: string): string {
 
 /** Build thread-appropriate strict function tool schemas for Mode B Live speech-to-speech. */
 export function buildLiveSessionTools(
-  opts: boolean | { hasOrchestratorTools?: boolean; hasWorkspaceFiles?: boolean },
+  opts:
+    | boolean
+    | {
+        hasOrchestratorTools?: boolean;
+        isOrchestratorThread?: boolean;
+        hasWorkspaceFiles?: boolean;
+      },
 ): Array<Record<string, unknown>> {
-  const hasOrchestratorTools = typeof opts === "boolean" ? opts : Boolean(opts.hasOrchestratorTools);
+  const isOrchestratorThread = typeof opts === "boolean" ? false : Boolean(opts.isOrchestratorThread);
+  const hasOrchestratorTools =
+    typeof opts === "boolean" ? opts : Boolean(opts.hasOrchestratorTools || opts.isOrchestratorThread);
   const hasWorkspaceFiles = typeof opts === "boolean" ? false : Boolean(opts.hasWorkspaceFiles);
 
   const tools: Array<Record<string, unknown>> = [
@@ -549,7 +586,7 @@ export function buildLiveSessionTools(
 
   if (!hasOrchestratorTools) return tools;
 
-  return [
+  const orchTools: Array<Record<string, unknown>> = [
     ...tools,
     {
       type: "function",
@@ -595,7 +632,63 @@ export function buildLiveSessionTools(
       },
     },
   ];
+
+  if (isOrchestratorThread) {
+    orchTools.push(
+      {
+        type: "function",
+        name: "peek_worker",
+        description:
+          "Inspect managed workers on this orchestrator thread. Omit parameters to list active/recent workers (title, status, model, spend, preview), or pass workerId or query to inspect a specific worker and read its recent transcript snippet.",
+        parameters: {
+          type: "object",
+          properties: {
+            workerId: {
+              type: "string",
+              maxLength: 128,
+              description: "Optional exact worker thread ID belonging to this orchestrator.",
+            },
+            query: {
+              type: "string",
+              maxLength: 160,
+              description: "Optional worker title, role label, or partial ID to match.",
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+      {
+        type: "function",
+        name: "steer_worker",
+        description:
+          "Send a direct steering instruction to a specific active managed worker belonging to this orchestrator thread. Preserve the user's exact instruction verbatim without fabricating details; use send_to_brain instead for top-level orchestrator tasks or spawning new workers.",
+        parameters: {
+          type: "object",
+          properties: {
+            workerIdOrTitle: {
+              type: "string",
+              maxLength: 160,
+              description: "Exact worker thread ID or title/role matching a single active worker on this orchestrator thread.",
+            },
+            instruction: {
+              type: "string",
+              maxLength: 4000,
+              description:
+                "Faithful verbatim steering instruction from the user for the target worker without inventing requirements or caveats.",
+            },
+          },
+          required: ["workerIdOrTitle", "instruction"],
+          additionalProperties: false,
+        },
+      },
+    );
+  }
+
+  return orchTools;
 }
+
+/** Alias for `buildLiveSessionTools`. */
+export const buildRealtimeTools = buildLiveSessionTools;
 
 /** Build bounded recent thread recap lines from server-side message records. */
 export function buildBoundedRecapText(
@@ -655,10 +748,27 @@ export function buildLiveSessionInstructions(ctx: LiveSessionContext = {}): stri
     );
   }
 
-  if (ctx.hasOrchestratorTools) {
+  if (ctx.hasOrchestratorTools || ctx.isOrchestratorThread) {
     ruleLines.push(
       "- Use check_work_status or list_decisions when asked about active workers or open decision cards.",
       "- For resolve_decision: ALWAYS propose first by calling resolve_decision with the exact decisionId and explicit 0-based chosenIndex, then ask the user aloud to confirm and wait for their explicit spoken yes or tap. High-priority, irreversible, and action cards are tap-only on screen — tell the user to tap the card instead.",
+    );
+  }
+
+  if (ctx.isOrchestratorThread) {
+    ruleLines.push(
+      "- Use peek_worker to inspect managed workers on this orchestrator thread (omit args to list workers, or pass workerId/query to read one worker's recent transcript).",
+      "- Use steer_worker ONLY when the user explicitly wants to send a steering instruction to a specific active managed worker (pass workerIdOrTitle and the user's verbatim instruction without fabricating details); use send_to_brain instead for top-level orchestrator tasks, spawning workers, or general workspace work.",
+    );
+  }
+
+  const sanitizedWakeWord = sanitizeAmbientWakeWord(ctx.ambientWakeWord);
+  const wakeWordForAvoidance =
+    sanitizedWakeWord ??
+    (ctx.ambientMode ? (resolveAmbientWakePhrase(undefined, agentName) ?? agentName) : undefined);
+  if (wakeWordForAvoidance) {
+    ruleLines.push(
+      `- Never say your own wake word (e.g., '${wakeWordForAvoidance}' or 'Hey ${wakeWordForAvoidance}') out loud in spoken replies, because speaker audio can self-trigger the microphone.`,
     );
   }
 
@@ -720,6 +830,7 @@ export function buildRealtimeSessionConfig(
     speechRate?: number;
     asrVocabHints?: string;
     liveContext?: LiveSessionContext;
+    isOrchestratorThread?: boolean;
     livePace?: VoiceCadence;
     liveSensitivity?: VoiceLiveSensitivity;
   } = {},
@@ -746,7 +857,12 @@ export function buildRealtimeSessionConfig(
       const model = resolveRealtimeLiveModel(opts.liveModel);
       const liveTranscribeModel = resolveRealtimeLiveTranscribeModel(opts.liveTranscribeModel);
       const language = resolveRealtimeTranscribeLanguage(opts.transcribeLanguage);
-      const liveContext = opts.liveContext ?? {};
+      const liveContext: LiveSessionContext = {
+        ...(opts.liveContext ?? {}),
+        ...(opts.isOrchestratorThread !== undefined
+          ? { isOrchestratorThread: opts.isOrchestratorThread }
+          : {}),
+      };
       const voice = resolveRealtimeLiveVoice(opts.liveVoice, opts.ttsVoice, {
         voiceOverride: opts.voiceOverride,
         agentVoice: liveContext.agentVoice,
@@ -758,6 +874,7 @@ export function buildRealtimeSessionConfig(
       const instructions = buildLiveSessionInstructions(liveContext);
       const tools = buildLiveSessionTools({
         hasOrchestratorTools: Boolean(liveContext.hasOrchestratorTools),
+        isOrchestratorThread: Boolean(liveContext.isOrchestratorThread),
         hasWorkspaceFiles: Boolean(liveContext.hasWorkspaceFiles),
       });
       const { turn_detection, noise_reduction } = resolveLiveTurnDetection(
@@ -1114,6 +1231,8 @@ export async function handleVoiceRealtimeSessionPost(
       ...resolved,
       ...(input.tonePreset ? { tonePreset: input.tonePreset } : {}),
       ...(input.customStyleNote ? { customStyleNote: input.customStyleNote } : {}),
+      ...(input.ambientMode !== undefined ? { ambientMode: input.ambientMode } : {}),
+      ...(input.ambientWakeWord ? { ambientWakeWord: input.ambientWakeWord } : {}),
       now: resolved.now ?? new Date(nowMs),
     };
     asrVocabTerms = buildAsrVocabHints({
@@ -1262,6 +1381,8 @@ export async function handleVoiceRealtimeSessionPost(
     },
   });
 
+  const quota = limiter.getQuota(userId, callStartedAt);
+
   if (input.mode === "live") {
     const liveAudio = sessionConfig.audio as { output?: { voice?: string; speed?: number } } | undefined;
     return jsonNoStore({
@@ -1272,6 +1393,7 @@ export async function handleVoiceRealtimeSessionPost(
       voice: liveAudio?.output?.voice,
       ...(typeof liveAudio?.output?.speed === "number" ? { speed: liveAudio.output.speed } : {}),
       asrVocabTerms,
+      quota,
     });
   }
 
@@ -1279,6 +1401,7 @@ export async function handleVoiceRealtimeSessionPost(
     sdp: answerSdp,
     callId,
     maxDurationMs,
+    quota,
   });
 }
 
@@ -1424,6 +1547,8 @@ export async function handleVoiceRealtimeInstructionsPost(
 
   const tonePreset = normalizeVoiceTonePreset(obj.tonePreset);
   const customStyleNote = sanitizeVoiceCustomStyleNote(obj.customStyleNote);
+  const ambientMode = typeof obj.ambientMode === "boolean" ? obj.ambientMode : undefined;
+  const ambientWakeWord = sanitizeAmbientWakeWord(obj.ambientWakeWord);
   const nowMs = (deps.now ?? Date.now)();
 
   const limiter = deps.rateLimiter ?? getSharedVoiceRealtimeInstructionsRateLimiter();
@@ -1444,6 +1569,8 @@ export async function handleVoiceRealtimeInstructionsPost(
     ...resolved,
     tonePreset,
     customStyleNote,
+    ...(ambientMode !== undefined ? { ambientMode } : {}),
+    ...(ambientWakeWord ? { ambientWakeWord } : {}),
     now: resolved.now ?? new Date(nowMs),
   });
 

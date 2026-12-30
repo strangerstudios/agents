@@ -21,7 +21,168 @@ export type VoiceDebugEventKind =
   | "tool"
   | "latency"
   | "barge"
-  | "standby";
+  | "standby"
+  | "claim-warning";
+
+export const DEFAULT_REALTIME_CONTEXT_WINDOW_TOKENS = 128_000;
+
+export type VoiceModelPricing = Readonly<{
+  contextWindowTokens: number;
+  textInputPerMillion: number;
+  cachedTextInputPerMillion: number;
+  audioInputPerMillion: number;
+  cachedAudioInputPerMillion: number;
+  textOutputPerMillion: number;
+  audioOutputPerMillion: number;
+}>;
+
+/** Transparent per-model USD pricing table (per 1M tokens) and context limits for Live Realtime models. */
+export const VOICE_MODEL_PRICING: Readonly<Record<string, VoiceModelPricing>> = Object.freeze({
+  "gpt-realtime-2.1-mini": Object.freeze({
+    contextWindowTokens: DEFAULT_REALTIME_CONTEXT_WINDOW_TOKENS,
+    textInputPerMillion: 0.6,
+    cachedTextInputPerMillion: 0.06,
+    audioInputPerMillion: 10.0,
+    cachedAudioInputPerMillion: 0.3,
+    textOutputPerMillion: 2.4,
+    audioOutputPerMillion: 20.0,
+  }),
+  "gpt-realtime-2.1": Object.freeze({
+    contextWindowTokens: DEFAULT_REALTIME_CONTEXT_WINDOW_TOKENS,
+    textInputPerMillion: 4.0,
+    cachedTextInputPerMillion: 0.4,
+    audioInputPerMillion: 32.0,
+    cachedAudioInputPerMillion: 0.4,
+    textOutputPerMillion: 16.0,
+    audioOutputPerMillion: 64.0,
+  }),
+  "gpt-live-1.2": Object.freeze({
+    contextWindowTokens: DEFAULT_REALTIME_CONTEXT_WINDOW_TOKENS,
+    textInputPerMillion: 4.0,
+    cachedTextInputPerMillion: 0.4,
+    audioInputPerMillion: 32.0,
+    cachedAudioInputPerMillion: 0.4,
+    textOutputPerMillion: 16.0,
+    audioOutputPerMillion: 64.0,
+  }),
+});
+
+/** Look up pricing + context limit for a Realtime/Live model name with safe fallback. */
+export function getVoiceModelPricing(model?: string | null): VoiceModelPricing {
+  const key = String(model || "").trim().toLowerCase();
+  if (key && VOICE_MODEL_PRICING[key]) return VOICE_MODEL_PRICING[key];
+  if (key.includes("mini")) return VOICE_MODEL_PRICING["gpt-realtime-2.1-mini"];
+  if (key.includes("live-1.2")) return VOICE_MODEL_PRICING["gpt-live-1.2"];
+  if (key.includes("realtime-2.1")) return VOICE_MODEL_PRICING["gpt-realtime-2.1"];
+  return VOICE_MODEL_PRICING["gpt-realtime-2.1-mini"];
+}
+
+export type RealtimeTurnUsageEstimate = {
+  costUsd: number;
+  inputTokens: number;
+  outputTokens: number;
+  contextUsedTokens: number;
+  contextLimitTokens: number;
+  contextWindowPct: number;
+};
+
+function nonNegInt(raw: unknown): number {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+/**
+ * Parse OpenAI Realtime `response.done` `usage` payload into estimated turn cost (USD)
+ * and latest context-window usage (`input_tokens + output_tokens` vs model limit).
+ */
+export function estimateRealtimeTurnUsage(
+  usage: unknown,
+  model?: string | null,
+): RealtimeTurnUsageEstimate | null {
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
+  const u = usage as {
+    input_tokens?: unknown;
+    output_tokens?: unknown;
+    total_tokens?: unknown;
+    input_token_details?: {
+      audio_tokens?: unknown;
+      text_tokens?: unknown;
+      cached_tokens?: unknown;
+      cached_tokens_details?: {
+        audio_tokens?: unknown;
+        text_tokens?: unknown;
+      };
+    };
+    output_token_details?: {
+      audio_tokens?: unknown;
+      text_tokens?: unknown;
+    };
+  };
+
+  const inputTokens = nonNegInt(u.input_tokens);
+  const outputTokens = nonNegInt(u.output_tokens);
+  if (inputTokens === 0 && outputTokens === 0) return null;
+
+  const pricing = getVoiceModelPricing(model);
+
+  const rawInAudio = nonNegInt(u.input_token_details?.audio_tokens);
+  const rawInText = nonNegInt(u.input_token_details?.text_tokens);
+  const inputAudioTokens = Math.min(inputTokens, rawInAudio);
+  const inputTextTokens =
+    rawInText > 0
+      ? Math.min(Math.max(0, inputTokens - inputAudioTokens), rawInText)
+      : Math.max(0, inputTokens - inputAudioTokens);
+
+  const cachedTotal = Math.min(inputTokens, nonNegInt(u.input_token_details?.cached_tokens));
+  const explicitCachedText = nonNegInt(u.input_token_details?.cached_tokens_details?.text_tokens);
+  const explicitCachedAudio = nonNegInt(u.input_token_details?.cached_tokens_details?.audio_tokens);
+
+  let cachedTextTokens = 0;
+  let cachedAudioTokens = 0;
+  if (explicitCachedText > 0 || explicitCachedAudio > 0) {
+    cachedTextTokens = Math.min(inputTextTokens, explicitCachedText);
+    cachedAudioTokens = Math.min(inputAudioTokens, explicitCachedAudio);
+  } else if (cachedTotal > 0) {
+    cachedTextTokens = Math.min(inputTextTokens, cachedTotal);
+    cachedAudioTokens = Math.min(inputAudioTokens, Math.max(0, cachedTotal - cachedTextTokens));
+  }
+
+  const uncachedTextIn = Math.max(0, inputTextTokens - cachedTextTokens);
+  const uncachedAudioIn = Math.max(0, inputAudioTokens - cachedAudioTokens);
+
+  const rawOutAudio = nonNegInt(u.output_token_details?.audio_tokens);
+  const rawOutText = nonNegInt(u.output_token_details?.text_tokens);
+  const outputAudioTokens = Math.min(outputTokens, rawOutAudio);
+  const outputTextTokens =
+    rawOutText > 0
+      ? Math.min(Math.max(0, outputTokens - outputAudioTokens), rawOutText)
+      : Math.max(0, outputTokens - outputAudioTokens);
+
+  const costUsd =
+    (uncachedTextIn * pricing.textInputPerMillion +
+      cachedTextTokens * pricing.cachedTextInputPerMillion +
+      uncachedAudioIn * pricing.audioInputPerMillion +
+      cachedAudioTokens * pricing.cachedAudioInputPerMillion +
+      outputTextTokens * pricing.textOutputPerMillion +
+      outputAudioTokens * pricing.audioOutputPerMillion) /
+    1_000_000;
+
+  const contextUsedTokens = inputTokens + outputTokens;
+  const contextLimitTokens = pricing.contextWindowTokens;
+  const contextWindowPct =
+    contextLimitTokens > 0
+      ? Math.min(100, Math.round((contextUsedTokens / contextLimitTokens) * 1000) / 10)
+      : 0;
+
+  return {
+    costUsd,
+    inputTokens,
+    outputTokens,
+    contextUsedTokens,
+    contextLimitTokens,
+    contextWindowPct,
+  };
+}
 
 export type VoiceDebugPeerStatus = "off" | "standby" | "connecting" | "connected";
 export type VoiceDebugAudioGate = "closed" | "open";
@@ -91,6 +252,12 @@ export type VoiceDebugStatusFields = {
   bargeFloor: number;
   bargeThreshold: number;
   vadThreshold: number;
+  sessionCostUsd: number;
+  contextUsedTokens: number;
+  contextLimitTokens: number;
+  contextWindowPct: number;
+  dailyCapUsed: number | null;
+  dailyCapMax: number | null;
 };
 
 export type VoiceDebugSnapshot = Readonly<
@@ -134,6 +301,7 @@ const VALID_KINDS: ReadonlySet<VoiceDebugEventKind> = new Set([
   "latency",
   "barge",
   "standby",
+  "claim-warning",
 ]);
 
 const STATUS_KEYS: ReadonlyArray<keyof VoiceDebugStatusFields> = [
@@ -154,6 +322,12 @@ const STATUS_KEYS: ReadonlyArray<keyof VoiceDebugStatusFields> = [
   "bargeFloor",
   "bargeThreshold",
   "vadThreshold",
+  "sessionCostUsd",
+  "contextUsedTokens",
+  "contextLimitTokens",
+  "contextWindowPct",
+  "dailyCapUsed",
+  "dailyCapMax",
 ];
 
 // Stores full pre-truncation word count for redactable events without adding extra properties to VoiceDebugEvent.
@@ -196,6 +370,12 @@ function defaultStatus(): VoiceDebugStatusFields {
     bargeFloor: 0,
     bargeThreshold: 0.01,
     vadThreshold: 0.032,
+    sessionCostUsd: 0,
+    contextUsedTokens: 0,
+    contextLimitTokens: DEFAULT_REALTIME_CONTEXT_WINDOW_TOKENS,
+    contextWindowPct: 0,
+    dailyCapUsed: null,
+    dailyCapMax: null,
   };
 }
 
@@ -488,6 +668,12 @@ export function buildDiagnosticJson(
       bargeFloor: snapshot.bargeFloor,
       bargeThreshold: snapshot.bargeThreshold,
       vadThreshold: snapshot.vadThreshold,
+      sessionCostUsd: snapshot.sessionCostUsd,
+      contextUsedTokens: snapshot.contextUsedTokens,
+      contextLimitTokens: snapshot.contextLimitTokens,
+      contextWindowPct: snapshot.contextWindowPct,
+      dailyCapUsed: snapshot.dailyCapUsed,
+      dailyCapMax: snapshot.dailyCapMax,
     },
     counters: {
       standbyTranscribeCalls: snapshot.standbyTranscribeCalls,

@@ -106,6 +106,7 @@ export type ComposerVoice = {
   liveVoice: string | null;
   liveUserTranscript: string;
   liveAssistantTranscript: string;
+  liveClaimWarning?: string | null;
   liveConnected: boolean;
   liveSuspended: boolean;
   pendingDecision: PendingVoiceDecision | null;
@@ -4793,6 +4794,7 @@ export function useVoiceMode({
     liveVoice: liveVoice.liveVoice,
     liveUserTranscript: liveVoice.liveUserTranscript,
     liveAssistantTranscript: liveVoice.liveAssistantTranscript,
+    liveClaimWarning: liveVoice.liveClaimWarning,
     liveConnected: liveVoice.connected,
     liveSuspended: liveVoice.suspended,
     pendingDecision: liveVoice.pendingDecision,
