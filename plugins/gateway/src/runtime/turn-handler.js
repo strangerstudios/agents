@@ -48,6 +48,7 @@ import {
 import { buildTemporalContextBlock, buildRecentCalendarLine } from "./time-context.js";
 import { resolveTurnTimeoutMs, resolveFinalizeTimeoutMs } from "./turn-budget.js";
 import { wrapToolsWithRepeatGuard, resolveRepeatCallLimit, resolveRepeatCallExempt, resetRepeatGuard } from "./repeat-call-guard.js";
+import { buildToolCallBudgetNote, createToolCallBudget, resolveToolCallBudget } from "./tool-call-budget.js";
 
 function normalizeMessageRole(role) {
   return role === "assistant" ? "assistant" : "user";
@@ -1298,8 +1299,11 @@ export function remainingTurnTimeoutMs({ timeoutMs, startedAt } = {}, now = Date
  * Non-retryable errors (auth, context length, bad request) throw immediately.
  * If a provider incident ever outlasts this, the move is a deliberate config
  * swap to a direct-API deployment profile, not an automatic model change.
+ *
+ * The retry starts the model over from `args.messages`, unless
+ * `resumeMessages()` returns the messages to continue from.
  */
-async function generateTextWithRecovery(args) {
+async function generateTextWithRecovery(args, { resumeMessages = () => null } = {}) {
   try {
     return await generateText({ maxRetries: 3, ...args });
   } catch (error) {
@@ -1308,7 +1312,8 @@ async function generateTextWithRecovery(args) {
     await sleep(2500 + Math.floor(Math.random() * 1500));
     // The retry starts the model over, so calls from the failed attempt don't count.
     resetRepeatGuard(args?.tools);
-    return await generateText({ maxRetries: 2, ...args });
+    const resumed = resumeMessages();
+    return await generateText({ maxRetries: 2, ...args, ...(resumed ? { messages: resumed } : {}) });
   }
 }
 
@@ -1614,7 +1619,14 @@ export async function handleTurn({ deployment, context, text, userText = text, i
     imageAnalysisModel,
     client: skillClient,
   });
-  let activeTools = wrapToolsWithRepeatGuard(tools, {
+  // Counted inside the repeat guard, so a blocked repeat does not use up the
+  // budget; checked before it, so a refused call never counts as one that ran.
+  const callBudget = createToolCallBudget({
+    limit: resolveToolCallBudget(acl),
+    onExceeded: ({ name, limit }) => logContextEvent("tool_call_budget_exceeded", { tool: name, limit }),
+  });
+  let activeTools = wrapToolsWithRepeatGuard(callBudget.wrap(tools), {
+    refuse: callBudget.refuse,
     limit: resolveRepeatCallLimit(acl),
     exempt: resolveRepeatCallExempt(acl),
     onBlocked: ({ name, count, limit }) => logContextEvent("repeat_call_blocked", { tool: name, count, limit }),
@@ -1836,6 +1848,15 @@ export async function handleTurn({ deployment, context, text, userText = text, i
           toolResultsCompacted: true,
         });
       }
+      // Nothing more can run: write the reply now instead of spending steps on refusals.
+      if (callBudget.exhausted()) {
+        logContextEvent("tool_call_budget_final_step", { stepNumber, limit: callBudget.limit, refused: callBudget.refused });
+        return {
+          messages: [...bounded, { role: "user", content: buildToolCallBudgetNote(callBudget.limit) }],
+          activeTools: [],
+          toolChoice: "none",
+        };
+      }
       const budgeted = stepBudget.prepare({ stepNumber, messages: bounded, toolNames: loopToolNames });
       if (budgeted.messages || budgeted.activeTools) return budgeted;
       return bounded === stepMessages ? {} : { messages: bounded };
@@ -1870,11 +1891,24 @@ export async function handleTurn({ deployment, context, text, userText = text, i
     finalize: finalizeTimedOutTurn,
     abortSignal,
   };
+  let resumedAfterError = false;
   try {
     result = await runWithTurnTimeout(
-      () => generateTextWithRecovery(requestArgs()),
+      () => generateTextWithRecovery(requestArgs(), {
+        // Tools are off once the call budget is used up, so a fresh start could
+        // not fetch anything again: continue from the results already there.
+        resumeMessages: () => {
+          resumedAfterError = callBudget.exhausted();
+          return resumedAfterError ? latestStepMessages : null;
+        },
+      }),
       { ...turnTimeoutOptions, stage: "main" },
     );
+    // A resumed call only knows its own steps. Verification, uploads, the tool
+    // trace and usage read the whole turn, so give back the steps before it.
+    if (resumedAfterError && !result.timedOut) {
+      Object.defineProperty(result, "steps", { value: [...completedSteps], configurable: true });
+    }
   } catch (error) {
     if (!isContextLengthError(error)) throw error;
     contextRetryError = error;

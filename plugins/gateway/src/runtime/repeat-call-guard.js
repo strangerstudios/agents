@@ -51,9 +51,10 @@ export function resetRepeatGuard(tools) {
  * Wraps a turn's tools so an identical call (same tool, same arguments) runs
  * at most `limit` times per turn; later repeats return a nudge instead of
  * executing. A call to a tool that may change state clears the other counts.
- * limit 0 disables the guard.
+ * limit 0 disables the guard. `refuse(name)` may return a message for a call
+ * that must not run at all; such a call is not counted and resets nothing.
  */
-export function wrapToolsWithRepeatGuard(tools, { limit = DEFAULT_REPEAT_CALL_LIMIT, exempt = DEFAULT_REPEAT_CALL_EXEMPT, onBlocked = () => {} } = {}) {
+export function wrapToolsWithRepeatGuard(tools, { limit = DEFAULT_REPEAT_CALL_LIMIT, exempt = DEFAULT_REPEAT_CALL_EXEMPT, onBlocked = () => {}, refuse = () => null } = {}) {
   if (!tools || !limit) return tools;
   const exemptSet = new Set(exempt || []);
   const counts = new Map();
@@ -70,6 +71,8 @@ export function wrapToolsWithRepeatGuard(tools, { limit = DEFAULT_REPEAT_CALL_LI
       wrapped[name] = readOnly ? def : {
         ...def,
         execute: async (input, options) => {
+          const refusal = refuse(name);
+          if (refusal) return refusal;
           counts.clear();
           return execute(input, options);
         },
@@ -79,6 +82,8 @@ export function wrapToolsWithRepeatGuard(tools, { limit = DEFAULT_REPEAT_CALL_LI
     wrapped[name] = {
       ...def,
       execute: async (input, options) => {
+        const refusal = refuse(name);
+        if (refusal) return refusal;
         const key = `${name}\u0000${stableStringify(input)}`;
         const count = counts.get(key) || 0;
         if (count >= limit) {

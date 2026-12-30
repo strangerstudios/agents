@@ -249,6 +249,12 @@ acl:
       # repeat_call_limit: 3
       # Never blocked (default below); replaces the default list when set.
       # repeat_call_exempt: [run_command, run_skill]
+      # Most tool calls executed in one turn, all tools together. max_tool_steps
+      # limits model steps, but one step can ask for many calls at once. Calls
+      # past the limit are not run and the next step is the reply, without tools.
+      # Unset or 0 = no limit. The value below is only an example: pick one your
+      # tools can finish within the turn timeout.
+      # max_tool_calls: 100
     model:
       max_output_tokens: 900
       max_recovery_output_tokens: 250
