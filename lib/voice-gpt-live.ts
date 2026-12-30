@@ -453,16 +453,18 @@ export class GptLiveTranscriptBuffer {
   }
 
   /**
-   * Build the workspace-brain prompt when `session.delegation.created` fires.
-   * Advances each consumed user turn's character watermark so text already submitted can NEVER
-   * be re-emitted on a later delegation. Returns `null` when no fresh user speech (and no
-   * explicit prompt) exists — never falls back to an already-delegated turn.
+   * Build the workspace-brain delegation payload when `session.delegation.created` fires.
+   * Returns `{ prompt, userText }` where `userText` is strictly the fresh, unconsumed user speech
+   * (never containing any appended prior-assistant disambiguation suffix) so Ambient wake-word
+   * gating only evaluates what the user actually said. Advances each consumed turn's character
+   * watermark so text already submitted can NEVER be re-emitted. Returns `null` when no fresh
+   * user speech (and no explicit prompt) exists.
    */
-  buildDelegationPrompt(opts?: {
+  buildDelegationPayload(opts?: {
     explicitPrompt?: string | null;
     screenSharing?: boolean;
     offsetMs?: number | null;
-  }): string | null {
+  }): { prompt: string; userText: string } | null {
     const explicit = opts?.explicitPrompt?.trim() || "";
     const freshSlices: Array<{ turn: GptLiveTranscriptTurn; slice: string }> = [];
 
@@ -487,6 +489,8 @@ export class GptLiveTranscriptBuffer {
 
     if (!primary) return null;
 
+    const userText = freshUserText || explicit;
+
     // For short referential turns ("yes, do that"), include the prior assistant line for disambiguation.
     const wordCount = primary.split(/\s+/).filter(Boolean).length;
     if (wordCount <= 6 && latestConsumedTurn) {
@@ -496,11 +500,23 @@ export class GptLiveTranscriptBuffer {
           ? [...this.turns.slice(0, idx)].reverse().find((t) => t.role === "assistant" && t.text.trim())
           : null;
       if (prevAssistant) {
-        return `${primary}\n\n[Prior voice context — assistant said]: ${prevAssistant.text.trim().slice(0, 320)}`;
+        return {
+          userText,
+          prompt: `${primary}\n\n[Prior voice context — assistant said]: ${prevAssistant.text.trim().slice(0, 320)}`,
+        };
       }
     }
 
-    return primary;
+    return { userText, prompt: primary };
+  }
+
+  /** Backward-compatible convenience wrapper returning only the composed prompt string (or null). */
+  buildDelegationPrompt(opts?: {
+    explicitPrompt?: string | null;
+    screenSharing?: boolean;
+    offsetMs?: number | null;
+  }): string | null {
+    return this.buildDelegationPayload(opts)?.prompt ?? null;
   }
 
   clear(): void {

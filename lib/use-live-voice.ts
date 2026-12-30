@@ -1932,7 +1932,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       const { client, delegationId, explicitPrompt, offsetMs } = params;
       if (!connectedRef.current || clientRef.current !== client) return;
 
-      const prompt = gptLiveTranscriptRef.current.buildDelegationPrompt({
+      const payload = gptLiveTranscriptRef.current.buildDelegationPayload({
         explicitPrompt,
         screenSharing: screenSharingRef.current,
         offsetMs,
@@ -1952,7 +1952,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         return;
       }
 
-      if (!prompt) {
+      if (!payload) {
         client.send(
           buildGptLiveCommentaryAppendEvent({
             delegationId: delegationId || null,
@@ -1963,18 +1963,21 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         return;
       }
 
-      // Enforce Ambient wake-word / follow-up gate so un-addressed room chatter cannot trigger workspace actions.
+      const { prompt, userText } = payload;
+
+      // Enforce Ambient wake-word / follow-up gate strictly against fresh `userText` (NEVER the
+      // prior-assistant context suffix) so assistant lines naming the wake word cannot false-trigger.
       const ambientGating = isAmbientGatingActive();
       const ambientWakePhrase = ambientGating ? getActiveAmbientWakePhrase() : null;
       if (ambientGating && ambientWakePhrase) {
-        const wake = matchWakeWord(prompt, ambientWakePhrase);
+        const wake = matchWakeWord(userText, ambientWakePhrase);
         const inFollowUp = Boolean(optsRef.current.isAmbientFollowUpActive?.());
         if (!inFollowUp && !wake.matched) {
           optsRef.current.debugBus?.emit({
             kind: "verdict",
             code: "no_wake_word",
             label: "No wake word",
-            text: prompt,
+            text: userText,
             turnId: delegationId || undefined,
             redactable: true,
             counters: { droppedTurns: 1 },
@@ -1984,6 +1987,27 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
               delegationId: delegationId || null,
               content:
                 "Ambient mode is active and the wake word was not spoken. Ignore background chatter and do not act.",
+            }),
+          );
+          return;
+        }
+        // Bare wake-word-only utterance ("Hey Flint") refreshes the follow-up window without submitting work.
+        if (wake.bareWake) {
+          optsRef.current.debugBus?.emit({
+            kind: "verdict",
+            code: "bare_wake",
+            label: "Bare wake word",
+            text: userText,
+            turnId: delegationId || undefined,
+            counters: { wakeMatches: 1, acceptedTurns: 1 },
+          });
+          optsRef.current.onAmbientWake?.();
+          playVoiceEarcon(audioCtxRef.current, "ready", { enabled: optsRef.current.earconsEnabled });
+          client.send(
+            buildGptLiveThinkingAppendEvent({
+              delegationId: delegationId || null,
+              content:
+                "The user only spoke the wake word to get your attention. Acknowledge briefly and wait for their request without running workspace work.",
             }),
           );
           return;

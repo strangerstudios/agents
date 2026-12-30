@@ -157,13 +157,16 @@ test("Major 2: GptLiveTranscriptBuffer tracks char watermark so consecutive user
   // D3 with NO new user speech MUST return null (never fall back to already-delegated text!)
   assert.equal(buf.buildDelegationPrompt({ offsetMs: 4200 }), null);
 
-  // Subsequent turn with short referential confirmation pulls preceding assistant context
-  buf.appendDelta("assistant", "Should I also open a PR against dev?");
+  // Subsequent turn with short referential confirmation pulls preceding assistant context into `prompt`
+  // while keeping `userText` strictly limited to fresh user speech for Ambient wake-word gating.
+  buf.appendDelta("assistant", "Done. Botley can also open a PR against dev?");
   buf.appendDelta("user", "Yes, do that.");
-  const fourthPrompt = buf.buildDelegationPrompt();
-  assert.ok(fourthPrompt);
-  assert.match(fourthPrompt, /^Yes, do that\./);
-  assert.match(fourthPrompt, /Should I also open a PR against dev\?/);
+  const fourthPayload = buf.buildDelegationPayload();
+  assert.ok(fourthPayload);
+  assert.equal(fourthPayload.userText, "Yes, do that.");
+  assert.ok(!fourthPayload.userText.includes("Botley"));
+  assert.match(fourthPayload.prompt, /^Yes, do that\./);
+  assert.match(fourthPayload.prompt, /Done\. Botley can also open a PR against dev\?/);
 });
 
 test("GptLiveUsageTracker & estimateGptLiveUsage compute $0.05/min audio, $0.07/min audio+video, and context_window %", () => {
@@ -931,11 +934,18 @@ test("Majors 1c, 2, 3 & Minors 1, 2, 5, 6: GPT-Live hook enforces maxDuration, o
     assert.ok(stoppedVideoTracks >= 1, "declined video track must be stopped immediately");
     assert.ok(errors.some((e) => e && /declined video/i.test(e)));
 
-    // Major 3: Ambient mode blocks un-woken delegation chatter, allows wake-word & follow-up delegations
+    // Major 3: Ambient mode blocks un-woken delegation chatter, even when prior assistant text mentions
+    // the wake word at a sentence start (which gets appended to short user turns for brain context!)
     await act(async () => {
       conn1.opts.onEvent?.({
+        type: "session.output_transcript.delta",
+        delta: "Done. Botley can also clean up branches if you want.",
+        start_ms: 50,
+        end_ms: 80,
+      });
+      conn1.opts.onEvent?.({
         type: "session.input_transcript.delta",
-        delta: "Did you see the game last night?",
+        delta: "yeah delete them",
         start_ms: 100,
         end_ms: 900,
       });
@@ -945,11 +955,43 @@ test("Majors 1c, 2, 3 & Minors 1, 2, 5, 6: GPT-Live hook enforces maxDuration, o
         delegation: { id: "del_chatter", type: "delegation", target: "client" },
       });
     });
-    assert.deepEqual(submittedPrompts, [], "un-woken Ambient chatter must NEVER delegate to brain");
+    assert.deepEqual(
+      submittedPrompts,
+      [],
+      "un-woken short chatter must NEVER pass wake-word gate via prior assistant context suffix",
+    );
     assert.ok(
       conn1.sent.some((ev) => ev.type === "session.thinking.append" && ev.delegation_id === "del_chatter"),
       "Ambient drop should send silent thinking note",
     );
+    assert.ok(
+      bus.getSnapshot().events.some((ev) => ev.code === "no_wake_word" && ev.turnId === "del_chatter"),
+      "Ambient drop should record no_wake_word verdict",
+    );
+
+    // Major 3 (bare wake): bare "Hey Botley" wakes Ambient follow-up window WITHOUT calling onSubmitMessage
+    await act(async () => {
+      conn1.opts.onEvent?.({
+        type: "session.input_transcript.delta",
+        delta: "Hey Botley",
+        start_ms: 1100,
+        end_ms: 1300,
+      });
+      conn1.opts.onEvent?.({
+        type: "session.delegation.created",
+        offset_ms: 1310,
+        delegation: { id: "del_bare", type: "delegation", target: "client" },
+      });
+    });
+    assert.equal(ambientWakeCalls, 1, "bare wake word must open/refresh Ambient follow-up window");
+    assert.deepEqual(submittedPrompts, [], "bare wake word must NOT submit a task to the workspace brain");
+    assert.ok(
+      bus.getSnapshot().events.some((ev) => ev.code === "bare_wake" && ev.turnId === "del_bare"),
+      "bare wake word should record bare_wake verdict",
+    );
+
+    // Reset follow-up window to verify full wake-word command opens it and delegates cleanly
+    ambientFollowUpActive = false;
 
     // Woken turn with wake word passes Ambient gate & opens follow-up window
     await act(async () => {
@@ -972,7 +1014,7 @@ test("Majors 1c, 2, 3 & Minors 1, 2, 5, 6: GPT-Live hook enforces maxDuration, o
         end_ms: 2450,
       });
     });
-    assert.equal(ambientWakeCalls, 1);
+    assert.equal(ambientWakeCalls, 2);
     assert.deepEqual(submittedPrompts, ["Hey Botley, run the unit tests right now."]);
 
     // Major 2: Duplicate delegation with NO new user speech does not re-submit; asks user to repeat
@@ -1005,10 +1047,9 @@ test("Majors 1c, 2, 3 & Minors 1, 2, 5, 6: GPT-Live hook enforces maxDuration, o
         delegation: { id: "del_B", type: "delegation", target: "client" },
       });
     });
-    assert.deepEqual(submittedPrompts, [
-      "Hey Botley, run the unit tests right now.",
-      "Also check lint.",
-    ]);
+    assert.equal(submittedPrompts.length, 2);
+    assert.equal(submittedPrompts[0], "Hey Botley, run the unit tests right now.");
+    assert.match(submittedPrompts[1], /^Also check lint\./);
 
     // First brain reply delivers del_A; second delivers del_B
     await act(async () => {
