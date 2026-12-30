@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import {
   ALLOWED_VOICE_OVERRIDES,
   AMBIENT_WAKE_WORD_MAX_CHARS,
-  clampVoiceSpeechRate,
+  clampLiveRealtimeSpeechRate,
   normalizeVoiceOverride,
   normalizeVoiceTonePreset,
   resolveAmbientWakePhrase,
@@ -255,7 +255,7 @@ export function validateRealtimeSessionRequest(body: unknown): RealtimeSessionRe
       voiceOverride = validVoice;
     }
     if (typeof obj.speechRate === "number" && Number.isFinite(obj.speechRate)) {
-      speechRate = clampVoiceSpeechRate(obj.speechRate);
+      speechRate = clampLiveRealtimeSpeechRate(obj.speechRate);
     }
     if (typeof obj.tonePreset === "string") {
       const normalizedTone = normalizeVoiceTonePreset(obj.tonePreset);
@@ -869,7 +869,7 @@ export function buildRealtimeSessionConfig(
       });
       const speed =
         typeof opts.speechRate === "number" && Number.isFinite(opts.speechRate)
-          ? clampVoiceSpeechRate(opts.speechRate)
+          ? clampLiveRealtimeSpeechRate(opts.speechRate)
           : undefined;
       const instructions = buildLiveSessionInstructions(liveContext);
       const tools = buildLiveSessionTools({

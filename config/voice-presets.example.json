@@ -12,7 +12,6 @@
         "style": "Speak crisply and naturally with warm, dry wit."
       },
       "dsp": {
-        "playbackRate": 1.25,
         "preservePitch": true,
         "pitchSemitones": -1,
         "eq": {

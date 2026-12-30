@@ -70,7 +70,6 @@ export type VoicePresetCompressorConfig = {
 
 export type VoicePresetDspConfig = {
   bypass?: boolean;
-  playbackRate?: number;
   preservePitch?: boolean;
   pitchSemitones?: number;
   eq?: VoicePresetEqConfig;
@@ -159,23 +158,31 @@ export function clampDspValue(value: number, bounds: readonly [number, number]):
   return Math.max(bounds[0], Math.min(bounds[1], value));
 }
 
-/** Compose a custom preset's base playbackRate with the user's speech speed multiplier. */
-export function composePresetPlaybackRate(
-  presetPlaybackRate?: number,
-  userSpeechRate = 1.0,
+/**
+ * Compensate for AudioBufferSourceNode's pitch shift when falling back from HTMLAudioElement
+ * (e.g. iOS Safari NotAllowedError). AudioBufferSourceNode at rate R shifts pitch by +12*log2(R)
+ * semitones; when preservePitch is true, subtract that shift so target pitch stays accurate.
+ */
+export function computeBufferFallbackPitchSemitones(
+  baseSemitones: number,
+  effectiveRate: number,
+  preservePitch: boolean,
 ): number {
-  const base =
-    typeof presetPlaybackRate === "number" && Number.isFinite(presetPlaybackRate)
-      ? clampDspValue(presetPlaybackRate, VOICE_DSP_BOUNDS.playbackRate)
-      : 1.0;
-  const user = Number.isFinite(userSpeechRate) && userSpeechRate > 0 ? userSpeechRate : 1.0;
-  return Math.round(clampDspValue(base * user, VOICE_DSP_BOUNDS.playbackRate) * 1000) / 1000;
+  const safeBase = Number.isFinite(baseSemitones) ? baseSemitones : 0;
+  if (
+    !preservePitch ||
+    !Number.isFinite(effectiveRate) ||
+    effectiveRate <= 0 ||
+    Math.abs(effectiveRate - 1.0) < 0.001
+  ) {
+    return clampDspValue(safeBase, VOICE_DSP_BOUNDS.pitchSemitones);
+  }
+  return clampDspValue(safeBase - 12 * Math.log2(effectiveRate), VOICE_DSP_BOUNDS.pitchSemitones);
 }
 
 /** True when a preset's DSP config performs any audible processing beyond plain unity playback. */
 export function hasActiveDsp(dsp?: VoicePresetDspConfig | null): boolean {
   if (!dsp || dsp.bypass === true) return false;
-  if (typeof dsp.playbackRate === "number" && Math.abs(dsp.playbackRate - 1.0) > 0.001) return true;
   if (dsp.preservePitch === false) return true;
   if (typeof dsp.pitchSemitones === "number" && Math.abs(dsp.pitchSemitones) >= 0.001) return true;
   if (dsp.eq) {
@@ -254,6 +261,14 @@ class WsolaPitchShifterProcessor extends AudioWorkletProcessor {
     this.g0 = { pos: 0, idx: 0 };
     this.g1 = { pos: 0, idx: this.hopSize };
     this.initialized = false;
+    this.stopped = false;
+    if (this.port) {
+      this.port.onmessage = (event) => {
+        if (event && event.data && event.data.type === "stop") {
+          this.stopped = true;
+        }
+      };
+    }
   }
 
   readCubic(buf, fPos) {
@@ -349,6 +364,7 @@ class WsolaPitchShifterProcessor extends AudioWorkletProcessor {
   }
 
   process(inputs, outputs, parameters) {
+    if (this.stopped) return false;
     const input = inputs[0];
     const output = outputs[0];
     if (!output || output.length === 0) return true;
@@ -467,66 +483,78 @@ class WsolaPitchShifterProcessor extends AudioWorkletProcessor {
 registerProcessor("wsola-pitch-shifter", WsolaPitchShifterProcessor);
 `;
 
-const workletRegisteredByCtx = new WeakMap<AudioContext, Promise<boolean>>();
+const workletLoadByCtx = new WeakMap<AudioContext, Promise<boolean>>();
 
-/** Register the WSOLA AudioWorkletProcessor at most once per AudioContext. */
-async function ensureWsolaWorkletLoaded(ctx: AudioContext): Promise<boolean> {
-  if (!ctx.audioWorklet || typeof AudioWorkletNode === "undefined") {
-    return false;
-  }
-  const existing = workletRegisteredByCtx.get(ctx);
-  if (existing) return existing;
+function isAlreadyRegisteredWorkletError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const name = (err as { name?: unknown }).name;
+  const message = String((err as { message?: unknown }).message ?? "");
+  if (name === "NotSupportedError") return true;
+  return /already\s+(?:been\s+)?registered/i.test(message);
+}
 
-  const loadPromise = (async () => {
-    const candidates: string[] = [];
+/**
+ * Load the WSOLA AudioWorkletProcessor once per AudioContext without revoking
+ * an in-flight Blob URL on timeout, treating duplicate registration as success.
+ */
+async function startWsolaWorkletLoad(ctx: AudioContext): Promise<boolean> {
+  if (!ctx.audioWorklet) return false;
+
+  // Try Blob URL first; keep it alive until addModule settles so a late load never fails.
+  if (typeof Blob !== "undefined" && typeof URL.createObjectURL === "function") {
     let blobUrl = "";
     try {
-      if (typeof Blob !== "undefined" && typeof URL.createObjectURL === "function") {
-        const blob = new Blob([WSOLA_WORKLET_CODE], { type: "application/javascript" });
-        blobUrl = URL.createObjectURL(blob);
-        candidates.push(blobUrl);
-      }
-    } catch {
-      /* fall through to data URI */
-    }
-    try {
-      if (typeof btoa === "function") {
-        const bytes = new TextEncoder().encode(WSOLA_WORKLET_CODE);
-        let binary = "";
-        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-        candidates.push(`data:application/javascript;base64,${btoa(binary)}`);
-      }
-    } catch {
-      /* ignore */
-    }
-
-    try {
-      for (const modUrl of candidates) {
-        let timeoutId: ReturnType<typeof setTimeout> | null = null;
-        try {
-          await Promise.race([
-            ctx.audioWorklet.addModule(modUrl),
-            new Promise<never>((_, reject) => {
-              timeoutId = setTimeout(() => reject(new Error("AudioWorklet load timeout")), 600);
-            }),
-          ]);
-          return true;
-        } catch {
-          /* try next candidate */
-        } finally {
-          if (timeoutId !== null) clearTimeout(timeoutId);
-        }
-      }
-      return false;
+      const blob = new Blob([WSOLA_WORKLET_CODE], { type: "application/javascript" });
+      blobUrl = URL.createObjectURL(blob);
+      await ctx.audioWorklet.addModule(blobUrl);
+      return true;
+    } catch (err) {
+      if (isAlreadyRegisteredWorkletError(err)) return true;
     } finally {
       if (blobUrl) {
         try { URL.revokeObjectURL(blobUrl); } catch { /* noop */ }
       }
     }
-  })();
+  }
 
-  workletRegisteredByCtx.set(ctx, loadPromise);
-  return loadPromise;
+  // Fallback to base64 data URI when Blob URLs are blocked by CSP or environment.
+  if (typeof btoa === "function") {
+    try {
+      const bytes = new TextEncoder().encode(WSOLA_WORKLET_CODE);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      const dataUrl = `data:application/javascript;base64,${btoa(binary)}`;
+      await ctx.audioWorklet.addModule(dataUrl);
+      return true;
+    } catch (err) {
+      if (isAlreadyRegisteredWorkletError(err)) return true;
+    }
+  }
+
+  return false;
+}
+
+/** Register the WSOLA AudioWorkletProcessor at most once per AudioContext, racing against timeoutMs. */
+export async function ensureWsolaWorkletLoaded(ctx: AudioContext, timeoutMs = 600): Promise<boolean> {
+  if (!ctx.audioWorklet || typeof AudioWorkletNode === "undefined") {
+    return false;
+  }
+  let inFlight = workletLoadByCtx.get(ctx);
+  if (!inFlight) {
+    inFlight = startWsolaWorkletLoad(ctx);
+    workletLoadByCtx.set(ctx, inFlight);
+  }
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      inFlight,
+      new Promise<boolean>((resolve) => {
+        timeoutId = setTimeout(() => resolve(false), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+  }
 }
 
 /** Generate a soft-tanh WaveShaper transfer curve for drive in [0, 1]. */
@@ -596,6 +624,7 @@ type PitchShifterStage = {
   mode: "wsola" | "fallback";
   nodes: AudioNode[];
   sources: AudioScheduledSourceNode[];
+  onDispose?: () => void;
 };
 
 /** Raised-cosine (sin^2) Dual-Tap DelayNode pitch shifter fallback when AudioWorklet is unavailable. */
@@ -695,6 +724,9 @@ async function createPitchShifterStage(ctx: AudioContext, semitones: number): Pr
         mode: "wsola",
         nodes: [node],
         sources: [],
+        onDispose: () => {
+          try { node.port?.postMessage({ type: "stop" }); } catch { /* port closed */ }
+        },
       };
     } catch {
       /* fall through to Hann dual-tap delay fallback */
@@ -708,6 +740,7 @@ export type VoiceDspChain = {
   output: GainNode;
   stages: string[];
   pitchMode: "bypass" | "wsola" | "fallback";
+  pitchSemitones: number;
   isDisposed: () => boolean;
   dispose: () => void;
 };
@@ -719,7 +752,7 @@ function clampNyquist(freqHz: number, sampleRate: number): number {
 
 /**
  * Construct a single Web Audio DSP chain from a validated VoicePresetDspConfig and connect it to destination.
- * Call `dispose()` when switching presets or tearing down to stop oscillators/LFOs and disconnect all nodes.
+ * Call `dispose()` when switching presets or tearing down to stop worklets/oscillators/LFOs and disconnect all nodes.
  */
 export async function createVoiceDspChain(
   ctx: AudioContext,
@@ -728,6 +761,7 @@ export async function createVoiceDspChain(
 ): Promise<VoiceDspChain> {
   const allNodes: AudioNode[] = [];
   const startedSources: AudioScheduledSourceNode[] = [];
+  const disposeHooks: Array<() => void> = [];
   const stages: string[] = [];
   let pitchMode: "bypass" | "wsola" | "fallback" = "bypass";
   let disposed = false;
@@ -752,6 +786,7 @@ export async function createVoiceDspChain(
     pitchMode = pitchStage.mode;
     allNodes.push(...pitchStage.nodes);
     startedSources.push(...pitchStage.sources);
+    if (pitchStage.onDispose) disposeHooks.push(pitchStage.onDispose);
     head.connect(pitchStage.input);
     head = pitchStage.output;
     stages.push(`pitch:${pitchStage.mode}`);
@@ -961,6 +996,9 @@ export async function createVoiceDspChain(
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    for (const hook of disposeHooks) {
+      try { hook(); } catch { /* noop */ }
+    }
     for (const src of startedSources) {
       try { src.stop(); } catch { /* already stopped */ }
     }
@@ -974,6 +1012,7 @@ export async function createVoiceDspChain(
     output,
     stages,
     pitchMode,
+    pitchSemitones: pitchSt,
     isDisposed: () => disposed,
     dispose,
   };
@@ -1024,6 +1063,8 @@ export class VoiceDspPlayer {
   private activeBufferSource: AudioBufferSourceNode | null = null;
   private finishActiveClip: (() => void) | null = null;
   private playSeq = 0;
+  private chainGen = 0;
+  private disposed = false;
 
   private ensureMediaSource(ctx: AudioContext, target: AudioNode): PitchPreservingAudioElement | null {
     if (typeof Audio === "undefined" || typeof ctx.createMediaElementSource !== "function") {
@@ -1068,6 +1109,7 @@ export class VoiceDspPlayer {
   }
 
   private disposeChain(): void {
+    this.chainGen += 1;
     if (this.mediaSrc && this.mediaConnectedTo) {
       try { this.mediaSrc.disconnect(); } catch { /* noop */ }
       this.mediaConnectedTo = null;
@@ -1085,7 +1127,8 @@ export class VoiceDspPlayer {
     ctx: AudioContext,
     destination: AudioNode,
     dsp: VoicePresetDspConfig,
-  ): Promise<VoiceDspChain> {
+  ): Promise<VoiceDspChain | null> {
+    if (this.disposed || isContextClosed(ctx)) return null;
     const key = JSON.stringify(dsp);
     if (
       this.chain &&
@@ -1097,7 +1140,12 @@ export class VoiceDspPlayer {
       return this.chain;
     }
     this.disposeChain();
+    const myGen = this.chainGen;
     const chain = await createVoiceDspChain(ctx, dsp, destination);
+    if (this.disposed || myGen !== this.chainGen || isContextClosed(ctx)) {
+      chain.dispose();
+      return null;
+    }
     this.chain = chain;
     this.chainCtx = ctx;
     this.chainDest = destination;
@@ -1112,26 +1160,24 @@ export class VoiceDspPlayer {
    */
   async playClip(opts: PlayDspClipOptions): Promise<boolean> {
     const { ctx, destination, decoded, dsp, userSpeechRate, isCanceled } = opts;
-    if (!ctx || isContextClosed(ctx)) return false;
+    if (this.disposed || !ctx || isContextClosed(ctx)) return false;
     if (isCanceled?.()) return true;
 
     const mySeq = ++this.playSeq;
-    const stale = () => mySeq !== this.playSeq || Boolean(isCanceled?.());
+    const stale = () => this.disposed || mySeq !== this.playSeq || Boolean(isCanceled?.());
 
     if (ctx.state === "suspended") {
       await ctx.resume().catch(() => {});
     }
     if (stale() || isContextClosed(ctx)) return true;
 
-    let chain: VoiceDspChain;
-    try {
-      chain = await this.ensureChain(ctx, destination, dsp);
-    } catch {
-      return false;
-    }
-    if (stale() || chain.isDisposed() || isContextClosed(ctx)) return true;
-
-    const effectiveRate = composePresetPlaybackRate(dsp.playbackRate, userSpeechRate);
+    const effectiveRate =
+      Math.round(
+        clampDspValue(
+          Number.isFinite(userSpeechRate) && userSpeechRate > 0 ? userSpeechRate : 1.0,
+          VOICE_DSP_BOUNDS.playbackRate,
+        ) * 1000,
+      ) / 1000;
     const preservePitch = dsp.preservePitch ?? true;
 
     // Prefer pitch-preserving HTMLAudioElement routed through MediaElementAudioSourceNode
@@ -1143,7 +1189,15 @@ export class VoiceDspPlayer {
       typeof ctx.createMediaElementSource === "function";
 
     if (shouldUseMediaElement) {
-      const el = this.ensureMediaSource(ctx, chain.input);
+      let mediaChain: VoiceDspChain | null;
+      try {
+        mediaChain = await this.ensureChain(ctx, destination, dsp);
+      } catch {
+        return false;
+      }
+      if (!mediaChain || stale() || mediaChain.isDisposed() || isContextClosed(ctx)) return true;
+
+      const el = this.ensureMediaSource(ctx, mediaChain.input);
       if (el) {
         const url = URL.createObjectURL(decoded.blob);
         this.activeUrl = url;
@@ -1179,8 +1233,31 @@ export class VoiceDspPlayer {
       }
     }
 
-    if (!decoded.buffer || stale() || chain.isDisposed() || isContextClosed(ctx)) {
+    if (!decoded.buffer || stale() || isContextClosed(ctx)) {
       return stale();
+    }
+
+    // AudioBufferSourceNode does not preserve pitch on playbackRate changes; compensate via pitchSemitones.
+    const bufferDsp: VoicePresetDspConfig =
+      effectiveRate !== 1.0 && preservePitch
+        ? {
+            ...dsp,
+            pitchSemitones: computeBufferFallbackPitchSemitones(
+              dsp.pitchSemitones ?? 0,
+              effectiveRate,
+              true,
+            ),
+          }
+        : dsp;
+
+    let bufferChain: VoiceDspChain | null;
+    try {
+      bufferChain = await this.ensureChain(ctx, destination, bufferDsp);
+    } catch {
+      return false;
+    }
+    if (!bufferChain || stale() || bufferChain.isDisposed() || isContextClosed(ctx)) {
+      return true;
     }
 
     await new Promise<void>((resolve) => {
@@ -1190,7 +1267,7 @@ export class VoiceDspPlayer {
       if (effectiveRate !== 1.0 && source.playbackRate && typeof source.playbackRate.value === "number") {
         source.playbackRate.value = effectiveRate;
       }
-      source.connect(chain.input);
+      source.connect(bufferChain.input);
       this.activeBufferSource = source;
 
       const finish = () => {
@@ -1251,6 +1328,7 @@ export class VoiceDspPlayer {
 
   /** Tear down all DSP nodes, oscillators, and media sources (voice stop / unmount). */
   dispose(): void {
+    this.disposed = true;
     this.stopCurrent();
     this.teardownMediaElement();
   }

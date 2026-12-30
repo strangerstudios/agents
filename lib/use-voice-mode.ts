@@ -346,22 +346,32 @@ export function useVoiceMode({
   const [customPresets, setCustomPresets] = useState<ClientVoicePreset[]>(() => initialCustomPresets ?? []);
   const customPresetsRef = useRef<ClientVoicePreset[]>(customPresets);
   customPresetsRef.current = customPresets;
+  const voiceConfigPromiseRef = useRef<Promise<void> | null>(null);
   const dspPlayerRef = useRef<VoiceDspPlayer | null>(null);
 
-  const loadVoiceConfig = useCallback(async () => {
-    if (initialCustomPresets !== undefined) return;
-    try {
-      const res = await fetch("/api/voice/config", { cache: "no-store" });
-      if (!res.ok) return;
-      const data = (await res.json()) as { customPresets?: unknown };
-      if (Array.isArray(data?.customPresets)) {
-        const next = data.customPresets as ClientVoicePreset[];
-        customPresetsRef.current = next;
-        setCustomPresets(next);
+  const loadVoiceConfig = useCallback((): Promise<void> => {
+    if (initialCustomPresets !== undefined) return Promise.resolve();
+    const run = (async () => {
+      try {
+        const res = await fetch("/api/voice/config", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = (await res.json()) as { customPresets?: unknown };
+        if (Array.isArray(data?.customPresets)) {
+          const next = data.customPresets as ClientVoicePreset[];
+          customPresetsRef.current = next;
+          setCustomPresets(next);
+        }
+      } catch {
+        // Non-fatal: custom presets are optional and fall back cleanly to built-in voices.
       }
-    } catch {
-      // Non-fatal: custom presets are optional and fall back cleanly to built-in voices.
-    }
+    })();
+    voiceConfigPromiseRef.current = run;
+    void run.finally(() => {
+      if (voiceConfigPromiseRef.current === run) {
+        voiceConfigPromiseRef.current = null;
+      }
+    });
+    return run;
   }, [initialCustomPresets]);
 
   const getActiveCustomPreset = useCallback((): ClientVoicePreset | null => {
@@ -2236,7 +2246,22 @@ export function useVoiceMode({
       dictateSpeechStoppedPerfRef.current = null;
     }
 
-    const activePreset = getActiveCustomPreset();
+    let activePreset = getActiveCustomPreset();
+    if (!activePreset && parseVoicePresetId(prefsRef.current.voiceOverride) && voiceConfigPromiseRef.current) {
+      let timeoutId: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          voiceConfigPromiseRef.current,
+          new Promise<void>((resolve) => {
+            timeoutId = setTimeout(resolve, 400);
+          }),
+        ]);
+      } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+      }
+      if (gen !== ttsGenRef.current || !activeSessionRef.current) return;
+      activePreset = getActiveCustomPreset();
+    }
     const activeDsp = activePreset && hasActiveDsp(activePreset.dsp) ? activePreset.dsp! : null;
     if (activeDsp && ctx && ctx.state !== "closed" && outAnalyser) {
       if (outputGainRef.current) {

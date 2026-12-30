@@ -125,9 +125,7 @@ function validateDspConfig(
     out.bypass = raw.bypass;
   }
 
-  const rate = parseOptionalClampedNumber(raw.playbackRate, "dsp.playbackRate", VOICE_DSP_BOUNDS.playbackRate);
-  if (!rate.ok) return rate;
-  if (rate.value !== undefined) out.playbackRate = rate.value;
+  // Legacy dsp.playbackRate is intentionally ignored; playback speed comes solely from the UI Speed setting.
 
   if (raw.preservePitch !== undefined) {
     if (typeof raw.preservePitch !== "boolean") {

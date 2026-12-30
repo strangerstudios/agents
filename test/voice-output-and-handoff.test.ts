@@ -761,14 +761,14 @@ test("Q3 + M2 VoiceOrbDock: single sr-only live region, Alt+Shift+V/M shortcuts,
       label: "Flint — Basalt",
       agent: "flint",
       tts: { provider: "gemini" as const, voice: "Charon" },
-      dsp: { playbackRate: 1.25, preservePitch: true, pitchSemitones: -1 },
+      dsp: { preservePitch: true, pitchSemitones: -1 },
     };
     await act(async () => {
       root.render(React.createElement(VoiceOrbDock, {
         voice: {
           ...baseVoice,
           customPresets: [flintBasaltPreset],
-          prefs: { ...baseVoice.prefs, mode: "dictate", voiceOverride: "preset:flint-basalt", speechRate: 1.0, tonePreset: "default", outputVolume: 1.0 },
+          prefs: { ...baseVoice.prefs, mode: "dictate", voiceOverride: "preset:flint-basalt", speechRate: 1.25, tonePreset: "default", outputVolume: 1.0 },
         },
         agentName: "Flint",
       }));
@@ -783,6 +783,15 @@ test("Q3 + M2 VoiceOrbDock: single sr-only live region, Alt+Shift+V/M shortcuts,
     assert.equal(customOpts[0].textContent, "Flint — Basalt");
     assert.equal(presetSelect.value, "preset:flint-basalt");
     assert.ok(container.textContent?.includes("Flint — Basalt"), "active preset chip must show preset label");
+    // Widened Dictate Speed buttons include 0.75x, 1.25x, 1.3x, 1.5x, 2x
+    const speedGroup = container.querySelector('[aria-label="Speech speed"]');
+    assert.ok(speedGroup);
+    const speedLabels = [...speedGroup.querySelectorAll("button")].map((b) => b.textContent?.trim());
+    assert.ok(speedLabels.includes("0.75×"));
+    assert.ok(speedLabels.includes("1.25×"));
+    assert.ok(speedLabels.includes("1.3×"));
+    assert.ok(speedLabels.includes("1.5×"));
+    assert.ok(speedLabels.includes("2×"));
     // Only the existing Volume range slider should exist — zero DSP sliders!
     const rangeInputs = [...container.querySelectorAll('input[type="range"]')];
     assert.equal(rangeInputs.length, 1, "Settings popover must have zero DSP sliders (only output volume)");
@@ -878,7 +887,6 @@ test("Dictate hook: plain built-in voice skips Web Audio DSP completely, while c
             agent: "flint",
             tts: { provider: "gemini", voice: "Charon" },
             dsp: {
-              playbackRate: 1.25,
               preservePitch: true,
               pitchSemitones: -1,
               eq: {
@@ -953,8 +961,8 @@ test("Dictate hook: plain built-in voice skips Web Audio DSP completely, while c
     assert.equal(createdDelayCount, 0, "plain built-in voice must bypass DSP completely");
     assert.equal(createdMediaElementSourceCount, 0, "plain built-in voice must bypass DSP completely");
 
-    // 2. Selecting preset:flint-basalt sends voiceOverride: "preset:flint-basalt" and routes through DSP chain
-    await act(async () => { latestVoice!.updatePrefs({ voiceOverride: "preset:flint-basalt" }); });
+    // 2. Selecting preset:flint-basalt with UI Speed 1.25x sends voiceOverride: "preset:flint-basalt" and routes through DSP chain
+    await act(async () => { latestVoice!.updatePrefs({ voiceOverride: "preset:flint-basalt", speechRate: 1.25 }); });
     await act(async () => { latestVoice!.armForReply(); });
     currentChatActive = true;
     currentMessages = [
@@ -974,6 +982,112 @@ test("Dictate hook: plain built-in voice skips Web Audio DSP completely, while c
     const lastAudio = createdHtmlAudios[createdHtmlAudios.length - 1];
     assert.equal(lastAudio.preservesPitch, true);
     assert.equal(lastAudio.playbackRate, 1.25);
+
+    await act(async () => { latestVoice!.stop(); });
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+  }
+});
+
+test("Minor 4: first preset clip awaits in-flight /api/voice/config so it plays with DSP instead of dry", async () => {
+  createdHtmlAudios.length = 0;
+  createdBiquadFilterCount = 0;
+  createdDelayCount = 0;
+  createdMediaElementSourceCount = 0;
+
+  win.localStorage.setItem(
+    voiceMod.VOICE_PREFS_STORAGE_KEY,
+    JSON.stringify({
+      ...voiceMod.DEFAULT_VOICE_PREFS,
+      mode: "dictate",
+      dictateEngine: "batch",
+      cadence: "manual",
+      responseStyle: "direct",
+      earcons: false,
+      voiceOverride: "preset:flint-basalt",
+      speechRate: 1.25,
+    }),
+  );
+
+  let releaseConfig!: () => void;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes("/api/voice/config")) {
+      await new Promise<void>((resolve) => { releaseConfig = resolve; });
+      return Response.json({
+        provider: "gemini",
+        customPresets: [
+          {
+            id: "flint-basalt",
+            label: "Flint — Basalt",
+            agent: "flint",
+            tts: { provider: "gemini", voice: "Charon" },
+            dsp: {
+              preservePitch: true,
+              pitchSemitones: -1,
+              eq: { highpassHz: 320 },
+            },
+          },
+        ],
+      });
+    }
+    if (url.includes("/api/voice/speak")) {
+      return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
+        status: 200,
+        headers: { "Content-Type": "audio/wav" },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  let latestVoice: ComposerVoice | null = null;
+  let currentMessages: Array<{ id: string; role: string; parts: Array<{ type: string; text: string }> }> = [];
+  let currentChatActive = false;
+
+  function DelayedHarness({ onVoice }: { onVoice: (v: ComposerVoice) => void }) {
+    const voice = useVoiceMode({
+      enabled: true,
+      activeThreadId: "t-dsp-delayed",
+      agentId: "flint",
+      agentName: "Flint",
+      messages: currentMessages as never,
+      isChatActive: currentChatActive,
+      onSubmitMessage: () => {},
+    });
+    onVoice(voice);
+    return null;
+  }
+
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container);
+  const rerender = async () => {
+    await act(async () => {
+      root.render(React.createElement(DelayedHarness, { onVoice: (v) => { latestVoice = v; } }));
+    });
+  };
+
+  try {
+    await rerender();
+    await act(async () => { await latestVoice!.start(); });
+    // Config is still in-flight! Trigger first reply immediately.
+    assert.equal(latestVoice!.customPresets?.length, 0);
+    await act(async () => { latestVoice!.armForReply(); });
+    currentChatActive = true;
+    currentMessages = [{ id: "m-first", role: "assistant", parts: [{ type: "text", text: "First clip waits for config." }] }];
+    await rerender();
+    currentChatActive = false;
+    await rerender();
+
+    // Release /api/voice/config after 30ms (well within the 400ms wait window).
+    await new Promise((r) => setTimeout(r, 30));
+    releaseConfig();
+    await flushTicks(12);
+
+    assert.ok(createdBiquadFilterCount >= 1, "first clip must play through DSP after awaiting in-flight config");
+    assert.equal(createdMediaElementSourceCount, 1);
+    assert.equal(createdHtmlAudios[createdHtmlAudios.length - 1].playbackRate, 1.25);
 
     await act(async () => { latestVoice!.stop(); });
   } finally {

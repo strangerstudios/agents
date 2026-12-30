@@ -209,16 +209,20 @@ class MockAudioContext {
 
 /** Instantiate the real WSOLA_WORKLET_CODE processor in an isolated Node VM sandbox. */
 function instantiateWsolaProcessor(sampleRate = 48_000) {
-  type ProcessorCtor = new () => {
+  type ProcessorInstance = {
+    port: { onmessage: ((ev: { data: unknown }) => void) | null };
     process: (
       inputs: Float32Array[][],
       outputs: Float32Array[][],
       parameters: Record<string, Float32Array>,
     ) => boolean;
   };
+  type ProcessorCtor = new () => ProcessorInstance;
   let RegisteredCtor = null as ProcessorCtor | null;
 
-  class BaseAudioWorkletProcessor {}
+  class BaseAudioWorkletProcessor {
+    port: { onmessage: ((ev: { data: unknown }) => void) | null } = { onmessage: null };
+  }
   const sandbox = {
     AudioWorkletProcessor: BaseAudioWorkletProcessor,
     sampleRate,
@@ -262,24 +266,17 @@ function estimateDominantFrequencyHz(samples: Float32Array, sampleRate: number, 
   return bestHz;
 }
 
-test("hasActiveDsp and composePresetPlaybackRate handle bypass, empty configs, and bounds clamping", () => {
+test("hasActiveDsp handles bypass, empty configs, and active stages", () => {
   assert.equal(dspMod.hasActiveDsp(undefined), false);
   assert.equal(dspMod.hasActiveDsp({}), false);
-  assert.equal(dspMod.hasActiveDsp({ bypass: true, pitchSemitones: -2, playbackRate: 1.25 }), false);
-  assert.equal(dspMod.hasActiveDsp({ playbackRate: 1.0, pitchSemitones: 0, compressor: { mode: "off" } }), false);
+  assert.equal(dspMod.hasActiveDsp({ bypass: true, pitchSemitones: -2 }), false);
+  assert.equal(dspMod.hasActiveDsp({ pitchSemitones: 0, compressor: { mode: "off" } }), false);
 
   assert.equal(dspMod.hasActiveDsp({ pitchSemitones: -1 }), true);
-  assert.equal(dspMod.hasActiveDsp({ playbackRate: 1.25 }), true);
+  assert.equal(dspMod.hasActiveDsp({ preservePitch: false }), true);
   assert.equal(dspMod.hasActiveDsp({ eq: { highpassHz: 320 } }), true);
   assert.equal(dspMod.hasActiveDsp({ combFilter: { mix: 0.35 } }), true);
   assert.equal(dspMod.hasActiveDsp({ compressor: { mode: "gentle" } }), true);
-
-  // Playback rate composition: preset base * user multiplier, clamped to [0.5, 2.0]
-  assert.equal(dspMod.composePresetPlaybackRate(1.25, 1.0), 1.25);
-  assert.equal(dspMod.composePresetPlaybackRate(1.25, 1.15), 1.438);
-  assert.equal(dspMod.composePresetPlaybackRate(1.8, 1.3), 2.0);
-  assert.equal(dspMod.composePresetPlaybackRate(0.5, 0.85), 0.5);
-  assert.equal(dspMod.composePresetPlaybackRate(undefined, 1.15), 1.15);
 });
 
 test("WSOLA worklet math: bit-exact 0 st bypass, accurate -1 st pitch shift, and zero NaNs across extreme shifts", () => {
@@ -366,7 +363,6 @@ test("createVoiceDspChain constructs exact stage order, clamps parameters under 
   const chain = await dspMod.createVoiceDspChain(
     ctx as unknown as AudioContext,
     {
-      playbackRate: 1.25,
       preservePitch: true,
       pitchSemitones: -1,
       eq: {
@@ -494,7 +490,6 @@ test("VoiceDspPlayer reuses chain & MediaElementAudioSourceNode across clips and
     const ctx = new MockAudioContext({ sampleRate: 48_000, withWorklet: false });
     const player = new dspMod.VoiceDspPlayer();
     const dspConfig = {
-      playbackRate: 1.25,
       preservePitch: true,
       pitchSemitones: -1,
       eq: { highpassHz: 320 },
@@ -505,13 +500,13 @@ test("VoiceDspPlayer reuses chain & MediaElementAudioSourceNode across clips and
       blob: new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/wav" }),
     };
 
-    // Clip 1
+    // Clip 1 (user Speed = 1.25x drives playbackRate directly with preservePitch = true)
     const ok1 = await player.playClip({
       ctx: ctx as unknown as AudioContext,
       destination: ctx.destination as unknown as AudioNode,
       decoded: fakeDecoded,
       dsp: dspConfig,
-      userSpeechRate: 1.0,
+      userSpeechRate: 1.25,
     });
     assert.equal(ok1, true);
     const firstChain = player.getActiveChain();
@@ -527,7 +522,7 @@ test("VoiceDspPlayer reuses chain & MediaElementAudioSourceNode across clips and
       destination: ctx.destination as unknown as AudioNode,
       decoded: fakeDecoded,
       dsp: dspConfig,
-      userSpeechRate: 1.0,
+      userSpeechRate: 1.25,
     });
     assert.equal(ok2, true);
     assert.strictEqual(player.getActiveChain(), firstChain, "consecutive clips must reuse DSP chain");
@@ -542,7 +537,7 @@ test("VoiceDspPlayer reuses chain & MediaElementAudioSourceNode across clips and
       destination: ctx.destination as unknown as AudioNode,
       decoded: fakeDecoded,
       dsp: dspConfig,
-      userSpeechRate: 1.0,
+      userSpeechRate: 1.25,
     });
     await new Promise((r) => setTimeout(r, 10));
     assert.ok(playPendingEnd, "clip 3 should be actively playing");
@@ -568,6 +563,232 @@ test("VoiceDspPlayer reuses chain & MediaElementAudioSourceNode across clips and
     player.dispose();
   } finally {
     (globalThis as Record<string, unknown>).Audio = prevAudio;
+    URL.createObjectURL = prevCreateObj;
+    URL.revokeObjectURL = prevRevokeObj;
+  }
+});
+
+test("M2: WSOLA AudioWorkletProcessor returns false after receiving { type: 'stop' }, and dispose() sends stop before disconnect", async () => {
+  // 1. Direct worklet processor test
+  const proc = instantiateWsolaProcessor(48_000);
+  const inp = new Float32Array(128).fill(0.25);
+  const out = new Float32Array(128);
+  const param = new Float32Array([-1]);
+
+  assert.equal(proc.process([[inp]], [[out]], { semitones: param }), true);
+  assert.ok(proc.port.onmessage, "processor must install port.onmessage handler");
+  proc.port.onmessage!({ data: { type: "stop" } });
+  assert.equal(proc.process([[inp]], [[out]], { semitones: param }), false, "process() must return false after stop message");
+
+  // 2. createVoiceDspChain posts { type: "stop" } before disconnecting AudioWorkletNode
+  const events: string[] = [];
+  class FakeWorkletNode extends MockAudioNode {
+    parameters = new Map<string, MockParam>([["semitones", new MockParam(0)]]);
+    port = {
+      postMessage(msg: unknown) {
+        events.push(`post:${JSON.stringify(msg)}`);
+      },
+    };
+    constructor() {
+      super("worklet");
+    }
+    override disconnect() {
+      events.push("disconnect");
+      super.disconnect();
+    }
+  }
+
+  const prevWorkletNode = (globalThis as Record<string, unknown>).AudioWorkletNode;
+  const prevCreateObj = URL.createObjectURL;
+  const prevRevokeObj = URL.revokeObjectURL;
+  (globalThis as Record<string, unknown>).AudioWorkletNode = FakeWorkletNode;
+  URL.createObjectURL = () => "blob:wsola-m2";
+  URL.revokeObjectURL = () => {};
+
+  try {
+    const ctx = new MockAudioContext({ sampleRate: 48_000, withWorklet: true });
+    const chain = await dspMod.createVoiceDspChain(
+      ctx as unknown as AudioContext,
+      { pitchSemitones: -1 },
+      ctx.destination as unknown as AudioNode,
+    );
+    assert.equal(chain.pitchMode, "wsola");
+    chain.dispose();
+    assert.deepEqual(events, ['post:{"type":"stop"}', "disconnect"]);
+  } finally {
+    (globalThis as Record<string, unknown>).AudioWorkletNode = prevWorkletNode;
+    URL.createObjectURL = prevCreateObj;
+    URL.revokeObjectURL = prevRevokeObj;
+  }
+});
+
+test("M3: iOS AudioBufferSourceNode fallback compensates pitch by -12*log2(effectiveRate) when preservePitch is true", async () => {
+  // Pure math verification
+  const expectedBasalt = -1 - 12 * Math.log2(1.25); // ≈ -4.863137
+  assert.ok(Math.abs(dspMod.computeBufferFallbackPitchSemitones(-1, 1.25, true) - expectedBasalt) < 1e-6);
+  assert.equal(dspMod.computeBufferFallbackPitchSemitones(-1, 1.25, false), -1);
+  assert.equal(dspMod.computeBufferFallbackPitchSemitones(-10, 2.0, true), -12, "must clamp at -12 st");
+  assert.equal(dspMod.computeBufferFallbackPitchSemitones(0, 1.0, true), 0);
+
+  // End-to-end VoiceDspPlayer iOS NotAllowedError fallback
+  class RejectingAudio {
+    preservesPitch = false;
+    mozPreservesPitch = false;
+    webkitPreservesPitch = false;
+    playbackRate = 1;
+    volume = 1;
+    preload = "";
+    src = "";
+    onended: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    pause() {}
+    play() {
+      return Promise.reject(new DOMException("Autoplay blocked", "NotAllowedError"));
+    }
+  }
+
+  const prevAudio = (globalThis as Record<string, unknown>).Audio;
+  const prevCreateObj = URL.createObjectURL;
+  const prevRevokeObj = URL.revokeObjectURL;
+  (globalThis as Record<string, unknown>).Audio = RejectingAudio;
+  URL.createObjectURL = () => "blob:ios-fallback";
+  URL.revokeObjectURL = () => {};
+
+  try {
+    const ctx = new MockAudioContext({ sampleRate: 48_000, withWorklet: false });
+    const player = new dspMod.VoiceDspPlayer();
+    const fakeDecoded = {
+      buffer: ctx.createBuffer(1, 1024, 48_000) as unknown as AudioBuffer,
+      blob: new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/wav" }),
+    };
+
+    // 1. preservePitch: true with user Speed 1.25x -> AudioBufferSourceNode runs at 1.25x with pitch compensated to -4.863 st
+    const ok1 = await player.playClip({
+      ctx: ctx as unknown as AudioContext,
+      destination: ctx.destination as unknown as AudioNode,
+      decoded: fakeDecoded,
+      dsp: { preservePitch: true, pitchSemitones: -1 },
+      userSpeechRate: 1.25,
+    });
+    assert.equal(ok1, true);
+    const activeChain1 = player.getActiveChain();
+    assert.ok(activeChain1);
+    assert.ok(
+      Math.abs(activeChain1.pitchSemitones - expectedBasalt) < 1e-6,
+      `expected compensated pitch ~${expectedBasalt.toFixed(3)}, got ${activeChain1.pitchSemitones}`,
+    );
+    const playbackSource1 = ctx.bufferSources.find((s) => !s.loop && s.started);
+    assert.ok(playbackSource1);
+    assert.equal(playbackSource1.playbackRate.value, 1.25);
+
+    // 2. preservePitch: false with user Speed 1.25x -> leaves -1 st unchanged
+    const ok2 = await player.playClip({
+      ctx: ctx as unknown as AudioContext,
+      destination: ctx.destination as unknown as AudioNode,
+      decoded: fakeDecoded,
+      dsp: { preservePitch: false, pitchSemitones: -1 },
+      userSpeechRate: 1.25,
+    });
+    assert.equal(ok2, true);
+    const activeChain2 = player.getActiveChain();
+    assert.ok(activeChain2);
+    assert.equal(activeChain2.pitchSemitones, -1);
+
+    player.dispose();
+  } finally {
+    (globalThis as Record<string, unknown>).Audio = prevAudio;
+    URL.createObjectURL = prevCreateObj;
+    URL.revokeObjectURL = prevRevokeObj;
+  }
+});
+
+test("Minors 1 & 2: ensureChain disposes late-built chain on dispose() race, and worklet loader avoids premature Blob revoke and tolerates duplicate registration", async () => {
+  const prevWorkletNode = (globalThis as Record<string, unknown>).AudioWorkletNode;
+  const prevCreateObj = URL.createObjectURL;
+  const prevRevokeObj = URL.revokeObjectURL;
+
+  const revoked: string[] = [];
+  const createdWorklets: Array<{ stopped: boolean; disconnected: boolean }> = [];
+  class FakeWorkletNode extends MockAudioNode {
+    parameters = new Map<string, MockParam>([["semitones", new MockParam(0)]]);
+    rec = { stopped: false, disconnected: false };
+    port = {
+      postMessage: (msg: unknown) => {
+        if ((msg as { type?: string })?.type === "stop") this.rec.stopped = true;
+      },
+    };
+    constructor() {
+      super("worklet");
+      createdWorklets.push(this.rec);
+    }
+    override disconnect() {
+      this.rec.disconnected = true;
+      super.disconnect();
+    }
+  }
+
+  (globalThis as Record<string, unknown>).AudioWorkletNode = FakeWorkletNode;
+  let urlSeq = 0;
+  URL.createObjectURL = () => `blob:worklet-${++urlSeq}`;
+  URL.revokeObjectURL = (u: string) => { revoked.push(u); };
+
+  try {
+    // Minor 2a: Slow addModule times out on first attempt without revoking Blob URL early; second call succeeds after load settles
+    let resolveSlowModule!: () => void;
+    const slowCtx = new MockAudioContext({ sampleRate: 48_000, withWorklet: false });
+    slowCtx.audioWorklet = {
+      addModule: () => new Promise<void>((resolve) => { resolveSlowModule = resolve; }),
+    };
+
+    const firstAttempt = await dspMod.ensureWsolaWorkletLoaded(slowCtx as unknown as AudioContext, 20);
+    assert.equal(firstAttempt, false, "slow addModule must time out cleanly on first call");
+    assert.equal(revoked.length, 0, "Blob URL must NOT be revoked while addModule is still pending");
+
+    resolveSlowModule();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(revoked.length, 1, "Blob URL should be revoked once addModule settles");
+
+    const secondAttempt = await dspMod.ensureWsolaWorkletLoaded(slowCtx as unknown as AudioContext, 20);
+    assert.equal(secondAttempt, true, "subsequent call must see resolved worklet load");
+
+    // Minor 2b: Duplicate-name NotSupportedError resolves true
+    const dupCtx = new MockAudioContext({ sampleRate: 48_000, withWorklet: false });
+    dupCtx.audioWorklet = {
+      addModule: async () => { throw new DOMException("Processor already registered", "NotSupportedError"); },
+    };
+    assert.equal(await dspMod.ensureWsolaWorkletLoaded(dupCtx as unknown as AudioContext, 100), true);
+
+    // Minor 1: dispose() while ensureChain is awaiting addModule disposes the late-built chain cleanly
+    let releaseRaceModule!: () => void;
+    const raceCtx = new MockAudioContext({ sampleRate: 48_000, withWorklet: false });
+    raceCtx.audioWorklet = {
+      addModule: () => new Promise<void>((resolve) => { releaseRaceModule = resolve; }),
+    };
+    const player = new dspMod.VoiceDspPlayer();
+    const fakeDecoded = {
+      buffer: raceCtx.createBuffer(1, 512, 48_000) as unknown as AudioBuffer,
+      blob: new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/wav" }),
+    };
+
+    const playPromise = player.playClip({
+      ctx: raceCtx as unknown as AudioContext,
+      destination: raceCtx.destination as unknown as AudioNode,
+      decoded: fakeDecoded,
+      dsp: { pitchSemitones: -1 },
+      userSpeechRate: 1.0,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    player.dispose();
+    releaseRaceModule();
+    await playPromise;
+
+    assert.equal(player.getActiveChain(), null, "disposed player must never retain a late-built chain");
+    for (const w of createdWorklets) {
+      assert.equal(w.stopped, true, "late-built worklet must receive stop message on race dispose");
+      assert.equal(w.disconnected, true, "late-built worklet must be disconnected on race dispose");
+    }
+  } finally {
+    (globalThis as Record<string, unknown>).AudioWorkletNode = prevWorkletNode;
     URL.createObjectURL = prevCreateObj;
     URL.revokeObjectURL = prevRevokeObj;
   }

@@ -3,7 +3,7 @@
 Stranger Agents includes an inline Voice Mode (`chat.voice` feature flag) with two modes:
 
 - **Dictate** — continuous speech capture with streaming/batch transcription and queued server-side TTS playback (defaults to Google Gemini `gemini-3.8-flash-lite-tts`, with xAI `/v1/tts` and OpenAI-compatible `/v1/audio/speech` support).
-- **Live** — full-duplex speech-to-speech over OpenAI Realtime WebRTC.
+- **Live** — full-duplex speech-to-speech over OpenAI Realtime WebRTC or the opt-in GPT-Live 1.2 engine (with optional Live Voice screen sharing).
 
 ## Custom Voice Presets (`config/voice-presets.json`)
 
@@ -45,7 +45,6 @@ VOICE_PRESETS_PATH=/path/to/voice-presets.json
         "style": "Speak crisply and naturally with warm, dry wit."
       },
       "dsp": {
-        "playbackRate": 1.25,
         "preservePitch": true,
         "pitchSemitones": -1,
         "eq": {
@@ -103,13 +102,14 @@ Each preset entry:
 | `model` | `string` (optional) | Optional provider-compatible TTS model override (never crosses provider or API key boundaries). |
 | `style` | `string` (optional) | Server-side delivery instruction (up to 250 chars), merged cleanly with any tone/style note when the model supports instructions. Never exposed to the client. |
 
-`dsp` object (signal order: `PitchShifter → EQ → CombFilter → Saturation → RingMod → RoomAmbience → Compressor`):
+`dsp` object (signal order: `PitchShifter → EQ → CombFilter → Saturation → RingMod → RoomAmbience → Compressor`).
+
+> **Playback speed:** Playback speed is controlled strictly by the **Speed** setting in Voice Settings (`0.75×`–`2.0×` in Dictate, up to `1.5×` in Live), never baked into the preset JSON. If an older preset JSON includes `dsp.playbackRate`, it is harmlessly ignored so preset speed and UI Speed never stack.
 
 | Field | Units / Type | Safe Clamped Range | Default / Notes |
 |-------|--------------|--------------------|-----------------|
 | `bypass` | `boolean` | — | `true` disables DSP playback for this preset. |
-| `playbackRate` | multiplier | `0.5` – `2.0` | `1.0`. Composes multiplicatively with the user's Speed setting (`clamp(presetRate × userSpeed, 0.5, 2.0)`). |
-| `preservePitch` | `boolean` | — | `true`. Keeps speed and pitch shift independent. |
+| `preservePitch` | `boolean` | — | `true`. Keeps the UI Speed setting and `pitchSemitones` independent (including automatic pitch compensation on iOS `AudioBufferSourceNode` fallback). |
 | `pitchSemitones` | semitones | `-12` – `+12` | `0`. Uses WSOLA AudioWorklet (with Hann dual-tap delay fallback); zero-latency bypass when `0`. |
 | `eq.highpassHz` | Hz | `20` – `20000` | Biquad high-pass filter (Q 0.707). |
 | `eq.lowShelf.frequencyHz` | Hz | `20` – `20000` | `150` Hz. |

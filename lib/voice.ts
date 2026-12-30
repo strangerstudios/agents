@@ -343,8 +343,12 @@ export type VoiceResponseStyle = "conversational" | "direct";
 
 export type VoiceTonePreset = "default" | "concise" | "direct" | "conversational" | "detailed";
 
-export const ALLOWED_VOICE_SPEECH_RATES = [0.85, 1.0, 1.15, 1.3] as const;
+export const ALLOWED_VOICE_SPEECH_RATES = [
+  0.75, 0.85, 1.0, 1.15, 1.25, 1.3, 1.4, 1.5, 1.75, 2.0,
+] as const;
 export type AllowedVoiceSpeechRate = (typeof ALLOWED_VOICE_SPEECH_RATES)[number];
+/** OpenAI Realtime API caps session audio.output.speed at 1.5x. */
+export const LIVE_REALTIME_MAX_SPEECH_RATE = 1.5;
 
 export const ALLOWED_VOICE_TONE_PRESETS: ReadonlyArray<VoiceTonePreset> = [
   "default",
@@ -457,7 +461,7 @@ export const VOICE_CUSTOM_STYLE_NOTE_MAX_CHARS = 160;
 export const VOICE_OUTPUT_VOLUME_MIN = 0.2;
 export const VOICE_OUTPUT_VOLUME_MAX = 1.0;
 
-/** Clamp/snap a speech rate into the allowlisted discrete steps (0.85 | 1.0 | 1.15 | 1.3). */
+/** Clamp/snap a speech rate into the allowlisted discrete steps (0.75x through 2.0x). */
 export function clampVoiceSpeechRate(rate: unknown): AllowedVoiceSpeechRate {
   const num = typeof rate === "number" ? rate : Number(rate);
   if (!Number.isFinite(num)) return 1.0;
@@ -471,6 +475,12 @@ export function clampVoiceSpeechRate(rate: unknown): AllowedVoiceSpeechRate {
     }
   }
   return best;
+}
+
+/** Clamp a speech rate into OpenAI Realtime's supported output.speed ceiling (<= 1.5x). */
+export function clampLiveRealtimeSpeechRate(rate: unknown): AllowedVoiceSpeechRate {
+  const snapped = clampVoiceSpeechRate(rate);
+  return snapped > LIVE_REALTIME_MAX_SPEECH_RATE ? LIVE_REALTIME_MAX_SPEECH_RATE : snapped;
 }
 
 /** Step speech rate slower, faster, or reset to normal within ALLOWED_VOICE_SPEECH_RATES. */
@@ -734,7 +744,7 @@ export function buildLiveOutputSessionUpdateEvent(opts: {
   if (typeof opts.speed === "number" && Number.isFinite(opts.speed)) {
     session.audio = {
       output: {
-        speed: clampVoiceSpeechRate(opts.speed),
+        speed: clampLiveRealtimeSpeechRate(opts.speed),
       },
     };
     hasField = true;

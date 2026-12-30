@@ -54,6 +54,7 @@ const GEMINI_HOSTS = new Set(["generativelanguage.googleapis.com"]);
 
 const warnedInvalidGeminiVoices = new Set<string>();
 const warnedMissingPresets = new Set<string>();
+const MAX_WARNED_MISSING_PRESETS = 128;
 
 /** Reset the once-per-voice/preset fallback warning sets (used by tests). */
 export function resetWarnedGeminiVoices(): void {
@@ -905,7 +906,7 @@ export async function handleVoiceSpeakPost(request: Request, deps: VoiceSpeakRou
       activePreset = candidate;
     } else {
       const warnKey = `${provider}:${input.presetId}`;
-      if (!warnedMissingPresets.has(warnKey)) {
+      if (!warnedMissingPresets.has(warnKey) && warnedMissingPresets.size < MAX_WARNED_MISSING_PRESETS) {
         warnedMissingPresets.add(warnKey);
         const warn = deps.logWarn ?? console.warn;
         warn(
