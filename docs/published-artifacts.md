@@ -11,7 +11,7 @@ read_when:
 
 # Published artifacts
 
-A published artifact is a self-contained bundle — HTML plus any assets — stored on disk and served at `/artifacts/<short-code>`. Team members (admins and non-invited members) can publish, update, and delete bundles via the HTTP API (`/api/published-artifacts`), the Publish menu in the artifact pane, or the built-in chat tools; non-admins are restricted to bundles they created and threads they own, while admins can manage any bundle. Invited outside collaborators (`invited = 1` outside `GOOGLE_ALLOWED_DOMAINS`) cannot publish or mutate published bundles. Reading follows the rules below.
+A published artifact is a self-contained bundle — HTML plus any assets — stored on disk and served at `/artifacts/<short-code>`. Team members (admins and non-invited members) can publish, update, and delete bundles via the HTTP API (`/api/published-artifacts`), the Publish menu in the artifact pane, or the built-in chat tools; non-admins are restricted to bundles they created and threads they own, while admins can manage any bundle. Invited outside collaborators (`invited = 1` outside the `GOOGLE_ALLOWED_DOMAINS` / `GOOGLE_ALLOWED_EMAILS` allowlist) cannot publish or mutate published bundles. Reading follows the rules below.
 
 ## Visibility
 

@@ -3,8 +3,8 @@
  *
  * Team members (admins and non-invited members, including `artifacts:publish`
  * scoped keys) can publish `private` or `public` bundles (defaulting to
- * `private`). Invited outside collaborators (`invited = 1` outside
- * `GOOGLE_ALLOWED_DOMAINS`) cannot publish or mutate bundles. Admins retain
+ * `private`). Invited outside collaborators (`invited = 1` outside the Google
+ * sign-in allowlist) cannot publish or mutate bundles. Admins retain
  * full write access across all bundles; non-admin team members can only mutate
  * bundles they created (`created_by === session.userId`). Read filtering
  * (`isScopedArtifactPublisher`) applies specifically to non-admin

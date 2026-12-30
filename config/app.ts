@@ -30,15 +30,18 @@ export const appConfig = {
   auth: {
     // "email-only" — enter email, instant session (no verification)
     // "magic-link" — enter email, click link in inbox
-    // "google" — Google OAuth (restrict to specific workspace domains)
+    // "google" — Google OAuth (restrict to specific domains and/or emails)
     // "cloudflare-access" — verify the Cloudflare Access JWT and use its email claim
     mode: (process.env.AUTH_MODE || "email-only") as AuthMode,
 
     // Google OAuth settings (required when AUTH_MODE=google)
     googleClientId: process.env.GOOGLE_CLIENT_ID || "",
     googleClientSecret: process.env.GOOGLE_CLIENT_SECRET || "",
-    // Comma-separated list of allowed Google Workspace domains (empty = any Google account)
+    // Comma-separated list of allowed Google Workspace domains (empty = any domain)
     googleAllowedDomains: process.env.GOOGLE_ALLOWED_DOMAINS || "",
+    // Comma-separated list of allowed Google emails (empty = no exact-email filter;
+    // when combined with GOOGLE_ALLOWED_DOMAINS, both must match)
+    googleAllowedEmails: process.env.GOOGLE_ALLOWED_EMAILS || "",
 
     // Cloudflare Access settings (required when AUTH_MODE=cloudflare-access)
     cloudflareAccessTeamDomain: process.env.CF_ACCESS_TEAM_DOMAIN || "",

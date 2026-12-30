@@ -5,11 +5,31 @@
 
 export type FolderAccess = "none" | "read" | "write";
 
+export type GoogleAllowlistOptions = {
+  allowedDomains?: string[];
+  allowedEmails?: string[];
+  rawAllowedDomains?: string | null;
+  rawAllowedEmails?: string | null;
+};
+
+function isValidEmailAddress(value: string): boolean {
+  const at = value.indexOf("@");
+  return at > 0 && at === value.lastIndexOf("@") && at < value.length - 1 && !/\s/.test(value);
+}
+
 /** Parses GOOGLE_ALLOWED_DOMAINS ("a.com, B.com") into lowercase domains. */
 export function parseAllowedDomains(raw: string | undefined | null): string[] {
   return (raw || "")
     .split(",")
     .map((d) => d.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/** Parses GOOGLE_ALLOWED_EMAILS ("Alice@Acme.com, bob@example.com") into lowercase emails. */
+export function parseAllowedEmails(raw: string | undefined | null): string[] {
+  return (raw || "")
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
 }
 
@@ -21,9 +41,62 @@ export function isOutsideAllowedDomains(email: string, allowedDomains: string[])
   return !allowedDomains.includes(domain);
 }
 
-/** An invited user is only treated as an outsider while their domain is outside the allowlist. */
-export function isEffectivelyInvited(invitedFlag: number | undefined | null, email: string, allowedDomains: string[]): boolean {
-  return invitedFlag === 1 && isOutsideAllowedDomains(email, allowedDomains);
+/**
+ * True when Google sign-in restrictions are configured and the email is outside them.
+ *
+ * When both domain and email allowlists are configured, the email must match BOTH
+ * (strict intersection) so adding GOOGLE_ALLOWED_EMAILS always narrows access.
+ * Non-empty allowlist inputs with zero valid entries fail closed (return true).
+ */
+export function isOutsideGoogleAllowlist(email: string, opts: GoogleAllowlistOptions): boolean {
+  const normalizedEmail = (email || "").trim().toLowerCase();
+
+  const hasRawDomains = typeof opts.rawAllowedDomains === "string" && opts.rawAllowedDomains.length > 0;
+  const hasArrayDomains = Array.isArray(opts.allowedDomains) && opts.allowedDomains.length > 0;
+  const parsedDomains = opts.allowedDomains !== undefined
+    ? opts.allowedDomains.map((d) => d.trim().toLowerCase()).filter(Boolean)
+    : parseAllowedDomains(opts.rawAllowedDomains);
+  const domainsActive = hasRawDomains || hasArrayDomains;
+
+  const hasRawEmails = typeof opts.rawAllowedEmails === "string" && opts.rawAllowedEmails.length > 0;
+  const hasArrayEmails = Array.isArray(opts.allowedEmails) && opts.allowedEmails.length > 0;
+  const parsedEmails = opts.allowedEmails !== undefined
+    ? opts.allowedEmails.map((e) => e.trim().toLowerCase()).filter(Boolean)
+    : parseAllowedEmails(opts.rawAllowedEmails);
+  const emailsActive = hasRawEmails || hasArrayEmails;
+
+  if (!domainsActive && !emailsActive) return false;
+  if (!isValidEmailAddress(normalizedEmail)) return true;
+
+  if (domainsActive) {
+    if (!parsedDomains.length) return true;
+    if (isOutsideAllowedDomains(normalizedEmail, parsedDomains)) return true;
+  }
+
+  if (emailsActive) {
+    const validEmails = parsedEmails.filter(isValidEmailAddress);
+    if (!validEmails.length) return true;
+    if (!validEmails.includes(normalizedEmail)) return true;
+  }
+
+  return false;
+}
+
+/** An invited user is only treated as an outsider while their email is outside the Google allowlist. */
+export function isEffectivelyInvited(
+  invitedFlag: number | undefined | null,
+  email: string,
+  allowedDomainsOrPolicy: string[] | GoogleAllowlistOptions,
+  allowedEmails?: string[],
+): boolean {
+  if (invitedFlag !== 1) return false;
+  if (Array.isArray(allowedDomainsOrPolicy)) {
+    return isOutsideGoogleAllowlist(email, {
+      allowedDomains: allowedDomainsOrPolicy,
+      allowedEmails,
+    });
+  }
+  return isOutsideGoogleAllowlist(email, allowedDomainsOrPolicy);
 }
 
 /**

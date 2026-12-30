@@ -112,7 +112,7 @@ The login endpoint never reveals whether an email exists. Both registered and un
 
 ## Google OAuth
 
-Users sign in with their Google account. Optionally restricted to specific Google Workspace domains.
+Users sign in with their Google account. Optionally restricted to specific Google Workspace domains (`GOOGLE_ALLOWED_DOMAINS`) and/or exact email addresses (`GOOGLE_ALLOWED_EMAILS`).
 
 ### Configuration
 
@@ -122,9 +122,15 @@ GOOGLE_CLIENT_ID=123456789.apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=GOCSPX-...
 
 # Optional: restrict to specific domains (comma-separated)
-# Leave empty to allow any Google account
+# Leave empty to allow any domain
 GOOGLE_ALLOWED_DOMAINS=yourdomain.com,anotherdomain.com
+
+# Optional: restrict to specific exact email addresses (comma-separated)
+# Leave empty to allow any email on the allowed domains (or any Google account if both are empty)
+GOOGLE_ALLOWED_EMAILS=alice@yourdomain.com,bob@example.com
 ```
+
+When both `GOOGLE_ALLOWED_DOMAINS` and `GOOGLE_ALLOWED_EMAILS` are set, they intersect (an account must match **both** lists) so adding `GOOGLE_ALLOWED_EMAILS` always narrows access. Setting only `GOOGLE_ALLOWED_EMAILS` (with `GOOGLE_ALLOWED_DOMAINS` empty) allows those exact accounts across any Google domain, including personal Gmail accounts. A non-empty allowlist containing no valid entries fails closed rather than opening sign-in.
 
 ### Google Cloud Setup
 
@@ -150,13 +156,13 @@ The same client can also serve the per-person **Google connection** (Docs, plus 
 2. Redirect to Google consent screen
 3. Google redirects back to `/api/auth/callback?code=...`
 4. Server exchanges code for ID token, verifies email
-5. If `GOOGLE_ALLOWED_DOMAINS` is set, checks email domain (a user an admin adds in Manage → Users from outside the allowed domains is marked invited and let in, so you can invite an outside collaborator without allowing their whole domain; users added from an allowed domain are ordinary members; emails are stored lowercase)
+5. If `GOOGLE_ALLOWED_DOMAINS` and/or `GOOGLE_ALLOWED_EMAILS` are set, checks the verified email against the allowlist (a user an admin adds in Manage → Users from outside the allowlist is marked invited and let in, so you can invite an outside collaborator without opening the whole domain or allowlist; users added from inside the allowlist are ordinary members; emails are stored lowercase)
 6. User looked up or auto-created in `users` table
 7. JWT session created, redirect to `/`
 
 ### Auto-Provisioning
 
-Unlike the other modes, Google OAuth **auto-creates** users on first sign-in (as `member` role with `team` tool profile). This is safe when combined with `GOOGLE_ALLOWED_DOMAINS` — only users from your workspace can sign in.
+Unlike the other modes, Google OAuth **auto-creates** users on first sign-in (as `member` role with `team` tool profile). This is safe when combined with `GOOGLE_ALLOWED_DOMAINS` and/or `GOOGLE_ALLOWED_EMAILS` — only allowlisted accounts can sign in.
 
 ### Sharing a user-scoped agent
 
@@ -166,11 +172,11 @@ A user-scoped agent (`meta.json` `{"scope": "user", "ownerId": <id>}`) is visibl
 { "scope": "user", "ownerId": 1, "sharedWith": [7] }
 ```
 
-Shared users can see, select and chat with the agent, and read its files; only the owner and admins can edit or delete it. Invited users (`users.invited = 1` and a domain outside `GOOGLE_ALLOWED_DOMAINS`) are read-only on shared-scope agents too, can't create agents, and get no automatic AutoMem recall in their prompt; team members from allowed domains keep write access to shared agents. Everyone else doesn't see it. Admins can also set the list through the folder PATCH (`meta.sharedWith`). Switching an agent to shared clears the list, and changing the owner keeps it.
+Shared users can see, select and chat with the agent, and read its files; only the owner and admins can edit or delete it. Invited users (`users.invited = 1` outside the `GOOGLE_ALLOWED_DOMAINS` / `GOOGLE_ALLOWED_EMAILS` allowlist) are read-only on shared-scope agents too, can't create agents, and get no automatic AutoMem recall in their prompt; allowlisted team members keep write access to shared agents. Everyone else doesn't see it. Admins can also set the list through the folder PATCH (`meta.sharedWith`). Switching an agent to shared clears the list, and changing the owner keeps it.
 
 ### Revoking access
 
-Removing a domain from `GOOGLE_ALLOWED_DOMAINS` stops new sign-ins from it; users from that domain who already have a row keep their current session until it expires, and invited users (`users.invited = 1`) can still sign in.
+Removing a domain from `GOOGLE_ALLOWED_DOMAINS` or an email from `GOOGLE_ALLOWED_EMAILS` stops new sign-ins for those accounts; users who already have a row keep their current session until it expires naturally, and invited users (`users.invited = 1`) can still sign in.
 
 To revoke one person, delete their `users` row (or clear `invited` for an invitee). Every session token is checked against its user row, so a deleted user is signed out on their next request. Also remove their id from any agent's `sharedWith`: SQLite can reuse a deleted user's id for the next new user.
 
@@ -286,7 +292,7 @@ sqlite3 /path/to/agents.db "DELETE FROM users WHERE email = 'user@domain.com'"
 
 **Google OAuth "access_denied"**
 - If consent screen is **Internal**, only Workspace users can sign in
-- Check `GOOGLE_ALLOWED_DOMAINS` matches the user's email domain
+- Check `GOOGLE_ALLOWED_DOMAINS` and/or `GOOGLE_ALLOWED_EMAILS` match the user's account (when both are set, the email must satisfy both)
 
 **"Account not found" on email-only/magic-link**
 - User must exist in the `users` table before they can sign in
