@@ -929,6 +929,36 @@ export type WakeWordMatch = {
   strippedText: string;
 };
 
+/** How long played TTS text stays eligible as a mic echo source after playback starts or ends. */
+export const TTS_ECHO_WINDOW_MS = 6_000;
+
+const TTS_ECHO_STOPWORDS = new Set([
+  "the", "and", "for", "you", "your", "are", "was", "but", "not", "with", "this", "that", "its", "it's",
+  "have", "has", "had", "can", "will", "just", "now", "too", "then", "than", "into", "from", "what",
+]);
+
+function ttsEchoTokens(text: string): string[] {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[^\p{L}\p{N}'\s]/gu, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/** True when a mic transcript is mostly words the agent just spoke (its own TTS leaking into the mic). */
+export function isLikelyTtsEcho(transcript: string, recentTtsTexts: readonly string[], minOverlap = 0.85): boolean {
+  if (recentTtsTexts.length === 0) return false;
+  const words = ttsEchoTokens(transcript);
+  if (words.length === 0) return false;
+  const spoken = new Set(recentTtsTexts.flatMap((t) => ttsEchoTokens(t)));
+  if (spoken.size === 0) return false;
+  const content = words.filter((w) => w.length >= 3 && !TTS_ECHO_STOPWORDS.has(w));
+  const counted = content.length > 0 ? content : words;
+  const shared = counted.filter((w) => spoken.has(w)).length;
+  return shared / counted.length >= minOverlap;
+}
+
 /**
  * Match a single-word wake name (with optional leading greeting + small alias map) or a
  * 2-to-3-word custom wake phrase ONLY at the start of an utterance or start of a sentence.

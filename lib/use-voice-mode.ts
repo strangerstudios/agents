@@ -42,6 +42,7 @@ import {
   DEFAULT_BARGE_IN_VAD_CONFIG,
   DEFAULT_VOICE_PREFS,
   extractPlainChatAssistantMessages,
+  isLikelyTtsEcho,
   formatBlockedCaption,
   hasPendingDraftSlots,
   isGestureHoldActive,
@@ -66,6 +67,7 @@ import {
   stepReplyTracker,
   stepVad,
   THINKING_ACK_DELAY_MS,
+  TTS_ECHO_WINDOW_MS,
   VOICE_PREFS_STORAGE_KEY,
   type GestureHoldState,
   type VoiceAssistantMessage,
@@ -526,6 +528,7 @@ export function useVoiceMode({
   const ttsFailedGenRef = useRef<number | null>(null);
   const ttsSeqRef = useRef(0);
   const ttsQueueRef = useRef<TtsQueueItem[]>([]);
+  const recentTtsRef = useRef<Array<{ text: string; at: number }>>([]);
   const ttsPlayingRef = useRef(false);
   const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const activeHtmlAudioRef = useRef<{ audio: HTMLAudioElement; url: string } | null>(null);
@@ -543,6 +546,14 @@ export function useVoiceMode({
     if (replyGuardTimerRef.current) clearTimeout(replyGuardTimerRef.current);
     replyGuardTimerRef.current = null;
     replyGuardKeyRef.current = null;
+  }, []);
+
+  // Remember what the agent just said so mid-turn wake checks can reject its own voice leaking into the mic.
+  const noteRecentTts = useCallback((text: string) => {
+    const now = Date.now();
+    const kept = recentTtsRef.current.filter((e) => now - e.at <= TTS_ECHO_WINDOW_MS && e.text !== text);
+    kept.push({ text, at: now });
+    recentTtsRef.current = kept.slice(-12);
   }, []);
 
   const getActiveAmbientWakePhrase = useCallback((): string | null => {
@@ -1899,9 +1910,11 @@ export function useVoiceMode({
         clearReplyGuardTimer();
         setVoiceState("speaking");
         setCaption(phrase);
+        noteRecentTts(phrase);
         try {
           await playResolvedAudioRef.current(decoded, armedGen);
         } finally {
+          noteRecentTts(phrase);
           if (ttsGenRef.current === armedGen) {
             thinkingAckPlayingRef.current = false;
           }
@@ -1929,7 +1942,7 @@ export function useVoiceMode({
         }
       })();
     }, THINKING_ACK_DELAY_MS);
-  }, [cancelThinkingAck, clearReplyGuardTimer, finishAwaitingReplyAndListen, setVoiceState]);
+  }, [cancelThinkingAck, clearReplyGuardTimer, finishAwaitingReplyAndListen, noteRecentTts, setVoiceState]);
 
   const syncReplyGuard = useCallback(() => {
     if (!activeSessionRef.current || !awaitingReplyRef.current || submitInFlightRef.current) {
@@ -2267,7 +2280,12 @@ export function useVoiceMode({
           if (audio) {
             setVoiceState("speaking");
             setCaption(item.text);
-            await playResolvedAudio(audio, gen);
+            noteRecentTts(item.text);
+            try {
+              await playResolvedAudio(audio, gen);
+            } finally {
+              noteRecentTts(item.text);
+            }
           } else {
             // Stop remaining chunks for this failed turn rather than spamming failed requests.
             ttsFailedGenRef.current = gen;
@@ -2297,7 +2315,7 @@ export function useVoiceMode({
         }
       }
     })();
-  }, [fetchTtsAudio, finishAwaitingReplyAndListen, playResolvedAudio, setVoiceState]);
+  }, [fetchTtsAudio, finishAwaitingReplyAndListen, noteRecentTts, playResolvedAudio, setVoiceState]);
 
   playResolvedAudioRef.current = playResolvedAudio;
   pumpTtsQueueRef.current = pumpTtsQueue;
@@ -4246,6 +4264,12 @@ export function useVoiceMode({
     }
     if (sentPrompt && isTranscribePromptEcho(text, sentPrompt)) {
       debugBus.emit({ kind: "verdict", code: "echo", label: "Prompt echo ignored", text, turnId, redactable: true, counters: { droppedTurns: 1 } });
+      return;
+    }
+    const echoSince = reservedAtMs - TTS_ECHO_WINDOW_MS;
+    const recentTts = recentTtsRef.current.filter((e) => e.at >= echoSince).map((e) => e.text);
+    if (isLikelyTtsEcho(text, recentTts)) {
+      debugBus.emit({ kind: "verdict", code: "tts_echo", label: "Own speech echo ignored", text, turnId, redactable: true, counters: { droppedTurns: 1 } });
       return;
     }
     let steerText = "";

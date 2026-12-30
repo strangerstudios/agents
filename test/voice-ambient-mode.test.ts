@@ -2033,12 +2033,21 @@ test("Ambient Dictate: wake word while thinking or speaking is captured and sent
     await speak();
     assert.deepEqual(submitted, ["check the server", "also restart redis", "and check the disk too"]);
 
-    // Speaking: wake word barges in on playback and sends a steer.
+    // Speaking: the agent saying its own name leaks into the mic and must not steer.
     autoFinishPlayback = false;
-    await renderState(true, [{ id: "r1", text: "Redis restarted. Checking the disk now." }]);
+    const replyText = "Flint, redis restarted and the disk check is running. Hang tight.";
+    await renderState(true, [{ id: "r1", text: replyText }]);
     await flushTicks(8);
     assert.equal(latestVoice.state, "speaking");
     assert.equal(activePlaybacks.length > 0, true);
+    const countBeforeEcho = submitted.length;
+    transcribeQueue.push("Flint, Redis restarted and the disk check is running");
+    await speak();
+    assert.equal(submitted.length, countBeforeEcho, "the agent's own TTS echo must never steer");
+    assert.equal(activePlaybacks[0].stopped, false, "own-speech echo must not stop playback");
+    assert.equal(latestVoice.state, "speaking");
+
+    // Talking over the reply with different words still steers and stops playback.
     transcribeQueue.push("Flint, skip the disk check");
     await speak();
     assert.equal(activePlaybacks[0].stopped, true, "wake word while speaking must stop playback");
@@ -2047,7 +2056,7 @@ test("Ambient Dictate: wake word while thinking or speaking is captured and sent
 
     // A follow-up window left open from before the turn must not let mid-turn chatter through as a steer.
     autoFinishPlayback = true;
-    await renderState(false, [{ id: "r1", text: "Redis restarted. Checking the disk now." }, { id: "r2", text: "Skipped it." }]);
+    await renderState(false, [{ id: "r1", text: replyText }, { id: "r2", text: "Skipped it." }]);
     await flushTicks(8);
     assert.equal(latestVoice.state, "listening");
     assert.ok(latestVoice.ambientFollowUpRemainingSec > 0, "spoken turn completion opens the follow-up window");
@@ -2055,7 +2064,7 @@ test("Ambient Dictate: wake word while thinking or speaking is captured and sent
     await act(async () => { latestVoice.sendNow(); });
     await flushTicks(6);
     assert.equal(submitted.at(-1), "what about the cache");
-    await renderState(true, [{ id: "r1", text: "Redis restarted. Checking the disk now." }, { id: "r2", text: "Skipped it." }]);
+    await renderState(true, [{ id: "r1", text: replyText }, { id: "r2", text: "Skipped it." }]);
     await flushTicks(2);
     assert.equal(latestVoice.state, "thinking");
     const countBeforeLeftover = submitted.length;
@@ -2069,4 +2078,14 @@ test("Ambient Dictate: wake word while thinking or speaking is captured and sent
     await act(async () => { latestVoice?.stop(); root.unmount(); });
     container.remove();
   }
+});
+
+test("isLikelyTtsEcho: rejects the agent's own speech, keeps user steers that only share a few words", () => {
+  const spoken = ["Flint, the deploy finished and staging looks healthy."];
+  assert.equal(voice.isLikelyTtsEcho("Flint, the deploy finished and staging looks healthy", spoken), true);
+  assert.equal(voice.isLikelyTtsEcho("Flint the deploy finished, staging looks healthy.", spoken), true);
+  assert.equal(voice.isLikelyTtsEcho("Flint, roll back production instead", spoken), false);
+  assert.equal(voice.isLikelyTtsEcho("Flint, redeploy staging with the old build", spoken), false);
+  assert.equal(voice.isLikelyTtsEcho("Flint, the deploy finished and staging looks healthy", []), false);
+  assert.equal(voice.isLikelyTtsEcho("", spoken), false);
 });
