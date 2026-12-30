@@ -199,9 +199,9 @@ export function noteOrchestratorTurn(threadId: string, prompt: TurnItem | null, 
   const filed = filedViaApi || turnFiledDecision({ finalTexts: [], allTexts });
   const turnKey = prompt?.id ?? items.findLast((it) => it.role === "assistant")?.id ?? null;
   if (!turnKey) return { verdict: { nudge: false, reason: "no_ask" }, nudge: null };
-  // The Stop hook already blocked this turn once (its feedback can land before or as the prompt): log it, never nudge on top.
+  // The Stop hook already blocked this turn once (the parsers emit its feedback as a "Stop hook: …" system row): log it, never nudge on top.
   const platformNudge = !!prompt?.text && isPlatformNudge(prompt.text);
-  const hookNote = [prompt, ...items].find((it) => !!it && it.role !== "assistant" && typeof it.text === "string" && it.text.includes(NUDGE_MARKER) && !isPlatformNudge(it.text));
+  const hookNote = items.find((it) => it.role === "system" && typeof it.text === "string" && it.text.includes(NUDGE_MARKER) && !isPlatformNudge(it.text));
   const verdict: TurnVerdict = hookNote
     ? { nudge: false, reason: "nudge_turn" }
     : filed

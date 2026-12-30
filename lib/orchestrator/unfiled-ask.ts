@@ -38,12 +38,13 @@ export type TurnVerdict =
   | { nudge: true; asks: string[] }
   | { nudge: false; reason: "no_ask" | "decision_filed" | "nudge_turn" };
 
-const DISMISS_RE = /(?:^|\n)[ \t]*```decision-none(?:[ \t]+([^\n`]*?)[ \t]*|[ \t]*(?:\r?\n([\s\S]*?))?)```[ \t]*(?=\r?\n|$)/g;
+// Inline reason ("```decision-none why```"), reason on the opening line and/or in the body, or none.
+const DISMISS_RE = /(?:^|\n)[ \t]*```decision-none(?:[ \t]+([^\n`]*?)[ \t]*|(?:[ \t]+([^\n`]*?))?[ \t]*\r?\n([\s\S]*?)|[ \t]*)```[ \t]*(?=\r?\n|$)/g;
 
 /** The reasons inside each closed ```decision-none fence in `text` ("" when a fence has none). */
 export function dismissalReasons(text: string): string[] {
   if (!text || !text.includes("```decision-none")) return [];
-  return [...text.matchAll(DISMISS_RE)].map((m) => (m[1] ?? m[2] ?? "").replace(/\s+/g, " ").trim().slice(0, ASK_QUOTE_MAX));
+  return [...text.matchAll(DISMISS_RE)].map((m) => [m[1], m[2], m[3]].filter(Boolean).join(" ").replace(/\s+/g, " ").trim().slice(0, ASK_QUOTE_MAX));
 }
 
 /** `text` without its ```decision-none fences. */
@@ -55,7 +56,7 @@ export function stripDismissals(text: string): string {
 export function isDismissalOnly(text: string, { partial = false }: { partial?: boolean } = {}): boolean {
   if (typeof text !== "string") return false;
   const t = text.trim();
-  if (partial && t.startsWith("```decision-none") && t.indexOf("```", 3) < 0) return true;
+  if (partial && /^```decision-none(?=[ \t\r\n]|$)/.test(t) && t.indexOf("```", 3) < 0) return true;
   return dismissalReasons(t).length > 0 && !stripDismissals(t).trim();
 }
 
@@ -269,7 +270,7 @@ export function turnFiledDecision(turn: Pick<OrchestratorTurn, "allTexts" | "fin
 /** Whether a finished turn should be nudged, and with which asks (session mode keeps only blocking asks). */
 export function evaluateOrchestratorTurn(turn: OrchestratorTurn, opts: { mode?: AskMode } = {}): TurnVerdict {
   // Only a prompt that is just a nudge is exempt; a nudge merged into a worker digest still gets its reply checked.
-  if (turn.prompt && (turn.prompt.trimStart().startsWith(NUDGE_MARKER) || /^\s*Stop hook feedback/i.test(turn.prompt))) return { nudge: false, reason: "nudge_turn" };
+  if (turn.prompt && turn.prompt.trimStart().startsWith(NUDGE_MARKER)) return { nudge: false, reason: "nudge_turn" };
   if (turnFiledDecision(turn)) return { nudge: false, reason: "decision_filed" };
   const asks: string[] = [];
   for (const t of turn.finalTexts) for (const a of findUnfiledAsks(t)) if (!asks.includes(a) && (opts.mode !== "session" || isBlockingAsk(a))) asks.push(a);

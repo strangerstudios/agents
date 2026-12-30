@@ -192,6 +192,10 @@ test("detector: a ```decision-none fence dismisses the nudge and is read for its
   // A one-line fence with its reason inline.
   assert.deepEqual(dismissalReasons("```decision-none rhetorical, nothing to decide```"), ["rhetorical, nothing to decide"]);
   assert.equal(isDismissalOnly("```decision-none rhetorical```"), true);
+  // A reason on the opening line, with the closing fence on its own line (and a body after it).
+  assert.deepEqual(dismissalReasons("```decision-none rhetorical\n```"), ["rhetorical"]);
+  assert.deepEqual(dismissalReasons("```decision-none rhetorical\nnothing to decide\n```"), ["rhetorical nothing to decide"]);
+  assert.equal(isDismissalOnly("```decision-none rhetorical\n```"), true);
   assert.equal(isDismissalOnly(fence), true);
   assert.equal(isDismissalOnly(`  ${fence}\n`), true);
   assert.equal(isDismissalOnly(`Neither needs a card.\n${fence}`), false);
@@ -201,6 +205,9 @@ test("detector: a ```decision-none fence dismisses the nudge and is read for its
   assert.equal(isDismissalOnly("```decision-none\nRhet", { partial: true }), true);
   assert.equal(isDismissalOnly("```decision\n{}\n```"), false);
   assert.equal(isDismissalOnly("```decision-nonesuch\n```"), false);
+  assert.equal(isDismissalOnly("```decision-nonesuch\nstreaming", { partial: true }), false);
+  assert.equal(isDismissalOnly("```decision-none", { partial: true }), true);
+  assert.equal(isDismissalOnly("```decision-none rhet", { partial: true }), true);
   // Never read as an ask, and outside a nudge turn it doesn't excuse a real one.
   assert.deepEqual(findUnfiledAsks(fence), []);
   assert.deepEqual(evaluateOrchestratorTurn({ prompt: "status?", finalTexts: [`Want me to merge it?\n${fence}`] }), { nudge: true, asks: ["Want me to merge it?"] });
@@ -349,17 +356,6 @@ test("stop hook: the CLI reads hook input on stdin and prints the block decision
   const worker = run({ WORKER_THREAD_ID: "t2" });
   assert.equal(worker.status, 0);
   assert.equal(worker.stdout, "");
-});
-
-test("nudges: Stop hook feedback arriving as the turn's prompt is logged as a hook block, not a nudge reply", () => {
-  reset();
-  const now = 1_900_000_400_000;
-  nudges.noteOrchestratorTurn("t-ask-orch", turn("u40", "status?"), [reply("a40", "Go?")], now);
-  nudges.noteOrchestratorTurn("t-ask-orch", turn("u40b", "status again"), [reply("a40b", "Want me to merge?")], now + 1);
-  const res = nudges.noteOrchestratorTurn("t-ask-orch", turn("u41", `Stop hook feedback:\n${NUDGE_MARKER} Your reply asks the user something without a decision card: "Go?".`), [reply("a41", "Rhetorical.")], now + 2);
-  assert.equal(res.nudge, null);
-  const rows = nudgeRows();
-  assert.deepEqual(rows.map((r) => [r.turn_key, r.status, r.result]), [["u40", "stale", null], ["u40b", "stale", null], ["u41", "hook", "no_card"]]);
 });
 
 test("nudges: a ```decision-none answer is logged as dismissed with its reason, from a platform nudge or the Stop hook", async () => {
