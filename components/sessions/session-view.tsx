@@ -324,8 +324,12 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
   useEffect(() => { onToolRef.current = onToolActivity; }, [onToolActivity]);
   const onPendingStartResolvedRef = useRef(onPendingStartResolved);
   useEffect(() => { onPendingStartResolvedRef.current = onPendingStartResolved; }, [onPendingStartResolved]);
+  const pendingStartRef = useRef(pendingStart);
+  useEffect(() => { pendingStartRef.current = pendingStart; }, [pendingStart]);
 
   const clearDeniedState = useCallback(() => {
+    // Our own chat is still being saved or its session created: a 401/403/404 means "not yet", not "private".
+    if (pendingStartRef.current) return;
     earlierGen.current += 1;
     itemsRef.current = [];
     liveCursor.current = null;
