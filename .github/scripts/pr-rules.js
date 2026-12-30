@@ -30,7 +30,7 @@ const CLOSING_KEYWORD = /\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\b:?\s+([\w.-]+\
 const ISSUE_REFERENCE = /(#\d+|https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|discussions)\/\d+)/;
 const WHAT_ONLY_SUBJECT = /^(update[sd]?|change[sd]?|edit(ed|s)?|modif(y|ied|ies)|fix(e[sd])?|tweak(ed|s)?)\s+[\w./-]+\.(ts|tsx|mts|js|jsx|mjs|cjs|css|scss|py|yml|yaml|sh|sql|txt|md|json|html)\.?$/i;
 const BASE_BRANCH = /^dev$/;
-const TEAM_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+const TEAM_ASSOCIATIONS = ['OWNER', 'MEMBER'];
 const TEAM_PERMISSIONS = ['admin', 'maintain', 'write'];
 
 /**
@@ -284,6 +284,22 @@ async function findComment(github, owner, repo, number) {
 }
 
 /**
+ * List commits on a pull request in the shape checkPullRequest expects.
+ *
+ * @return {Promise<Array<{sha: string, message: string, parents: number}>>}
+ */
+async function listPullCommits(github, owner, repo, number) {
+  return (
+    await github.paginate(github.rest.pulls.listCommits, {
+      owner,
+      repo,
+      pull_number: number,
+      per_page: 100,
+    })
+  ).map((c) => ({ sha: c.sha, message: c.commit.message, parents: c.parents.length }));
+}
+
+/**
  * Check the pull request in the current event and comment on the result.
  */
 async function run({ github, context, core }) {
@@ -299,14 +315,7 @@ async function run({ github, context, core }) {
   }
 
   const isTeam = await isTeamMember(github, owner, repo, pr.user, pr.author_association);
-  const commits = (
-    await github.paginate(github.rest.pulls.listCommits, {
-      owner,
-      repo,
-      pull_number: pr.number,
-      per_page: 100,
-    })
-  ).map((c) => ({ sha: c.sha, message: c.commit.message, parents: c.parents.length }));
+  const commits = await listPullCommits(github, owner, repo, pr.number);
   const errors = checkPullRequest({ body: pr.body, base: pr.base.ref, isTeam, commits });
   const existing = await findComment(github, owner, repo, pr.number);
   const labels = pr.labels.map((l) => l.name);
@@ -370,6 +379,21 @@ async function sweep({ github, context, core, now = new Date() }) {
     }
     const since = Math.max(Date.parse(comment.updated_at), Date.parse(pr.updated_at));
     if (now - since < GRACE_DAYS * 24 * 60 * 60 * 1000) {
+      continue;
+    }
+    const commits = await listPullCommits(github, owner, repo, pr.number);
+    const errors = checkPullRequest({ body: pr.body, base: pr.base.ref, isTeam: false, commits });
+    if (!errors.length) {
+      if (!comment.body.includes('rules: passing')) {
+        await github.rest.issues.updateComment({
+          owner,
+          repo,
+          comment_id: comment.id,
+          body: commentBody([], false),
+        });
+      }
+      await github.rest.issues.removeLabel({ owner, repo, issue_number: pr.number, name: LABEL });
+      core.info(`#${pr.number}: now passing; removed label`);
       continue;
     }
     await github.rest.issues.createComment({

@@ -345,7 +345,17 @@ test('run: drafts and bots are skipped', async () => {
   }
 });
 
-test('sweep: closes only outside pull requests past the grace period', async () => {
+test('run: a read-only collaborator is treated as an outside contributor', async () => {
+  const { github, calls } = fakeGithub({ permission: 'read' });
+  await rules.run({
+    github,
+    context: context(pull({ body: template, author_association: 'COLLABORATOR' })),
+    core: core(),
+  });
+  assert.match(calls[0][1].body, /will be closed/);
+});
+
+test('sweep: closes only outside pull requests still failing past the grace period', async () => {
   const comment = {
     id: 1,
     user: { type: 'Bot' },
@@ -355,7 +365,10 @@ test('sweep: closes only outside pull requests past the grace period', async () 
   const labeled = [{ name: rules.LABEL }];
   const now = new Date('2026-11-09T00:00:00Z');
 
-  let fake = fakeGithub({ comments: [comment], prs: [pull({ labels: labeled })] });
+  let fake = fakeGithub({
+    comments: [comment],
+    prs: [pull({ body: template, labels: labeled })],
+  });
   await rules.sweep({ github: fake.github, context: context(), core: core(), now });
   assert.deepEqual(
     fake.calls.map(([n]) => n),
@@ -364,19 +377,43 @@ test('sweep: closes only outside pull requests past the grace period', async () 
 
   fake = fakeGithub({
     comments: [comment],
-    prs: [pull({ labels: labeled, author_association: 'MEMBER' })],
+    prs: [pull({ body: template, labels: labeled, author_association: 'MEMBER' })],
   });
   await rules.sweep({ github: fake.github, context: context(), core: core(), now });
   assert.deepEqual(fake.calls, [], 'team pull requests are never closed');
 
   fake = fakeGithub({
     comments: [comment],
-    prs: [pull({ labels: labeled, updated_at: '2026-11-05T00:00:00Z' })],
+    prs: [pull({ body: template, labels: labeled, updated_at: '2026-11-05T00:00:00Z' })],
   });
   await rules.sweep({ github: fake.github, context: context(), core: core(), now });
   assert.deepEqual(fake.calls, [], 'recent activity restarts the grace period');
 
-  fake = fakeGithub({ comments: [comment], prs: [pull({ labels: [] })] });
+  fake = fakeGithub({
+    comments: [comment],
+    prs: [pull({ body: template, labels: [] })],
+  });
   await rules.sweep({ github: fake.github, context: context(), core: core(), now });
   assert.deepEqual(fake.calls, [], 'unlabeled pull requests are left alone');
+});
+
+test('sweep: a labeled pull request that now passes is unlabeled and left open', async () => {
+  const comment = {
+    id: 1,
+    user: { type: 'Bot' },
+    body: `${rules.MARKER}\n## Pull request rules: changes needed`,
+    updated_at: '2026-11-01T00:00:00Z',
+  };
+  const now = new Date('2026-11-09T00:00:00Z');
+  const fake = fakeGithub({
+    comments: [comment],
+    prs: [pull({ body: good, labels: [{ name: rules.LABEL }] })],
+    commits: [],
+  });
+  await rules.sweep({ github: fake.github, context: context(), core: core(), now });
+  assert.deepEqual(
+    fake.calls.map(([n]) => n),
+    ['updateComment', 'removeLabel']
+  );
+  assert.match(fake.calls[0][1].body, /passing/);
 });

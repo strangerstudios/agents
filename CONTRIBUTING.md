@@ -85,7 +85,7 @@ The diff already shows what changed. A commit message carries what the diff cann
 
 | Good | Bad |
 |---|---|
-| Scope preloaded chat attachments to active thread so other chats cannot read them | Update route.ts |
+| Keep file tree expanded after saving so edits don't reset scroll position | Update file-tree.tsx |
 | Cap gateway retries at 3 so a stalled webhook cannot block the queue | Add retry limit |
 
 * **Subject:** the reason in one line, under about 72 characters.
@@ -157,9 +157,9 @@ The [Pull request rules](.github/workflows/pr-rules.yml) workflow checks each pu
 
 When something is missing, it posts one comment listing what to fix, adds the `needs: pr rules` label, and fails the check. Fix the description or push a commit and it checks again, updating the same comment.
 
-**Pull requests from outside the team** that still fail 7 days after the last update are closed with a comment. Fix the items and reopen it, or open a new pull request.
+**Pull requests from outside the team** that still fail 7 days after the last update are re-checked and, if still failing, closed with a comment. Fix the items and reopen it, or open a new pull request.
 
-**Pull requests from the Stranger Studios team** get the same comment and label but are never closed by the bot. The team is anyone who is a member of the `strangerstudios` organization or has write access to this repository.
+**Pull requests from the Stranger Studios team** (members of the `strangerstudios` organization or collaborators with write access to this repository) get the same comment and label for missing required items, are exempt from the outside-only checks (eligibility box, required issue link, and `dev`-only base branch), and are never closed by the bot. **Bot authors** (such as Dependabot) are skipped by the rules bot.
 
 The bot checks form, not substance. A maintainer still reviews whether the change is right, and can close a pull request that passes the check but doesn't meet these rules.
 

@@ -1,7 +1,11 @@
 name: Pull request rules
 
 # Checks each pull request against CONTRIBUTING.md and comments with anything missing.
-# pull_request_target runs this file from the base branch; the pull request's own code is never checked out or run.
+# GitHub loads this workflow (for both pull_request_target and schedule) from the default
+# branch (`main`), while `check` sparse-checks out `.github/scripts` from the PR's base SHA;
+# the pull request's own code is never checked out or run.
+# Note: GitHub restricts `pull_request_target` on public repositories by default; a repo or
+# org admin must allow it in the Actions policy before the PR check will trigger.
 on:
   pull_request_target:
     types: [opened, edited, reopened, synchronize, ready_for_review]
