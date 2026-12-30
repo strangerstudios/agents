@@ -1,9 +1,9 @@
 /**
  * Deterministic Voice Replay Gauntlet engine.
  *
- * Replays JSONL fixture turns directly against production voice gates in
- * `lib/voice.ts` and `lib/voice-live.ts` and reports pass/fail breakdowns,
- * false-positive/false-negative counts, and regression thresholds.
+ * Replays JSONL fixture turns directly against production voice pipelines in
+ * `lib/voice.ts` and `lib/voice-live.ts` (`live_turn`, `standby_turn`, 50ms-stepped
+ * `barge_in`, `strip_markdown`, `voice_command`, and `strict_confirm`).
  *
  * Zero React/DOM dependencies so unit tests and the CLI invoke it directly.
  */
@@ -21,6 +21,8 @@ import {
   computeBargeFloor,
   isStrictVoiceConfirmation,
   junkVerdict,
+  LIVE_BARGE_CONFIRM_MS,
+  LIVE_BARGE_SAMPLE_MS,
   turnIgnoreVerdict,
   type RmsFrame,
 } from "./voice-live";
@@ -31,10 +33,12 @@ export type VoiceReplayExpectedAction =
   | "drop_noise"
   | "drop_wake"
   | "barge_in"
-  | "claim_flag";
+  | "confirm_rejected"
+  | "assertion_failed";
 
 export type VoiceReplayCaseKind =
-  | "turn"
+  | "live_turn"
+  | "standby_turn"
   | "barge_in"
   | "strip_markdown"
   | "voice_command"
@@ -49,6 +53,9 @@ export type VoiceReplayCase = {
   avgLogprob?: number | null;
   minLogprob?: number;
   assistantSpeaking?: boolean;
+  responseActive?: boolean;
+  pendingDecisionProposal?: boolean;
+  inFollowUp?: boolean;
   agentName?: string;
   vocabTerms?: string[];
   lastAssistantText?: string;
@@ -117,11 +124,13 @@ const ALL_ACTIONS: ReadonlyArray<VoiceReplayExpectedAction> = [
   "drop_noise",
   "drop_wake",
   "barge_in",
-  "claim_flag",
+  "confirm_rejected",
+  "assertion_failed",
 ];
 const VALID_ACTIONS = new Set<string>(ALL_ACTIONS);
 const VALID_KINDS = new Set<string>([
-  "turn",
+  "live_turn",
+  "standby_turn",
   "barge_in",
   "strip_markdown",
   "voice_command",
@@ -142,8 +151,9 @@ function inferKind(tc: VoiceReplayCase): VoiceReplayCaseKind {
   ) {
     return "strip_markdown";
   }
-  if (tc.expectedAction === "claim_flag") return "strict_confirm";
-  return "turn";
+  if (tc.expectedAction === "confirm_rejected") return "strict_confirm";
+  if (Array.isArray(tc.ttsRecentText) && tc.ttsRecentText.length > 0) return "standby_turn";
+  return "live_turn";
 }
 
 /** Parse and validate a JSONL fixture file of `VoiceReplayCase` objects. */
@@ -219,7 +229,7 @@ export function replayVoiceTurn(tc: VoiceReplayCase): VoiceReplayResult {
       failures.push(`chunks ${chunks.length} < ${tc.expectedChunksMin}`);
     }
     const ok = failures.length === 0;
-    const actualAction: VoiceReplayExpectedAction = ok ? tc.expectedAction : "claim_flag";
+    const actualAction: VoiceReplayExpectedAction = ok ? tc.expectedAction : "assertion_failed";
     return {
       id: tc.id,
       category,
@@ -246,13 +256,13 @@ export function replayVoiceTurn(tc: VoiceReplayCase): VoiceReplayResult {
       failures.push(`remaining="${match.remainingText}" expected="${tc.expectedStrippedText}"`);
     }
     const ok = failures.length === 0;
-    const actualAction: VoiceReplayExpectedAction = match.matched ? "accept" : "drop_noise";
+    const actualAction: VoiceReplayExpectedAction = ok ? tc.expectedAction : "assertion_failed";
     return {
       id: tc.id,
       category,
       kind,
       expectedAction: tc.expectedAction,
-      actualAction: ok ? tc.expectedAction : actualAction,
+      actualAction,
       passed: ok,
       detail: ok ? `matched=${match.matched} summary="${match.summary}"` : failures.join("; "),
       fnUsed,
@@ -262,7 +272,7 @@ export function replayVoiceTurn(tc: VoiceReplayCase): VoiceReplayResult {
   if (kind === "strict_confirm") {
     fnUsed.push("isStrictVoiceConfirmation");
     const confirmed = isStrictVoiceConfirmation(tc.transcript);
-    const actualAction: VoiceReplayExpectedAction = confirmed ? "accept" : "claim_flag";
+    const actualAction: VoiceReplayExpectedAction = confirmed ? "accept" : "confirm_rejected";
     return {
       id: tc.id,
       category,
@@ -270,7 +280,7 @@ export function replayVoiceTurn(tc: VoiceReplayCase): VoiceReplayResult {
       expectedAction: tc.expectedAction,
       actualAction,
       passed: actualAction === tc.expectedAction,
-      detail: confirmed ? "strict confirmation accepted" : "flagged: not a strict confirmation",
+      detail: confirmed ? "strict confirmation accepted" : "rejected: not a strict confirmation",
       fnUsed,
     };
   }
@@ -278,25 +288,62 @@ export function replayVoiceTurn(tc: VoiceReplayCase): VoiceReplayResult {
   if (kind === "barge_in") {
     const frames = tc.rmsSamples ?? [];
     const startedAtMs = tc.speechStartedAtMs ?? 1_000;
-    const nowMs =
-      tc.nowMs ??
-      (frames.length > 0 ? frames[frames.length - 1].t : startedAtMs + 400);
+    const confirmMs = tc.confirmMs ?? LIVE_BARGE_CONFIRM_MS;
+    const maxTickMs =
+      tc.nowMs ?? (frames.length > 0 ? frames[frames.length - 1].t : startedAtMs + confirmMs);
+
     let floor = tc.preSpeechFloor;
     if (floor === undefined) {
       fnUsed.push("computeBargeFloor");
       floor = computeBargeFloor(frames, startedAtMs, tc.preSpeechWindowMs);
     }
     fnUsed.push("checkBarge");
-    const verdict = checkBarge({
-      startedAtMs,
-      floor,
-      frames,
-      nowMs,
-      confirmMs: tc.confirmMs,
-      minRms: tc.minRms,
-      preSpeechWindowMs: tc.preSpeechWindowMs,
-    });
-    const actualAction: VoiceReplayExpectedAction = verdict === "barge" ? "barge_in" : "drop_noise";
+
+    // Step every LIVE_BARGE_SAMPLE_MS (50ms) matching lib/use-live-voice.ts, exposing only frames <= tickMs.
+    let finalVerdict: "wait" | "barge" | "stop" = "wait";
+    let decidedAtMs = maxTickMs;
+    const firstTickMs = startedAtMs + confirmMs;
+    if (maxTickMs < firstTickMs) {
+      finalVerdict = checkBarge({
+        startedAtMs,
+        floor,
+        frames: frames.filter((f) => f.t <= maxTickMs),
+        nowMs: maxTickMs,
+        confirmMs,
+        minRms: tc.minRms,
+        preSpeechWindowMs: tc.preSpeechWindowMs,
+      });
+    } else {
+      for (let tickMs = firstTickMs; tickMs <= maxTickMs; tickMs += LIVE_BARGE_SAMPLE_MS) {
+        const visible = frames.filter((f) => f.t <= tickMs);
+        const verdict = checkBarge({
+          startedAtMs,
+          floor,
+          frames: visible,
+          nowMs: tickMs,
+          confirmMs,
+          minRms: tc.minRms,
+          preSpeechWindowMs: tc.preSpeechWindowMs,
+        });
+        decidedAtMs = tickMs;
+        finalVerdict = verdict;
+        if (verdict === "barge" || verdict === "stop") break;
+      }
+      if (finalVerdict === "wait" && decidedAtMs < maxTickMs) {
+        finalVerdict = checkBarge({
+          startedAtMs,
+          floor,
+          frames: frames.filter((f) => f.t <= maxTickMs),
+          nowMs: maxTickMs,
+          confirmMs,
+          minRms: tc.minRms,
+          preSpeechWindowMs: tc.preSpeechWindowMs,
+        });
+        decidedAtMs = maxTickMs;
+      }
+    }
+
+    const actualAction: VoiceReplayExpectedAction = finalVerdict === "barge" ? "barge_in" : "drop_noise";
     return {
       id: tc.id,
       category,
@@ -304,33 +351,105 @@ export function replayVoiceTurn(tc: VoiceReplayCase): VoiceReplayResult {
       expectedAction: tc.expectedAction,
       actualAction,
       passed: actualAction === tc.expectedAction,
-      detail: `checkBarge="${verdict}" floor=${floor.toFixed(4)} frames=${frames.length}`,
+      detail: `checkBarge="${finalVerdict}" at=${decidedAtMs}ms floor=${floor.toFixed(4)} frames=${frames.length}`,
       fnUsed,
     };
   }
 
-  // Standard turn gate pipeline matching production order: TTS echo -> junk/logprob -> wake word -> filler ignore.
-  if (Array.isArray(tc.ttsRecentText) && tc.ttsRecentText.length > 0) {
-    fnUsed.push("isLikelyTtsEcho");
-    if (isLikelyTtsEcho(tc.transcript, tc.ttsRecentText, tc.ttsMinOverlap)) {
+  if (kind === "standby_turn") {
+    // Mirrors ambient Dictate standby (lib/use-voice-mode.ts): TTS echo -> follow-up -> wake word.
+    if (Array.isArray(tc.ttsRecentText) && tc.ttsRecentText.length > 0) {
+      fnUsed.push("isLikelyTtsEcho");
+      if (isLikelyTtsEcho(tc.transcript, tc.ttsRecentText, tc.ttsMinOverlap)) {
+        return {
+          id: tc.id,
+          category,
+          kind,
+          expectedAction: tc.expectedAction,
+          actualAction: "drop_echo",
+          passed: tc.expectedAction === "drop_echo",
+          detail: "matched recent TTS output echo",
+          fnUsed,
+        };
+      }
+    }
+
+    if (tc.inFollowUp) {
+      const steer = tc.transcript.trim();
+      const actualAction: VoiceReplayExpectedAction = steer ? "accept" : "drop_noise";
       return {
         id: tc.id,
         category,
         kind,
         expectedAction: tc.expectedAction,
-        actualAction: "drop_echo",
-        passed: tc.expectedAction === "drop_echo",
-        detail: "matched recent TTS output echo",
+        actualAction,
+        passed: actualAction === tc.expectedAction,
+        detail: steer ? "accepted during standby follow-up window" : "empty transcript in follow-up",
         fnUsed,
       };
     }
+
+    fnUsed.push("matchWakeWord");
+    const wake = matchWakeWord(tc.transcript, tc.wakeWord);
+    if (!wake.matched) {
+      return {
+        id: tc.id,
+        category,
+        kind,
+        expectedAction: tc.expectedAction,
+        actualAction: "drop_wake",
+        passed: tc.expectedAction === "drop_wake",
+        detail: `wake word "${tc.wakeWord ?? ""}" not matched at utterance/sentence start`,
+        fnUsed,
+      };
+    }
+    if (tc.expectedBareWake !== undefined && wake.bareWake !== tc.expectedBareWake) {
+      return {
+        id: tc.id,
+        category,
+        kind,
+        expectedAction: tc.expectedAction,
+        actualAction: "assertion_failed",
+        passed: false,
+        detail: `bareWake=${wake.bareWake} expected=${tc.expectedBareWake}`,
+        fnUsed,
+      };
+    }
+    if (tc.expectedStrippedText !== undefined && wake.strippedText !== tc.expectedStrippedText) {
+      return {
+        id: tc.id,
+        category,
+        kind,
+        expectedAction: tc.expectedAction,
+        actualAction: "assertion_failed",
+        passed: false,
+        detail: `strippedText="${wake.strippedText}" expected="${tc.expectedStrippedText}"`,
+        fnUsed,
+      };
+    }
+    return {
+      id: tc.id,
+      category,
+      kind,
+      expectedAction: tc.expectedAction,
+      actualAction: "accept",
+      passed: tc.expectedAction === "accept",
+      detail: wake.bareWake
+        ? "bare wake word accepted (opens follow-up)"
+        : `accepted after wake match ("${wake.strippedText.slice(0, 60)}")`,
+      fnUsed,
+    };
   }
+
+  // live_turn mirrors lib/use-live-voice.ts: junkVerdict -> wake/follow-up/confirm -> bare wake -> turnIgnoreVerdict.
+  const ambientGating = Boolean(tc.ambientMode && tc.wakeWord);
+  const junkAgentName = ambientGating ? tc.wakeWord : tc.agentName;
 
   fnUsed.push("junkVerdict");
   const junk = junkVerdict(tc.transcript, tc.avgLogprob ?? null, {
     assistantSpeaking: tc.assistantSpeaking,
     minLogprob: tc.minLogprob,
-    agentName: tc.agentName,
+    agentName: junkAgentName,
     vocabTerms: Array.isArray(tc.vocabTerms) ? new Set(tc.vocabTerms.map((s) => s.toLowerCase())) : undefined,
   });
   if (junk.code === "echo") {
@@ -358,30 +477,42 @@ export function replayVoiceTurn(tc: VoiceReplayCase): VoiceReplayResult {
     };
   }
 
-  let wakeMatched = false;
-  let effectiveText = tc.transcript;
-  if (tc.ambientMode && tc.wakeWord) {
+  let canConfirmByVoice = false;
+  if (tc.pendingDecisionProposal) {
+    fnUsed.push("isStrictVoiceConfirmation");
+    canConfirmByVoice = isStrictVoiceConfirmation(tc.transcript);
+  }
+
+  let wake: ReturnType<typeof matchWakeWord> | null = null;
+  if (ambientGating) {
     fnUsed.push("matchWakeWord");
-    const wake = matchWakeWord(tc.transcript, tc.wakeWord);
-    if (!wake.matched) {
-      return {
-        id: tc.id,
-        category,
-        kind,
-        expectedAction: tc.expectedAction,
-        actualAction: "drop_wake",
-        passed: tc.expectedAction === "drop_wake",
-        detail: `wake word "${tc.wakeWord}" not matched at utterance/sentence start`,
-        fnUsed,
-      };
-    }
+    wake = matchWakeWord(tc.transcript, tc.wakeWord);
+  }
+
+  const isResponseBusy = Boolean(tc.assistantSpeaking || tc.responseActive);
+  const inFollowUp = ambientGating ? Boolean(tc.inFollowUp) || isResponseBusy : false;
+
+  if (ambientGating && !inFollowUp && !wake?.matched && !canConfirmByVoice) {
+    return {
+      id: tc.id,
+      category,
+      kind,
+      expectedAction: tc.expectedAction,
+      actualAction: "drop_wake",
+      passed: tc.expectedAction === "drop_wake",
+      detail: `wake word "${tc.wakeWord}" not matched (follow-up inactive)`,
+      fnUsed,
+    };
+  }
+
+  if (wake?.matched) {
     if (tc.expectedBareWake !== undefined && wake.bareWake !== tc.expectedBareWake) {
       return {
         id: tc.id,
         category,
         kind,
         expectedAction: tc.expectedAction,
-        actualAction: "claim_flag",
+        actualAction: "assertion_failed",
         passed: false,
         detail: `bareWake=${wake.bareWake} expected=${tc.expectedBareWake}`,
         fnUsed,
@@ -393,22 +524,46 @@ export function replayVoiceTurn(tc: VoiceReplayCase): VoiceReplayResult {
         category,
         kind,
         expectedAction: tc.expectedAction,
-        actualAction: "claim_flag",
+        actualAction: "assertion_failed",
         passed: false,
         detail: `strippedText="${wake.strippedText}" expected="${tc.expectedStrippedText}"`,
         fnUsed,
       };
     }
-    wakeMatched = true;
-    effectiveText = wake.bareWake ? tc.transcript : wake.strippedText;
+  }
+
+  if (canConfirmByVoice) {
+    return {
+      id: tc.id,
+      category,
+      kind,
+      expectedAction: tc.expectedAction,
+      actualAction: "accept",
+      passed: tc.expectedAction === "accept",
+      detail: "accepted as strict pending-decision confirmation",
+      fnUsed,
+    };
+  }
+
+  if (ambientGating && wake?.bareWake) {
+    return {
+      id: tc.id,
+      category,
+      kind,
+      expectedAction: tc.expectedAction,
+      actualAction: "accept",
+      passed: tc.expectedAction === "accept",
+      detail: "bare wake word accepted (opens follow-up)",
+      fnUsed,
+    };
   }
 
   fnUsed.push("turnIgnoreVerdict");
-  const ignore = turnIgnoreVerdict(effectiveText, {
+  const ignore = turnIgnoreVerdict(tc.transcript, {
     lastAssistantText: tc.lastAssistantText,
     agentName: tc.agentName,
-    ambientMode: tc.ambientMode,
-    wakeMatched,
+    ambientMode: ambientGating,
+    wakeMatched: Boolean(wake?.matched),
   });
   if (ignore.ignore) {
     return {
@@ -430,7 +585,11 @@ export function replayVoiceTurn(tc: VoiceReplayCase): VoiceReplayResult {
     expectedAction: tc.expectedAction,
     actualAction: "accept",
     passed: tc.expectedAction === "accept",
-    detail: wakeMatched ? `accepted after wake match ("${effectiveText.slice(0, 60)}")` : "accepted",
+    detail: wake?.matched
+      ? `accepted after wake match ("${wake.strippedText.slice(0, 60)}")`
+      : inFollowUp
+        ? "accepted during live follow-up / active response"
+        : "accepted",
     fnUsed,
   };
 }
@@ -494,7 +653,8 @@ export function runVoiceReplayGauntlet(
 
   const total = cases.length;
   const failed = total - passed;
-  const passRate = total === 0 ? 100 : Math.round((passed / total) * 10_000) / 100;
+  const rawPassRate = total === 0 ? 0 : (passed / total) * 100;
+  const passRate = Math.round(rawPassRate * 100) / 100;
   const byAction = ALL_ACTIONS.map((a) => actionMap.get(a)!).filter((b) => b.total > 0);
 
   return {
@@ -503,7 +663,7 @@ export function runVoiceReplayGauntlet(
     failed,
     passRate,
     thresholdPct,
-    meetsThreshold: passRate >= thresholdPct,
+    meetsThreshold: total > 0 && rawPassRate >= thresholdPct,
     falsePositives,
     falseNegatives,
     byAction,
@@ -515,19 +675,19 @@ export function runVoiceReplayGauntlet(
 /** Render a crisp terminal summary table for a gauntlet report. */
 export function formatGauntletSummaryTable(report: VoiceReplayGauntletReport): string {
   const lines: string[] = [];
-  const header = `${"ACTION".padEnd(14)} ${"PASS".padStart(5)} ${"FAIL".padStart(5)} ${"TOTAL".padStart(6)} ${"FP".padStart(4)} ${"FN".padStart(4)}`;
+  const header = `${"ACTION".padEnd(18)} ${"PASS".padStart(5)} ${"FAIL".padStart(5)} ${"TOTAL".padStart(6)} ${"FP".padStart(4)} ${"FN".padStart(4)}`;
   lines.push("Voice Replay Gauntlet Summary");
   lines.push("=".repeat(header.length));
   lines.push(header);
   lines.push("-".repeat(header.length));
   for (const row of report.byAction) {
     lines.push(
-      `${row.expectedAction.padEnd(14)} ${String(row.passed).padStart(5)} ${String(row.failed).padStart(5)} ${String(row.total).padStart(6)} ${String(row.falsePositives).padStart(4)} ${String(row.falseNegatives).padStart(4)}`,
+      `${row.expectedAction.padEnd(18)} ${String(row.passed).padStart(5)} ${String(row.failed).padStart(5)} ${String(row.total).padStart(6)} ${String(row.falsePositives).padStart(4)} ${String(row.falseNegatives).padStart(4)}`,
     );
   }
   lines.push("-".repeat(header.length));
   lines.push(
-    `${"TOTAL".padEnd(14)} ${String(report.passed).padStart(5)} ${String(report.failed).padStart(5)} ${String(report.total).padStart(6)} ${String(report.falsePositives).padStart(4)} ${String(report.falseNegatives).padStart(4)}`,
+    `${"TOTAL".padEnd(18)} ${String(report.passed).padStart(5)} ${String(report.failed).padStart(5)} ${String(report.total).padStart(6)} ${String(report.falsePositives).padStart(4)} ${String(report.falseNegatives).padStart(4)}`,
   );
   lines.push(
     `Pass rate: ${report.passRate.toFixed(2)}% (threshold: ${report.thresholdPct.toFixed(2)}%) — ${report.meetsThreshold ? "PASS" : "FAIL"}`,

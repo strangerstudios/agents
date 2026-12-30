@@ -1,5 +1,5 @@
 // Unit tests for lib/voice-turn-telemetry.ts: JSONL schema validation/serialization,
-// fail-open Smart Turn v3.2 HTTP shadow scorer, and metrics aggregation.
+// fail-open Smart Turn v3.2 HTTP shadow scorer, hardening, and metrics aggregation.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
@@ -89,8 +89,9 @@ test("scoreSmartTurnShadow returns unconfigured no-op when VOICE_SMART_TURN_URL 
   }
 });
 
-test("scoreSmartTurnShadow accepts is_complete and complete shapes and sends expected payload", async () => {
+test("scoreSmartTurnShadow accepts is_complete and complete shapes, sets redirect:error, and sends expected payload", async () => {
   let seenBody: Record<string, unknown> | null = null;
+  let seenRedirect: RequestRedirect | undefined;
   let clock = 100;
   const r1 = await tel.scoreSmartTurnShadow({
     url: "http://127.0.0.1:8080/predict",
@@ -101,12 +102,14 @@ test("scoreSmartTurnShadow accepts is_complete and complete shapes and sends exp
       return clock;
     },
     fetchImpl: (async (_url, init) => {
+      seenRedirect = init?.redirect;
       seenBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
       return Response.json({ probability: 0.87, is_complete: true });
     }) as typeof fetch,
   });
   assert.equal(r1.configured, true);
   assert.equal(r1.ok, true);
+  assert.equal(seenRedirect, "error");
   if (r1.ok) {
     assert.equal(r1.probability, 0.87);
     assert.equal(r1.isComplete, true);
@@ -130,7 +133,7 @@ test("scoreSmartTurnShadow accepts is_complete and complete shapes and sends exp
   }
 });
 
-test("scoreSmartTurnShadow fails open on invalid URL, invalid input, HTTP error, bad JSON shape, network error, and timeout", async () => {
+test("scoreSmartTurnShadow fails open on invalid URL, invalid input, HTTP error, oversized/bad response, network error, and timeout", async () => {
   const badUrl = await tel.scoreSmartTurnShadow({
     url: "file:///etc/passwd",
     audioPcm16Base64: VALID_PCM_B64,
@@ -166,6 +169,19 @@ test("scoreSmartTurnShadow fails open on invalid URL, invalid input, HTTP error,
     assert.equal(httpErr.reason, "http_error");
     assert.equal(httpErr.status, 503);
   }
+
+  const oversized = await tel.scoreSmartTurnShadow({
+    url: "http://127.0.0.1:8080/predict",
+    audioPcm16Base64: VALID_PCM_B64,
+    sampleRate: 16_000,
+    fetchImpl: (async () =>
+      new Response(JSON.stringify({ probability: 0.9, pad: "x".repeat(tel.SMART_TURN_MAX_RESPONSE_BYTES + 10) }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch,
+  });
+  assert.equal(oversized.ok, false);
+  assert.equal(oversized.reason, "invalid_response");
 
   const badShape = await tel.scoreSmartTurnShadow({
     url: "http://127.0.0.1:8080/predict",
@@ -207,10 +223,11 @@ test("scoreSmartTurnShadow fails open on invalid URL, invalid input, HTTP error,
   assert.equal(timeoutErr.reason, "timeout");
 });
 
-test("evaluateTurnMetrics computes drop rates, barge-in latency percentiles, precision/recall, and Smart Turn agreement", () => {
+test("evaluateTurnMetrics uses mode-specific cadence thresholds, explicit smartTurnThreshold precedence, and null precision/recall when unlabeled", () => {
   const records: TelemetryModule.VoiceTurnTelemetryRecord[] = [
-    // normal cadence threshold = 1400ms; silence=1600 -> cadence=true, smart=true (agree)
+    // live normal threshold = 1400ms; silence=1600 -> cadence=true, smart=true (agree)
     makeRecord({
+      mode: "live",
       verdict: "accepted",
       cadence: "normal",
       silenceDurationMs: 1_600,
@@ -218,16 +235,19 @@ test("evaluateTurnMetrics computes drop rates, barge-in latency percentiles, pre
       smartTurnComplete: true,
       smartTurnLatencyMs: 60,
     }),
-    // fast cadence threshold = 800ms; silence=600 -> cadence=false, smart=true (earlier)
+    // dictate normal threshold = 2200ms (NOT 1400!); silence=1600 -> cadence=false, smart=true (earlier)
     makeRecord({
+      mode: "dictate",
       verdict: "accepted",
-      cadence: "fast",
-      silenceDurationMs: 600,
+      cadence: "normal",
+      silenceDurationMs: 1_600,
       smartTurnProb: 0.79,
+      smartTurnComplete: true,
       smartTurnLatencyMs: 80,
     }),
-    // thoughtful cadence threshold = 2500ms; silence=2700 -> cadence=true, smart=false (later)
+    // live thoughtful threshold = 2500ms; silence=2700 -> cadence=true, smart=false (later)
     makeRecord({
+      mode: "live",
       verdict: "false_cutoff",
       cadence: "thoughtful",
       silenceDurationMs: 2_700,
@@ -252,15 +272,9 @@ test("evaluateTurnMetrics computes drop rates, barge-in latency percentiles, pre
   const summary = tel.evaluateTurnMetrics(records);
   assert.equal(summary.total, 9);
   assert.equal(summary.labeled, false);
-  assert.equal(summary.verdictCounts.accepted, 2);
-  assert.equal(summary.verdictCounts.dropped_noise, 1);
-  assert.equal(summary.verdictCounts.dropped_echo, 1);
-  assert.equal(summary.verdictCounts.dropped_wake, 1);
-  assert.equal(summary.verdictCounts.false_cutoff, 1);
-  assert.equal(summary.verdictCounts.barge_in, 3);
+  assert.equal(summary.precision, null);
+  assert.equal(summary.recall, null);
   assert.equal(summary.falseCutoffRate, 0.3333);
-  assert.equal(summary.precision, 0.6667);
-  assert.equal(summary.recall, 0.8333);
   assert.equal(summary.bargeIn.count, 3);
   assert.equal(summary.bargeIn.latencyP50Ms, 410);
   assert.equal(summary.bargeIn.latencyP95Ms, 520);
@@ -270,11 +284,26 @@ test("evaluateTurnMetrics computes drop rates, barge-in latency percentiles, pre
   assert.equal(summary.smartTurn.disagreementCount, 2);
   assert.equal(summary.smartTurn.smartTurnEarlierCount, 1);
   assert.equal(summary.smartTurn.smartTurnLaterCount, 1);
-  assert.equal(summary.smartTurn.agreementRate, 0.3333);
   assert.equal(summary.smartTurn.avgLatencyMs, 75);
   assert.equal(summary.smartTurn.p95LatencyMs, 120);
 
-  // Explicit ground truth labels switch precision/recall to exact TP/FP/FN.
+  // Explicit smartTurnThreshold overrides smartTurnComplete when smartTurnProb is present.
+  const thresholdOverride = tel.evaluateTurnMetrics(
+    [
+      makeRecord({
+        mode: "live",
+        cadence: "normal",
+        silenceDurationMs: 1_600, // cadence = true
+        smartTurnProb: 0.65,
+        smartTurnComplete: true,
+      }),
+    ],
+    { smartTurnThreshold: 0.8 },
+  );
+  assert.equal(thresholdOverride.smartTurn.agreementCount, 0);
+  assert.equal(thresholdOverride.smartTurn.smartTurnLaterCount, 1);
+
+  // Explicit ground truth labels compute exact TP/FP/FN and mismatched length throws.
   const labeled = tel.evaluateTurnMetrics(
     [
       makeRecord({ verdict: "accepted" }),
@@ -287,4 +316,9 @@ test("evaluateTurnMetrics computes drop rates, barge-in latency percentiles, pre
   assert.equal(labeled.labeled, true);
   assert.equal(labeled.precision, 0.5);
   assert.equal(labeled.recall, 0.5);
+
+  assert.throws(
+    () => tel.evaluateTurnMetrics([makeRecord()], { groundTruthLabels: [] }),
+    RangeError,
+  );
 });

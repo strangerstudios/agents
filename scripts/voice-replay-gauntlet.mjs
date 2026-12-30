@@ -3,9 +3,13 @@
  * Voice Replay Gauntlet CLI.
  *
  * Replays a JSONL fixture/capture file deterministically against production
- * voice gates in `lib/voice.ts` and `lib/voice-live.ts`, printing a summary
- * table (or `--json` output) and exiting non-zero when pass rate drops below
- * `--threshold <pct>` (default 100).
+ * voice pipelines in `lib/voice.ts` and `lib/voice-live.ts`, printing a
+ * summary table (or `--json` output).
+ *
+ * Exit codes:
+ *   0 — gauntlet passed (total > 0 and raw pass rate >= threshold)
+ *   1 — gauntlet regression (empty fixture or raw pass rate < threshold)
+ *   2 — usage, IO, or fixture parse error
  */
 
 import { spawnSync } from "node:child_process";
@@ -27,6 +31,10 @@ if (!HAS_STRIP_TYPES && process.env.VOICE_GAUNTLET_REEXEC !== "1") {
       env: { ...process.env, VOICE_GAUNTLET_REEXEC: "1" },
     },
   );
+  if (res.error) {
+    console.error(`voice-replay-gauntlet error: failed to re-exec node (${res.error.message})`);
+    process.exit(2);
+  }
   process.exit(res.status ?? 1);
 }
 
@@ -44,10 +52,12 @@ function printUsage() {
       "Usage: node scripts/voice-replay-gauntlet.mjs [options] [fixture.jsonl]",
       "",
       "Options:",
-      "  --fixture <path>     JSONL fixture path (default: tests/fixtures/voice-replay-gauntlet.jsonl)",
+      "  --fixture <path>     JSONL fixture path (default: test/fixtures/voice-replay-gauntlet.jsonl)",
       "  --threshold <pct>    Minimum pass rate percentage 0..100 (default: 100)",
       "  --json               Emit JSON report instead of summary table",
       "  -h, --help           Show this help",
+      "",
+      "Exit codes: 0 pass, 1 regression/empty fixture, 2 usage/IO/parse error.",
     ].join("\n"),
   );
 }
@@ -68,14 +78,17 @@ function parseArgs(argv) {
     }
     if (arg === "--fixture") {
       const val = argv[++i];
-      if (!val) throw new Error("--fixture requires a file path");
+      if (!val || !val.trim()) throw new Error("--fixture requires a non-empty file path");
       fixturePath = val;
       continue;
     }
     if (arg === "--threshold") {
       const raw = argv[++i];
+      if (raw === undefined || raw.trim() === "") {
+        throw new Error("--threshold requires a non-empty number between 0 and 100");
+      }
       const num = Number(raw);
-      if (raw === undefined || !Number.isFinite(num) || num < 0 || num > 100) {
+      if (!Number.isFinite(num) || num < 0 || num > 100) {
         throw new Error("--threshold requires a number between 0 and 100");
       }
       thresholdPct = num;
@@ -93,30 +106,35 @@ function parseArgs(argv) {
 
   return {
     help: false,
-    fixturePath: fixturePath ?? "tests/fixtures/voice-replay-gauntlet.jsonl",
+    fixturePath: fixturePath ?? "test/fixtures/voice-replay-gauntlet.jsonl",
     thresholdPct,
     json,
   };
 }
 
+let opts;
+let cases;
 try {
-  const opts = parseArgs(process.argv.slice(2));
+  opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     printUsage();
     process.exit(0);
   }
   const absFixture = resolve(process.cwd(), opts.fixturePath);
   const raw = readFileSync(absFixture, "utf8");
-  const cases = parseReplayFixtureJsonl(raw);
-  const report = runVoiceReplayGauntlet(cases, { thresholdPct: opts.thresholdPct });
-
-  if (opts.json) {
-    console.log(JSON.stringify(report, null, 2));
-  } else {
-    console.log(formatGauntletSummaryTable(report));
-  }
-  process.exit(report.meetsThreshold ? 0 : 1);
+  cases = parseReplayFixtureJsonl(raw);
 } catch (err) {
   console.error(`voice-replay-gauntlet error: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
+  process.exit(2);
 }
+
+const report = runVoiceReplayGauntlet(cases, { thresholdPct: opts.thresholdPct });
+
+if (opts.json) {
+  console.log(JSON.stringify(report, null, 2));
+} else if (report.total === 0) {
+  console.error("voice-replay-gauntlet: fixture contains 0 cases — FAIL");
+} else {
+  console.log(formatGauntletSummaryTable(report));
+}
+process.exit(report.meetsThreshold ? 0 : 1);

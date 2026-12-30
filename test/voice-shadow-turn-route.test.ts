@@ -1,5 +1,5 @@
 // Unit tests for POST /api/voice/shadow-turn handler (feature flag, auth,
-// bounded payload, unconfigured feature-detect, and fail-open Smart Turn proxy).
+// bounded payload, timeout cap, unconfigured feature-detect, and fail-open Smart Turn proxy).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
@@ -83,7 +83,7 @@ test("POST /api/voice/shadow-turn enforces bounded payload (413) and input valid
   assert.equal(rBadRate.status, 400);
 });
 
-test("POST /api/voice/shadow-turn scores via configured Smart Turn URL and fails open without leaking URL", async () => {
+test("POST /api/voice/shadow-turn scores via configured Smart Turn URL, caps server timeout, and fails open without leaking URL", async () => {
   const okRes = await tel.handleShadowTurnPost(
     makePost({ audioPcm16Base64: VALID_PCM_B64, sampleRate: 16_000, timeoutMs: 250 }),
     {
@@ -100,6 +100,31 @@ test("POST /api/voice/shadow-turn scores via configured Smart Turn URL and fails
   assert.equal(okJson.probability, 0.93);
   assert.equal(okJson.isComplete, true);
   assert.ok(!JSON.stringify(okJson).includes("internal-secret-path"));
+
+  const started = Date.now();
+  const cappedRes = await tel.handleShadowTurnPost(
+    makePost({ audioPcm16Base64: VALID_PCM_B64, sampleRate: 16_000, timeoutMs: 99_999 }),
+    {
+      isVoiceEnabled: () => true,
+      getSession: async () => ({ userId: 1 }),
+      smartTurnUrl: "http://127.0.0.1:8080/internal-secret-path",
+      fetchImpl: (async (_url, init) => {
+        await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            const e = new Error("aborted");
+            e.name = "AbortError";
+            reject(e);
+          });
+        });
+        return Response.json({ probability: 0.9, is_complete: true });
+      }) as typeof fetch,
+    },
+  );
+  const elapsed = Date.now() - started;
+  const cappedJson = (await cappedRes.json()) as Record<string, unknown>;
+  assert.equal(cappedJson.ok, false);
+  assert.equal(cappedJson.reason, "timeout");
+  assert.ok(elapsed < 2_500, `expected server timeout cap <= 1500ms, took ${elapsed}ms`);
 
   const failRes = await tel.handleShadowTurnPost(
     makePost({ audioPcm16Base64: VALID_PCM_B64, sampleRate: 16_000 }),

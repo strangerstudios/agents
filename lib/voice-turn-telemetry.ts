@@ -5,6 +5,8 @@
  * Zero React/DOM dependencies; stores no raw audio blobs or transcript text by default.
  */
 
+import { LIVE_CADENCE_SILENCE_MS, VOICE_CADENCE_SILENCE_MS, type VoiceCadence } from "./voice";
+
 export type VoiceTurnTelemetryMode = "dictate" | "live";
 
 export type VoiceTurnTelemetryCadence = "fast" | "normal" | "thoughtful" | "manual";
@@ -41,18 +43,32 @@ export type VoiceTurnTelemetryRecord = {
 export const DEFAULT_SMART_TURN_TIMEOUT_MS = 400;
 export const MIN_SMART_TURN_TIMEOUT_MS = 50;
 export const MAX_SMART_TURN_TIMEOUT_MS = 5_000;
+export const SERVER_MAX_SMART_TURN_TIMEOUT_MS = 1_500;
 export const SMART_TURN_COMPLETE_THRESHOLD = 0.5;
+export const SMART_TURN_MAX_RESPONSE_BYTES = 16 * 1024;
 export const SHADOW_TURN_MAX_BODY_BYTES = 512 * 1024;
 export const SHADOW_TURN_MIN_SAMPLE_RATE = 8_000;
 export const SHADOW_TURN_MAX_SAMPLE_RATE = 48_000;
 export const SHADOW_TURN_MAX_AUDIO_BASE64_CHARS = 480 * 1024;
 
-/** Matches LIVE_CADENCE_SILENCE_MS in lib/voice.ts (`quick` mapped to `fast`). */
-export const TELEMETRY_CADENCE_SILENCE_MS: Record<VoiceTurnTelemetryCadence, number | null> = {
-  fast: 800,
-  normal: 1_400,
-  thoughtful: 2_500,
-  manual: null,
+function mapCadenceTable(
+  source: Record<VoiceCadence, number | null>,
+): Record<VoiceTurnTelemetryCadence, number | null> {
+  return {
+    fast: source.quick,
+    normal: source.normal,
+    thoughtful: source.thoughtful,
+    manual: source.manual,
+  };
+}
+
+/** Mode-aware silence-duration thresholds derived directly from `lib/voice.ts`. */
+export const TELEMETRY_CADENCE_SILENCE_MS_BY_MODE: Record<
+  VoiceTurnTelemetryMode,
+  Record<VoiceTurnTelemetryCadence, number | null>
+> = {
+  dictate: mapCadenceTable(VOICE_CADENCE_SILENCE_MS),
+  live: mapCadenceTable(LIVE_CADENCE_SILENCE_MS),
 };
 
 const VALID_MODES = new Set<string>(["dictate", "live"]);
@@ -235,6 +251,31 @@ function isValidPcmBase64(raw: unknown): raw is string {
   return BASE64_RE.test(clean);
 }
 
+async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string | null> {
+  const declared = Number(res.headers.get("content-length") || 0);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    return null;
+  }
+  if (!res.body) {
+    const text = await res.text();
+    return Buffer.byteLength(text, "utf8") <= maxBytes ? text : null;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
 /**
  * Optional, strictly fail-open HTTP client for a Smart Turn v3.2 endpoint.
  * Never throws; returns `{ configured: false, ok: false, skipped: true, reason: "unconfigured" }`
@@ -284,6 +325,7 @@ export async function scoreSmartTurnShadow(
     const res = await fetchImpl(rawUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      redirect: "error",
       body: JSON.stringify({
         audio_pcm16_base64: input.audioPcm16Base64.trim(),
         sample_rate: input.sampleRate,
@@ -299,9 +341,13 @@ export async function scoreSmartTurnShadow(
         latencyMs: elapsed(),
       };
     }
+    const rawBody = await readBoundedResponseText(res, SMART_TURN_MAX_RESPONSE_BYTES);
+    if (rawBody === null) {
+      return { configured: true, ok: false, reason: "invalid_response", latencyMs: elapsed() };
+    }
     let body: unknown;
     try {
-      body = await res.json();
+      body = JSON.parse(rawBody);
     } catch {
       return { configured: true, ok: false, reason: "invalid_response", latencyMs: elapsed() };
     }
@@ -379,12 +425,13 @@ export type TurnMetricsSummary = {
 
 /**
  * Aggregate anonymized voice telemetry records into quality, drop, latency,
- * and Smart Turn vs. silence-cadence agreement metrics.
+ * and Smart Turn vs. mode-specific silence-cadence agreement metrics.
  *
- * When `opts.groundTruthLabels` is omitted, `precision` and `recall` measure
- * clean turn completions vs. `false_cutoff` (`accepted / (accepted + false_cutoff)`
- * and `(accepted + barge_in) / (accepted + barge_in + false_cutoff)`).
- * When provided (same length as `records`), computes exact TP/FP/FN precision & recall.
+ * When `opts.groundTruthLabels` is omitted, `precision` and `recall` are `null`
+ * (only `falseCutoffRate` is computed from verdicts). Passing a label array whose
+ * length does not match `records.length` throws a `RangeError`.
+ * When `opts.smartTurnThreshold` is explicitly supplied, `smartTurnProb >= threshold`
+ * takes precedence over `smartTurnComplete` whenever `smartTurnProb` is present.
  */
 export function evaluateTurnMetrics(
   records: ReadonlyArray<VoiceTurnTelemetryRecord>,
@@ -394,6 +441,12 @@ export function evaluateTurnMetrics(
     cadenceThresholdsMs?: Partial<Record<VoiceTurnTelemetryCadence, number | null>>;
   } = {},
 ): TurnMetricsSummary {
+  if (opts.groundTruthLabels !== undefined && opts.groundTruthLabels.length !== records.length) {
+    throw new RangeError(
+      `groundTruthLabels length (${opts.groundTruthLabels.length}) must match records length (${records.length})`,
+    );
+  }
+
   const verdictCounts: Record<VoiceTurnTelemetryVerdict, number> = {
     accepted: 0,
     dropped_noise: 0,
@@ -405,8 +458,8 @@ export function evaluateTurnMetrics(
 
   const bargeInLatencies: number[] = [];
   const smartTurnLatencies: number[] = [];
+  const hasExplicitThreshold = opts.smartTurnThreshold !== undefined;
   const smartTurnThreshold = opts.smartTurnThreshold ?? SMART_TURN_COMPLETE_THRESHOLD;
-  const thresholds = { ...TELEMETRY_CADENCE_SILENCE_MS, ...opts.cadenceThresholdsMs };
 
   let smartTurnScoredCount = 0;
   let comparedCount = 0;
@@ -417,8 +470,7 @@ export function evaluateTurnMetrics(
   let tp = 0;
   let fp = 0;
   let fn = 0;
-  const hasLabels =
-    Array.isArray(opts.groundTruthLabels) && opts.groundTruthLabels.length === records.length;
+  const hasLabels = opts.groundTruthLabels !== undefined;
 
   for (let i = 0; i < records.length; i++) {
     const r = records[i];
@@ -444,12 +496,19 @@ export function evaluateTurnMetrics(
       if (typeof r.smartTurnLatencyMs === "number" && Number.isFinite(r.smartTurnLatencyMs)) {
         smartTurnLatencies.push(r.smartTurnLatencyMs);
       }
-      const cadenceThreshold = thresholds[r.cadence];
+      const modeThresholds = TELEMETRY_CADENCE_SILENCE_MS_BY_MODE[r.mode];
+      const cadenceThreshold =
+        opts.cadenceThresholdsMs && Object.prototype.hasOwnProperty.call(opts.cadenceThresholdsMs, r.cadence)
+          ? opts.cadenceThresholdsMs[r.cadence]
+          : modeThresholds[r.cadence];
       if (typeof cadenceThreshold === "number") {
         comparedCount += 1;
-        const smartComplete = hasSmartComplete
-          ? r.smartTurnComplete!
-          : r.smartTurnProb! >= smartTurnThreshold;
+        const smartComplete =
+          hasExplicitThreshold && hasSmartProb
+            ? r.smartTurnProb! >= smartTurnThreshold
+            : hasSmartComplete
+              ? r.smartTurnComplete!
+              : r.smartTurnProb! >= smartTurnThreshold;
         const cadenceComplete = r.silenceDurationMs >= cadenceThreshold;
         if (smartComplete === cadenceComplete) {
           agreementCount += 1;
@@ -466,8 +525,6 @@ export function evaluateTurnMetrics(
   const droppedTotal =
     verdictCounts.dropped_noise + verdictCounts.dropped_echo + verdictCounts.dropped_wake;
   const completedPlusCutoff = verdictCounts.accepted + verdictCounts.false_cutoff;
-  const speechPlusCutoff =
-    verdictCounts.accepted + verdictCounts.barge_in + verdictCounts.false_cutoff;
 
   const avgSmartTurnLatency =
     smartTurnLatencies.length > 0
@@ -483,10 +540,8 @@ export function evaluateTurnMetrics(
     wakeDropRate: roundRatio(verdictCounts.dropped_wake, total),
     droppedRate: roundRatio(droppedTotal, total),
     falseCutoffRate: roundRatio(verdictCounts.false_cutoff, completedPlusCutoff),
-    precision: hasLabels ? roundRatio(tp, tp + fp) : roundRatio(verdictCounts.accepted, completedPlusCutoff),
-    recall: hasLabels
-      ? roundRatio(tp, tp + fn)
-      : roundRatio(verdictCounts.accepted + verdictCounts.barge_in, speechPlusCutoff),
+    precision: hasLabels ? roundRatio(tp, tp + fp) : null,
+    recall: hasLabels ? roundRatio(tp, tp + fn) : null,
     labeled: hasLabels,
     bargeIn: {
       count: verdictCounts.barge_in,
@@ -606,14 +661,16 @@ export async function handleShadowTurnPost(
       400,
     );
   }
-  const timeoutMs =
-    typeof obj.timeoutMs === "number" && Number.isFinite(obj.timeoutMs) ? obj.timeoutMs : undefined;
+  const requestedTimeout =
+    typeof obj.timeoutMs === "number" && Number.isFinite(obj.timeoutMs)
+      ? Math.min(SERVER_MAX_SMART_TURN_TIMEOUT_MS, obj.timeoutMs)
+      : undefined;
 
   const result = await scoreSmartTurnShadow({
     url: smartTurnUrl,
     audioPcm16Base64: obj.audioPcm16Base64,
     sampleRate: obj.sampleRate,
-    timeoutMs,
+    timeoutMs: requestedTimeout,
     fetchImpl: deps.fetchImpl,
     nowMs: deps.nowMs,
   });
