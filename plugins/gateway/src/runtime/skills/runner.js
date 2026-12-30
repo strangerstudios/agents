@@ -7,7 +7,7 @@ import { resolveCommand } from "./workers/exec.js";
 import { loadSkill } from "./discover.js";
 import { getJobs } from "./registry.js";
 import { isSkillCacheEnabled, getCachePath, readCache, writeCache, cacheFilesDir } from "./cache.js";
-import { postSkillOutput } from "./output.js";
+import { postSkillOutput, X_SKILL_FAILURE_REPLY } from "./output.js";
 import { claudeConfigDir, collectProgress, createProgressState, formatProgressLines, formatProgressNote, progressSettings, trackTranscript } from "./progress.js";
 import { createWatchdog, wantsWatchdog, watchdogSettings } from "./watchdog.js";
 import { checkClaudeAuth, detectAuthFailure, noteAuthFailure, shouldAlertThread, signedOutText } from "./claude-auth.js";
@@ -22,7 +22,25 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 const THREAD_CONTEXT_LIMIT = 20;
 const THREAD_CONTEXT_CHAR_LIMIT = 16_000;
 
-export const X_SKILL_FAILURE_REPLY = "Couldn't finish the render this time — check the gateway logs for details.";
+export { X_SKILL_FAILURE_REPLY };
+
+const X_SELF_REPORTED_FAILURE_RE = /\b[A-Z0-9_]+_FAILED\b/;
+
+/**
+ * Detect skill runs that exited 0 while reporting failure in stdout (e.g.
+ * `VIDEOGEN_FAILED: ...` matching `output_must_match: "UPLOAD:/|VIDEOGEN_FAILED"`)
+ * or omitting a required `[UPLOAD:/...]` marker. Never post those publicly on X.
+ */
+function detectXReportedFailure(trimmed, frontmatter = {}) {
+  if (X_SELF_REPORTED_FAILURE_RE.test(trimmed)) {
+    return "skill reported failure in output";
+  }
+  const mustMatch = String(frontmatter?.output_must_match || "");
+  if (/UPLOAD:\//i.test(mustMatch) && !/\[UPLOAD:\/[^\]]+\]/.test(trimmed)) {
+    return "skill output omitted expected [UPLOAD:/...] attachment";
+  }
+  return null;
+}
 
 async function postXFailure({ client, channelId, threadTs, skillName, reason }) {
   console.error(`[skills][x] ${skillName} failed: ${reason}`);
@@ -195,16 +213,23 @@ export function buildOutputContext({ platform, frontmatter }) {
   if (platform === "x") {
     const allowUrls = frontmatter?.x_allow_urls === true
       || String(frontmatter?.x_allow_urls || "").trim().toLowerCase() === "true";
+    const explicitMax = Number(frontmatter?.x_max_chars);
+    const maxChars = Number.isFinite(explicitMax) && explicitMax > 0
+      ? Math.round(explicitMax)
+      : (allowUrls ? 1400 : 240);
+    const lengthLine = maxChars > 280
+      ? `   - Follow the skill's structure up to ${maxChars} characters: open with a tight ~220-character hook before X's "Show more" fold and use short plain-text paragraphs.`
+      : `   - Write 1-2 tight sentences under ${maxChars} characters.`;
     const urlLine = allowUrls
       ? "   - Including the published article URL is permitted; NEVER include local filesystem paths, command output, or technical logs in the visible text."
       : "   - No URLs or bare domains, and NEVER include local filesystem paths, command output, or technical logs in the visible text.";
     return [
       "Output destination: X (Twitter) reply (public mention or DM).",
       "",
-      "FORMATTING RULES (these override any conflicting instructions in the skill body):",
+      "FORMATTING RULES (adapt the output to X plain text):",
       "",
-      "1. Concise plain text only:",
-      "   - Write 1-2 tight sentences under 240 characters.",
+      "1. Plain text only:",
+      lengthLine,
       "   - No Markdown (`**bold**`, `#` headings, code fences, bullet lists, or pipe tables).",
       urlLine,
       "",
@@ -462,7 +487,14 @@ export async function start(args) {
   // skill, params, worker type) without ever spawning a worker.
   if (process.env.STRANGER_AGENTS_GATEWAY_SKILLS_DRY_RUN === "1") {
     const summary = `DRY RUN: skill \`${skillName}\` would run with params ${JSON.stringify(workflowParams)} (worker: ${resolveWorkerKind({ deployment, frontmatter })}, timeout: ${frontmatter.timeout || "default"}${frontmatter.workspace ? `, workspace: ${frontmatter.workspace}` : ""})`;
-    await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: summary });
+    if (platform === "x") {
+      console.log(`[skills][x] ${summary}`);
+      if (typeof client.relayPrivate === "function") {
+        await client.relayPrivate(summary);
+      }
+    } else {
+      await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: summary });
+    }
     return { dryRun: true, skillName, params: workflowParams };
   }
 
@@ -565,13 +597,14 @@ export async function start(args) {
     resolveTemplate(body, templateParams, { timeZone, deployment }),
   ].join("");
   // A watchdog skill's hard cap is its max_timeout; `timeout` applies when the watchdog is off.
-  // On X, never spawn interactive watchdog nag tweets — keep only the timeout ceiling.
-  const rawWatchdog = watchdogSettings({ deployment, frontmatter, workerKind: startOnFallback ? fallback.worker : primaryKind });
-  const watchdog = platform === "x" ? null : rawWatchdog;
+  // On X, disable watchdog (never post interactive nag tweets) and keep the skill's own timeout cap.
+  const watchdog = platform === "x"
+    ? null
+    : watchdogSettings({ deployment, frontmatter, workerKind: startOnFallback ? fallback.worker : primaryKind });
   if (!watchdog && platform !== "x" && wantsWatchdog(frontmatter)) {
     console.log(`[skills] ${skillName}: watchdog requested but disabled for this deployment or worker; using timeout`);
   }
-  const timeoutMs = rawWatchdog?.maxTimeoutMs
+  const timeoutMs = watchdog?.maxTimeoutMs
     || (frontmatter.timeout ? parseInt(frontmatter.timeout, 10) * 60 * 1000 : null)
     || deployment?.skills?.default_timeout_ms
     || DEFAULT_TIMEOUT_MS;
@@ -866,6 +899,14 @@ export async function start(args) {
             text: `_\`${skillName}\` finished after ${duration} but produced no usable output — the run likely failed partway. No cache was written. Last output:_\n\`\`\`\n${tail}\n\`\`\``,
           });
         }
+      } else if (platform === "x" && detectXReportedFailure(trimmed, frontmatter)) {
+        job.status = "failed";
+        const failReason = detectXReportedFailure(trimmed, frontmatter);
+        const tail = trimmed ? trimmed.slice(-400) : "(no output)";
+        await postXFailure({
+          client, channelId, threadTs, skillName,
+          reason: `${failReason} after ${duration} | tail: ${tail}`,
+        });
       } else {
         job.status = "completed";
         const warnings = validateOutputStructure(rawOutput, frontmatter);

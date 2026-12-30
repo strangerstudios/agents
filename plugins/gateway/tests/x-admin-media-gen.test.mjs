@@ -8,7 +8,7 @@ import { normalizeXConfig } from "../src/platforms/x/config.js";
 import { XClient } from "../src/platforms/x/client.js";
 import { createXMessenger } from "../src/platforms/x/messenger.js";
 import { ActivityRelay } from "../src/platforms/relay.js";
-import { postSkillOutput } from "../src/runtime/skills/output.js";
+import { postSkillOutput, sanitizeXSkillText } from "../src/runtime/skills/output.js";
 import { parseFrontmatter } from "../src/runtime/skills/discover.js";
 import { buildOutputContext, start as startSkillRunner, X_SKILL_FAILURE_REPLY } from "../src/runtime/skills/runner.js";
 import { registerWorkerKind } from "../src/runtime/skills/workers/index.js";
@@ -246,8 +246,9 @@ test("runner.js on X: buildOutputContext, zero progress/watchdog spam, sanitized
   // Register a fast synthetic worker kind so we can drive success, failure, contract miss, and timeout deterministically.
   let nextBehavior = null;
   class FakeXWorker extends EventEmitter {
-    async start({ prompt }) {
+    async start({ prompt, timeoutMs }) {
       nextBehavior.prompt = prompt;
+      nextBehavior.timeoutMs = timeoutMs;
       setImmediate(() => nextBehavior.run(this));
     }
     async kill() { return true; }
@@ -261,8 +262,9 @@ test("runner.js on X: buildOutputContext, zero progress/watchdog spam, sanitized
   await relay.init();
   deployment.skills = {
     cache_dir: join(DIR, "skill-cache"),
+    default_timeout_ms: 10 * 60 * 1000,
     workers: { default: "fake-x-worker" },
-    watchdog: { enabled: true, start_after_minutes: 1, interval_minutes: 1, max_timeout_minutes: 5 },
+    watchdog: { enabled: true, start_after_minutes: 1, interval_minutes: 1, max_timeout_minutes: 120 },
   };
   t.mock.method(console, "error", () => {});
   t.mock.method(console, "warn", () => {});
@@ -279,7 +281,11 @@ test("runner.js on X: buildOutputContext, zero progress/watchdog spam, sanitized
     assistantName: "Botley",
   });
 
-  // 1. Successful skill run posts EXACTLY ONE combined tweet (zero "_Still working_" progress tweets).
+  // Neutral failure copy must not say "render" or "gateway logs".
+  assert.doesNotMatch(X_SKILL_FAILURE_REPLY, /\brender\b|gateway logs/i);
+
+  // 1. Successful skill run posts EXACTLY ONE combined tweet (zero "_Still working_" progress tweets)
+  //    and does NOT inherit the 120-minute watchdog timeout cap on X.
   nextBehavior = {
     run(emitter) {
       emitter.emit("stdout", `Rendered the mockup.\n[UPLOAD:${imgPath}]`);
@@ -295,11 +301,12 @@ test("runner.js on X: buildOutputContext, zero progress/watchdog spam, sanitized
     channelId: "9101",
     threadTs: "9101",
     client: makeMessenger("9101", "910100"),
-    frontmatter: { worker: "fake-x-worker", watchdog: true },
+    frontmatter: { worker: "fake-x-worker", watchdog: true, timeout: 3 },
     body: "Make {{PROMPT}}",
     platform: "x",
   });
   await new Promise((resolve) => h1.on("close", resolve));
+  assert.equal(nextBehavior.timeoutMs, 3 * 60 * 1000, "X uses skill timeout, not 120m watchdog max_timeout_minutes");
   assert.match(nextBehavior.prompt, /Output destination: X \(Twitter\)/);
   assert.equal(postedTweets.length, 1, "only the final combined tweet is posted (no progress spam)");
   assert.equal(postedTweets[0].text, "Rendered the mockup.");
@@ -381,9 +388,65 @@ test("runner.js on X: buildOutputContext, zero progress/watchdog spam, sanitized
   assert.equal(postedTweets.length, 4);
   assert.equal(postedTweets[3].text, X_SKILL_FAILURE_REPLY);
   assert.doesNotMatch(postedTweets[3].text, /\/var\/private|render\.log/i);
+
+  // 5. Self-reported failure (`VIDEOGEN_FAILED` matching `output_must_match: "UPLOAD:/|VIDEOGEN_FAILED"` with exit 0)
+  //    must NEVER post tracebacks, local paths, or env var names to public X.
+  nextBehavior = {
+    run(emitter) {
+      emitter.emit("stdout", [
+        "VIDEOGEN_FAILED: remote worker crashed",
+        "Traceback (most recent call last):",
+        '  File "/home/botley/tools/videogen/run.py", line 88, in main',
+        "RuntimeError: missing MODAL_TOKEN for /home/botley/tools/videogen",
+      ].join("\n"));
+      emitter.emit("close", 0);
+    },
+  };
+  const h5 = await startSkillRunner({
+    deployment,
+    userId: "1001",
+    userName: "Alice",
+    skillName: "videogen",
+    params: { PROMPT: "failing clip" },
+    channelId: "9105",
+    threadTs: "9105",
+    client: makeMessenger("9105", "910500"),
+    frontmatter: { worker: "fake-x-worker", output_must_match: "UPLOAD:/|VIDEOGEN_FAILED" },
+    body: "Make {{PROMPT}}",
+    platform: "x",
+  });
+  await new Promise((resolve) => h5.on("close", resolve));
+  assert.equal(postedTweets.length, 5);
+  assert.equal(postedTweets[4].text, X_SKILL_FAILURE_REPLY);
+  assert.doesNotMatch(postedTweets[4].text, /VIDEOGEN_FAILED|Traceback|\/home\/|MODAL_TOKEN/);
+  assert.ok(relayPosts.some((p) => p.text.includes("VIDEOGEN_FAILED") && p.text.includes("MODAL_TOKEN")));
+
+  // 6. Skill whose output_must_match expects UPLOAD:/ but emits prose with no [UPLOAD:/...] marker -> routed to postFailure.
+  nextBehavior = {
+    run(emitter) {
+      emitter.emit("stdout", "Looks like UPLOAD:/tmp/fake wasn't bracketed properly.");
+      emitter.emit("close", 0);
+    },
+  };
+  const h6 = await startSkillRunner({
+    deployment,
+    userId: "1001",
+    userName: "Alice",
+    skillName: "videogen",
+    params: { PROMPT: "no bracket upload" },
+    channelId: "9106",
+    threadTs: "9106",
+    client: makeMessenger("9106", "910600"),
+    frontmatter: { worker: "fake-x-worker", output_must_match: "UPLOAD:/|VIDEOGEN_FAILED" },
+    body: "Make {{PROMPT}}",
+    platform: "x",
+  });
+  await new Promise((resolve) => h6.on("close", resolve));
+  assert.equal(postedTweets.length, 6);
+  assert.equal(postedTweets[5].text, X_SKILL_FAILURE_REPLY);
 });
 
-test("run_skill tool on X: succeeds with admin XMessenger, fails cleanly with platformClient=null for non-admins", async () => {
+test("run_skill tool on X: succeeds with admin XMessenger (dry-run stays private), fails cleanly with platformClient=null", async (t) => {
   const skillsDir = mkdtempSync(join(DIR, "skills-"));
   writeFileSync(
     join(skillsDir, "imgen.md"),
@@ -391,8 +454,10 @@ test("run_skill tool on X: succeeds with admin XMessenger, fails cleanly with pl
   );
   const root = join(DIR, "tool-root");
   mkdirSync(root, { recursive: true });
-  const { xClient, deployment, postedTweets } = makeHarness({ workspace: "x-tool", allowedRoot: root });
+  const { xClient, deployment, relay, postedTweets, relayPosts } = makeHarness({ workspace: "x-tool", allowedRoot: root });
+  await relay.init();
   deployment.skills = { dir: skillsDir };
+  t.mock.method(console, "log", () => {});
 
   const adminAcl = {
     tools: { enabled: true, allow: ["run_skill"] },
@@ -414,7 +479,7 @@ test("run_skill tool on X: succeeds with admin XMessenger, fails cleanly with pl
   assert.equal(blocked.ok, false);
   assert.match(blocked.error, /No platform client/i);
 
-  // Admin path with XMessenger starts run_skill cleanly.
+  // Admin path with XMessenger starts run_skill cleanly; dry-run logs/relays privately without posting to public X.
   const messenger = createXMessenger(xClient, {
     isDM: false,
     conversationId: "9201",
@@ -431,8 +496,8 @@ test("run_skill tool on X: succeeds with admin XMessenger, fails cleanly with pl
     const started = await adminTools.run_skill.execute({ skill: "imgen", params: { PROMPT: "holographic cube" } });
     assert.equal(started.ok, true, `unexpected run_skill error: ${JSON.stringify(started)}`);
     assert.equal(started.started, true);
-    assert.equal(postedTweets.length, 1);
-    assert.match(postedTweets[0].text, /DRY RUN/);
+    assert.equal(postedTweets.length, 0, "dry-run must not leak skill/params to public X");
+    assert.ok(relayPosts.some((p) => /DRY RUN.*imgen/.test(p.text)), "dry-run summary relayed privately");
   } finally {
     delete process.env.STRANGER_AGENTS_GATEWAY_SKILLS_DRY_RUN;
   }
@@ -555,11 +620,20 @@ test("X skill output: frontmatter x_allow_urls preserves live URLs + 3 chart PNG
   writeFileSync(c3, Buffer.from("png-3yr"));
   writeFileSync(c5, Buffer.from("png-5yr"));
 
-  // Verify buildOutputContext reflects x_allow_urls (both boolean and parseFrontmatter string "true").
+  // Verify buildOutputContext reflects x_allow_urls & x_max_chars (never forces 240 chars on long-form X skills).
   const parsedFm = parseFrontmatter("---\nname: stock-research-x\nx_allow_urls: true\n---\nbody").frontmatter;
-  assert.match(buildOutputContext({ platform: "x", frontmatter: parsedFm }), /published article URL is permitted/i);
-  assert.match(buildOutputContext({ platform: "x", frontmatter: { x_allow_urls: true } }), /published article URL is permitted/i);
-  assert.match(buildOutputContext({ platform: "x", frontmatter: {} }), /No URLs or bare domains/i);
+  const stockCtx = buildOutputContext({ platform: "x", frontmatter: parsedFm });
+  assert.match(stockCtx, /published article URL is permitted/i);
+  assert.match(stockCtx, /1400 characters/);
+  assert.doesNotMatch(stockCtx, /240 characters/);
+
+  const customMaxCtx = buildOutputContext({ platform: "x", frontmatter: { x_max_chars: 1200, x_allow_urls: true } });
+  assert.match(customMaxCtx, /1200 characters/);
+  assert.doesNotMatch(customMaxCtx, /240 characters/);
+
+  const defaultCtx = buildOutputContext({ platform: "x", frontmatter: {} });
+  assert.match(defaultCtx, /No URLs or bare domains/i);
+  assert.match(defaultCtx, /240 characters/);
 
   const { xClient, postedTweets } = makeHarness({ workspace: "x-urls", allowedRoot: root, maxPostChars: 1500 });
   assert.equal(xClient.settings.allowUrlsInReplies, false, "platform default keeps URLs defanged");
@@ -698,4 +772,88 @@ test("X skill output: [REPLY_BREAK] chains replies sequentially, enforces maxThr
   });
   assert.equal(mutedOut.sectionsPosted, 1);
   assert.equal(calls, 1, "muting after section 1 suppresses section 2");
+});
+
+test("X output safety: upload failures never post orphaned captions, and sanitizer strips paths/tracebacks/secrets", async (t) => {
+  const root = join(DIR, "safety-root");
+  mkdirSync(root, { recursive: true });
+  const clipPath = join(root, "clip.mp4");
+  writeFileSync(clipPath, Buffer.from("mp4-bytes"));
+  t.mock.method(console, "error", () => {});
+  t.mock.method(console, "warn", () => {});
+
+  // 1. sanitizeXSkillText strips internal paths, Python/Node tracebacks, and env-var tokens, while preserving clean URLs.
+  const cleaned = sanitizeXSkillText([
+    "Clean takeaway line with https://blog.example.com/home/post intact.",
+    "Traceback (most recent call last):",
+    '  File "/home/botley/app.py", line 12, in run',
+    "    at render (/srv/worker/index.mjs:44:9)",
+    "Failed reading /tmp/debug.log with MODAL_TOKEN unset",
+  ].join("\n"));
+  assert.equal(cleaned.failed, false);
+  assert.equal(cleaned.text, "Clean takeaway line with https://blog.example.com/home/post intact.");
+  assert.equal(cleaned.strippedCount, 4);
+
+  const failedScan = sanitizeXSkillText("IMGEN_FAILED: quota exceeded");
+  assert.equal(failedScan.failed, true);
+
+  const { xClient, relay, postedTweets, relayPosts } = makeHarness({ workspace: "x-safety", allowedRoot: root });
+  await relay.init();
+  const messenger = createXMessenger(xClient, {
+    isDM: false,
+    conversationId: "9601",
+    replyToTweetId: "960100",
+    authorId: "1001",
+    authorUsername: "alice",
+    resolution: { permissionLevel: "admin" },
+    profile: { label: "admin" },
+    assistantName: "Botley",
+  });
+
+  // 2. Missing upload file + non-empty caption -> does NOT post orphaned caption; posts clean failure instead.
+  const missingOut = await postSkillOutput({
+    client: messenger,
+    channelId: "9601",
+    threadTs: "9601",
+    platform: "x",
+    skillName: "videogen",
+    allowedRoots: [root],
+    rawOutput: `Here is your clip!\n[UPLOAD:${join(root, "missing.mp4")}]`,
+  });
+  assert.equal(missingOut.sectionsPosted, 0);
+  assert.equal(postedTweets.length, 1);
+  assert.equal(postedTweets[0].text, X_SKILL_FAILURE_REPLY);
+  assert.doesNotMatch(postedTweets[0].text, /Here is your clip/);
+
+  // 3. Valid upload file + non-empty caption when X media upload API fails -> no orphaned caption; posts clean failure.
+  xClient.api.uploadMedia = async () => { throw new Error("X 500 upload error"); };
+  const failedUploadOut = await postSkillOutput({
+    client: messenger,
+    channelId: "9601",
+    threadTs: "9601",
+    platform: "x",
+    skillName: "videogen",
+    allowedRoots: [root],
+    rawOutput: `Here is your finished video!\n[UPLOAD:${clipPath}]`,
+  });
+  assert.equal(failedUploadOut.sectionsPosted, 0);
+  assert.equal(postedTweets.length, 2);
+  assert.equal(postedTweets[1].text, X_SKILL_FAILURE_REPLY);
+  assert.doesNotMatch(postedTweets[1].text, /finished video/);
+  assert.ok(relayPosts.some((p) => p.text.includes("X media upload failed")));
+
+  // 4. Direct postSkillOutput with only leaky traceback/env lines and no valid media -> routes to postFailure.
+  const leakyOnlyOut = await postSkillOutput({
+    client: messenger,
+    channelId: "9601",
+    threadTs: "9601",
+    platform: "x",
+    skillName: "imgen",
+    allowedRoots: [root],
+    rawOutput: "Traceback (most recent call last):\nKeyError: OPENAI_API_KEY in /home/botley/run.py",
+  });
+  assert.equal(leakyOnlyOut.sectionsPosted, 0);
+  assert.equal(postedTweets.length, 3);
+  assert.equal(postedTweets[2].text, X_SKILL_FAILURE_REPLY);
+  assert.doesNotMatch(postedTweets[2].text, /OPENAI_API_KEY|\/home\/|Traceback/);
 });

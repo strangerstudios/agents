@@ -19,6 +19,41 @@ import { planDiscordReply } from "../../platforms/discord/reply-planner.js";
 const SLACK_CHAR_LIMIT = 3800;
 const DISCORD_CHAR_LIMIT = 1900;
 
+export const X_SKILL_FAILURE_REPLY = "Couldn't finish that one — try again in a bit.";
+
+const X_SELF_REPORTED_FAILURE_RE = /\b[A-Z0-9_]+_FAILED\b/;
+const X_LEAKY_LINE_PATTERNS = [
+  /(?:^|[\s"'`(=:])\/(?:home|tmp|etc|usr|var|srv|opt|root|proc|sys)\/[^\s"'`)]*/,
+  /^\s*Traceback \(most recent call last\):/i,
+  /^\s*File "[^"]+", line \d+/i,
+  /^\s*at\s+.*:\d+:\d+\)?\s*$/,
+  /\b[A-Z][A-Z0-9_]{3,}(?:KEY|TOKEN|SECRET|PASS(?:WORD)?)\b/,
+];
+
+/**
+ * Defense-in-depth sanitizer for skill prose headed to public X. Flags
+ * self-reported wrapper failure markers (`*_FAILED`) and strips lines carrying
+ * local Unix paths, Python/Node tracebacks, or env-var/secret identifiers.
+ */
+export function sanitizeXSkillText(text) {
+  const raw = String(text || "");
+  if (X_SELF_REPORTED_FAILURE_RE.test(raw)) {
+    return { failed: true, text: "", strippedCount: 0, reason: "self-reported failure marker" };
+  }
+  const lines = raw.split(/\r?\n/);
+  const kept = [];
+  let strippedCount = 0;
+  for (const line of lines) {
+    if (X_LEAKY_LINE_PATTERNS.some((re) => re.test(line))) {
+      strippedCount += 1;
+      continue;
+    }
+    kept.push(line);
+  }
+  const cleaned = kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  return { failed: false, text: cleaned, strippedCount, reason: null };
+}
+
 // Per-platform formatting: markdown dialect, optional Block Kit, chunk size.
 const FORMATTERS = {
   slack: { markdownify: slackifyMarkdown, buildBlocks: buildSlackBlocks, fallbackText: buildSlackFallbackText, chunk: planSlackReply, limit: SLACK_CHAR_LIMIT },
@@ -141,33 +176,49 @@ export async function postSkillOutput({ client, channelId, threadTs, rawOutput, 
 
   // X bundles each section's caption + media into a single reply, chains
   // [REPLY_BREAK] sections sequentially (starting from the triggering tweet),
-  // respects per-skill x_allow_urls, and never leaks path errors publicly.
+  // respects per-skill x_allow_urls, sanitizes tracebacks/paths/secrets, and
+  // refuses to post orphaned captions when requested media uploads fail.
   if (platform === "x") {
     const allowUrls = frontmatter?.x_allow_urls === true
       || String(frontmatter?.x_allow_urls || "").trim().toLowerCase() === "true";
     const xSections = sections.length ? sections : [String(rawOutput || "")];
+
+    // Pre-screen for self-reported wrapper failures across the full output before posting anything.
+    const fullCheck = sanitizeXSkillText(rawOutput);
+    if (fullCheck.failed) {
+      const reason = `${skillName || "skill"}: ${fullCheck.reason} | tail: ${String(rawOutput || "").trim().slice(-400)}`;
+      console.error(`[skills][x] ${reason}`);
+      if (typeof client.postFailure === "function") {
+        await client.postFailure({
+          channel: channelId,
+          thread_ts: threadTs,
+          publicText: X_SKILL_FAILURE_REPLY,
+          internalReason: reason,
+          skillName,
+        });
+      }
+      return { sectionsPosted: 0, filesUploaded: 0 };
+    }
+
     let remainingPosts = Number.isFinite(client.maxThreadPosts) && client.maxThreadPosts > 0
       ? client.maxThreadPosts
       : Infinity;
     let nextReplyTo = null;
     let sectionsPosted = 0;
     let filesUploaded = 0;
-    let totalUploadMarkers = 0;
-    let totalValidUploads = 0;
-    let totalMissing = 0;
-    let totalDenied = 0;
-    let totalPlaceholders = 0;
     let muted = false;
+    let failureReason = null;
 
     for (const section of xSections) {
       if (remainingPosts <= 0) break;
-      const { cleanOutput, uploadPaths } = extractUploadMarkers(section);
-      totalUploadMarkers += uploadPaths.length;
+      const { cleanOutput: rawCaption, uploadPaths } = extractUploadMarkers(section);
+      const sanitized = sanitizeXSkillText(rawCaption);
+      if (sanitized.strippedCount > 0) {
+        console.warn(`[skills] x sanitized ${sanitized.strippedCount} internal line(s) from ${skillName || "skill"} output`);
+      }
+      const cleanOutput = sanitized.text;
+
       const { valid, missing, placeholders, denied } = screenUploadPaths(uploadPaths, { allowedRoots, extraRoots });
-      totalValidUploads += valid.length;
-      totalMissing += missing.length;
-      totalDenied += denied.length;
-      totalPlaceholders += placeholders.length;
       for (const { path, reason } of denied) {
         console.warn(`[skills] x upload skipped: ${path} (${reason})`);
       }
@@ -177,7 +228,18 @@ export async function postSkillOutput({ client, channelId, threadTs, rawOutput, 
       if (placeholders.length) {
         console.warn(`[skills] x dropped placeholder upload path(s): ${placeholders.join(", ")}`);
       }
-      if (!cleanOutput && !valid.length) continue;
+
+      // Never post an orphaned caption when this section requested media and none resolved.
+      if (uploadPaths.length > 0 && valid.length === 0) {
+        failureReason ||= `${skillName || "skill"}: no valid upload files (missing=${missing.length}, denied=${denied.length}, placeholders=${placeholders.length})`;
+        continue;
+      }
+      if (!cleanOutput && !valid.length) {
+        if (sanitized.strippedCount > 0) {
+          failureReason ||= `${skillName || "skill"}: output contained only internal paths/tracebacks/secrets`;
+        }
+        continue;
+      }
 
       if (typeof client.postCombined === "function") {
         const delivered = await client.postCombined({
@@ -190,10 +252,15 @@ export async function postSkillOutput({ client, channelId, threadTs, rawOutput, 
           allowUrls,
           replyToTweetId: nextReplyTo,
           maxPosts: Number.isFinite(remainingPosts) ? remainingPosts : undefined,
+          requireMedia: uploadPaths.length > 0,
         });
         if (delivered?.muted) {
           muted = true;
           break;
+        }
+        if (delivered?.mediaUploadFailed) {
+          failureReason ||= `${skillName || "skill"}: X media upload failed for ${valid.length} file(s)`;
+          continue;
         }
         if (delivered?.posted) {
           sectionsPosted += 1;
@@ -213,21 +280,14 @@ export async function postSkillOutput({ client, channelId, threadTs, rawOutput, 
       }
     }
 
-    if (sectionsPosted === 0 && !muted && typeof client.postFailure === "function") {
-      if (totalValidUploads > 0) {
+    if (sectionsPosted === 0 && !muted && failureReason) {
+      console.error(`[skills][x] ${failureReason}`);
+      if (typeof client.postFailure === "function") {
         await client.postFailure({
           channel: channelId,
           thread_ts: threadTs,
-          publicText: "Couldn't finish the render this time — check the gateway logs for details.",
-          internalReason: `${skillName || "skill"}: X media upload failed for ${totalValidUploads} file(s)`,
-          skillName,
-        });
-      } else if (totalUploadMarkers > 0) {
-        await client.postFailure({
-          channel: channelId,
-          thread_ts: threadTs,
-          publicText: "Couldn't finish the render this time — check the gateway logs for details.",
-          internalReason: `${skillName || "skill"}: no valid upload files (missing=${totalMissing}, denied=${totalDenied}, placeholders=${totalPlaceholders})`,
+          publicText: X_SKILL_FAILURE_REPLY,
+          internalReason: failureReason,
           skillName,
         });
       }

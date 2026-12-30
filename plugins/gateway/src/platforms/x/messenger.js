@@ -40,6 +40,7 @@ export function createXMessenger(xClient, {
     allowUrls = false,
     replyToTweetId: overrideReplyTo = null,
     maxPosts = null,
+    requireMedia = false,
   } = {}) {
     if (!isDM && xClient.isConversationMuted(conversationId)) {
       xClient.logger?.log?.(
@@ -74,6 +75,7 @@ export function createXMessenger(xClient, {
         metadataExtra,
         allowUrls: effectiveAllowUrls,
         maxPosts,
+        requireMedia,
       });
     }
 
@@ -93,6 +95,7 @@ export function createXMessenger(xClient, {
       metadataExtra,
       allowUrls: effectiveAllowUrls,
       maxPosts,
+      requireMedia,
     });
   }
 
@@ -110,6 +113,7 @@ export function createXMessenger(xClient, {
       allowUrls = false,
       replyToTweetId: overrideReplyTo = null,
       maxPosts = null,
+      requireMedia = false,
     } = {}) {
       return deliver({
         text,
@@ -119,7 +123,12 @@ export function createXMessenger(xClient, {
         allowUrls,
         replyToTweetId: overrideReplyTo,
         maxPosts,
+        requireMedia,
       });
+    },
+
+    async relayPrivate(message) {
+      await xClient.relay?.relayOutbound(relayKey, String(message || ""), { recipient, label: relayLabel });
     },
 
     async postFailure({ publicText, internalReason = "", skillName = null } = {}) {

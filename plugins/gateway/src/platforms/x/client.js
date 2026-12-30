@@ -1038,6 +1038,7 @@ export class XClient {
     turnResult = null,
     allowUrls = null,
     maxPosts = null,
+    requireMedia = false,
   }) {
     const { workspace } = this.settings;
     if (this.isConversationMuted(conversationId)) {
@@ -1052,6 +1053,9 @@ export class XClient {
       profile,
       dm: false,
     });
+    if (requireMedia && uploadPaths.length > 0 && mediaIds.length === 0) {
+      return { posted: false, postedIds: [], mediaCount: 0, mediaUploadFailed: true };
+    }
 
     const effectiveAllowUrls = allowUrls === null || allowUrls === undefined
       ? this.settings.allowUrlsInReplies
@@ -1164,6 +1168,7 @@ export class XClient {
     turnResult = null,
     allowUrls = null,
     maxPosts = null,
+    requireMedia = false,
   }) {
     const { workspace } = this.settings;
     const dmSettings = this.settings.dms;
@@ -1176,6 +1181,9 @@ export class XClient {
       profile,
       dm: true,
     });
+    if (requireMedia && uploadPaths.length > 0 && mediaIds.length === 0) {
+      return { posted: false, postedIds: [], mediaCount: 0, mediaUploadFailed: true };
+    }
 
     const effectiveAllowUrls = allowUrls === null || allowUrls === undefined
       ? dmSettings.allowUrlsInReplies
