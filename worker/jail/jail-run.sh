@@ -194,7 +194,8 @@ disk_used() { nice -n 19 ionice -c 3 du -sx -B1 "${DISK_PATHS[@]}" 2>/dev/null |
 disk_free() { df -B1 --output=avail "${DISK_PATHS[@]}" 2>/dev/null | awk 'NR > 1 && (m == "" || $1 < m) { m = $1 } END { print m + 0 }' 2>/dev/null; }
 if (( DISK_BYTES > 0 )); then
   (( $(disk_free) >= MIN_FREE_BYTES )) || die "host disk has less than ${JOBS_DISK_MIN_FREE:-5G} free; not starting the job"
-  DISK_BASE="$(disk_used)"
+  DISK_BASE="$(disk_used)" || true
+  [[ "$DISK_BASE" =~ ^[0-9]+$ ]] || DISK_BASE=0
   ulimit -f $(( DISK_BYTES / 1024 ))
 fi
 
@@ -212,26 +213,30 @@ exec 3<&-
 if (( DISK_BYTES > 0 )); then
   (
     trap 'exit 0' TERM INT
-    while sleep "$DISK_EVERY" </dev/null >/dev/null 2>&1; do
+    while sleep "$DISK_EVERY"; do
       [[ ! -e "$RUN_DIR/stop-watch" ]] && kill -0 "$JAIL_PID" 2>/dev/null || exit 0
-      used="$(disk_used)" || exit 0
-      free="$(disk_free)" || exit 0
+      used="$(disk_used)" || true
+      free="$(disk_free)" || true
       [[ ! -e "$RUN_DIR/stop-watch" ]] && kill -0 "$JAIL_PID" 2>/dev/null || exit 0
-      [[ "$used" =~ ^[0-9]+$ && "$free" =~ ^[0-9]+$ ]] || exit 0
+      [[ "$used" =~ ^[0-9]+$ && "$free" =~ ^[0-9]+$ ]] || continue
       grown=$(( used - DISK_BASE ))
       if (( grown > DISK_BYTES || free < MIN_FREE_BYTES )); then
-        echo "jail-run: disk cap hit (job wrote $grown bytes, cap $DISK_BYTES; host free $free, floor $MIN_FREE_BYTES); job killed" >&2
-        : > "$RUN_DIR/disk-cap"
+        printf 'jail-run: disk cap hit (job wrote %s bytes, cap %s; host free %s, floor %s); job killed\n' \
+          "$grown" "$DISK_BYTES" "$free" "$MIN_FREE_BYTES" > "$RUN_DIR/disk-cap.tmp"
+        mv "$RUN_DIR/disk-cap.tmp" "$RUN_DIR/disk-cap"
         kill -KILL "$JAIL_PID" 2>/dev/null || true
         exit 0
       fi
     done
-  ) </dev/null >/dev/null &
+  ) </dev/null >/dev/null 2>&1 &
   WATCH_PID=$!
 fi
 rc=0
 wait "$JAIL_PID" || rc=$?
 JAIL_PID=""
 : > "$RUN_DIR/stop-watch" 2>/dev/null || true
-[[ -e "$RUN_DIR/disk-cap" ]] && rc=75
+if [[ -e "$RUN_DIR/disk-cap" ]]; then
+  cat "$RUN_DIR/disk-cap" >&2
+  rc=75
+fi
 exit "$rc"

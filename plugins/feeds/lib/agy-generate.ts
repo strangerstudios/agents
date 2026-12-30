@@ -66,7 +66,10 @@ export async function generateWithAgy(
   opts.signal?.throwIfAborted();
   const bin = opts.bin ?? process.env.STRANGER_AGENTS_AGY_BIN ?? "agy";
   const timeoutMs = opts.timeoutMs ?? AGY_TIMEOUT_MS;
-  const killGraceMs = opts.killGraceMs ?? KILL_GRACE_MS;
+  const killGraceMs =
+    typeof opts.killGraceMs === "number" && Number.isFinite(opts.killGraceMs) && opts.killGraceMs >= 0
+      ? opts.killGraceMs
+      : KILL_GRACE_MS;
   const args = [
     "--model",
     model,

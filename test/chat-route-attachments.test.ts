@@ -18,10 +18,6 @@ for (const key of ["OPENAI_API_KEY", "GOOGLE_AI_API_KEY", "OPENAI_COMPATIBLE_BAS
 process.env.AUTOMEM_API_KEY = "";
 process.env.AUTOMEM_ENDPOINT = "";
 process.env.ANTHROPIC_API_KEY = "sk-ant-test";
-mkdirSync(join(tmp, "config"), { recursive: true });
-writeFileSync(join(tmp, "config", "models.json"), JSON.stringify([
-  { id: "acme-vision", name: "Vision", provider: "anthropic", supportsTools: false, note: "", tier: "top" },
-]));
 const origCwd = process.cwd();
 register("../scripts/test-ts-loader.mjs", import.meta.url);
 process.chdir(tmp);
@@ -39,14 +35,15 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   requests.push({ url, body });
   if (!url.startsWith("https://api.anthropic.com/")) return new Response("not found", { status: 404 });
   const usage = { input_tokens: 1, output_tokens: 1 };
+  const replyModel = typeof body.model === "string" ? body.model : "stub-anthropic";
   if (!body.stream) {
     return Response.json({
-      id: "msg_1", type: "message", role: "assistant", model: "acme-vision",
+      id: "msg_1", type: "message", role: "assistant", model: replyModel,
       content: [{ type: "text", text: REPLY }], stop_reason: "end_turn", usage,
     });
   }
   return new Response(sse([
-    { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "acme-vision", content: [], stop_reason: null, usage } },
+    { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: replyModel, content: [], stop_reason: null, usage } },
     { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
     { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: REPLY } },
     { type: "content_block_stop", index: 0 },
@@ -69,7 +66,7 @@ after(() => {
 beforeEach(() => { requests = []; });
 
 const sql = db.getDb();
-// Model choice is admin-only; an admin caller pins the turn to the stub model above.
+// Model choice is admin-only; an admin caller pins the turn to an Anthropic model from getChatModels().
 const ALEX = 1, SAM = 2;
 for (const [id, role] of [[ALEX, "admin"], [SAM, "member"]] as const) {
   sql.prepare("INSERT INTO users (id, email, name, role) VALUES (?, ?, ?, ?)").run(id, `u${id}@example.com`, `u${id}`, role);
