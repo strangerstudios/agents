@@ -1,6 +1,6 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,7 +29,7 @@ const { extractDecisionBlocks, parseDecisionBlock, parseResolveBlock }: typeof P
 const { syncDecisionsFromText, linkWorker, markWorkerPendingArchive }: typeof StoreModule = await import("../lib/orchestrator/store" + ".ts");
 const events: typeof EventsModule = await import("../lib/orchestrator/events" + ".ts");
 const { sectionOf, waitingCount }: typeof InboxStateModule = await import("../lib/inbox-state" + ".ts");
-const { syncNewDecisionFences, resetDecisionFenceCursors }: typeof WatcherModule = await import("../lib/sessions/watcher" + ".ts");
+const { latestShownReply, syncNewDecisionFences, resetDecisionFenceCursors }: typeof WatcherModule = await import("../lib/sessions/watcher" + ".ts");
 
 const marksRoute = await import("../app/api/inbox/marks/route" + ".ts");
 const decisionsRoute = await import("../app/api/orchestrator/decisions/route" + ".ts");
@@ -1312,4 +1312,15 @@ test("Minor #13: server-side POST /api/orchestrator/decisions/[id]/resolve refus
   assert.equal(okData.ok, true);
   assert.equal(okData.decision?.resolvedVia, "voice");
   assert.equal(okData.decision?.chosenIndex, 1);
+});
+
+test("watcher: a hidden ```decision-none reply gives no preview, reply id, or worker_done edge", () => {
+  const items = [{ id: "u1", role: "user", text: "go" }, { id: "a1", role: "assistant", text: "Shipped the fix." }];
+  assert.deepEqual(latestShownReply(items), { last: items[1], dismissed: false });
+  const fence = { id: "a2", role: "assistant", text: "```decision-none\nrhetorical\n```" };
+  assert.deepEqual(latestShownReply([...items, { id: "s1", role: "system", text: "Stop hook: [Unfiled ask] …" }, fence]), { last: null, dismissed: true });
+  // Prose beside the fence is a real reply.
+  assert.equal(latestShownReply([...items, { ...fence, text: `Done.\n${fence.text}` }]).dismissed, false);
+  const src = readFileSync(join(process.cwd(), "lib/sessions/watcher.ts"), "utf-8");
+  assert.match(src, /if \(orchestratorOn && !reply\.wrappedUp && !reply\.dismissed\) noteWorkerEdge\(/);
 });

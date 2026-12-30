@@ -91,17 +91,26 @@ export function isFinishedTurn(prev: string | null, next: PaneLive["status"]): b
   return (next === "done" && prev !== "done") || (prev === "working" && next === "idle");
 }
 
-/** Record a finished turn's reply; returns what a worker-done event needs. */
-async function recordReply(s: AgentSession): Promise<{ preview: string | null; replyId: string | null; wrappedUp: boolean }> {
+/** The turn's latest assistant reply, unless it is a hidden ```decision-none dismissal (`dismissed`). */
+export function latestShownReply<T extends { role?: string; text?: string }>(items: T[]): { last: T | null; dismissed: boolean } {
+  const last = items.findLast((it) => it.role === "assistant" && !!it.text) ?? null;
+  return last && isDismissalOnly(last.text as string) ? { last: null, dismissed: true } : { last, dismissed: false };
+}
+
+/** Record a finished turn's reply; returns what a worker-done event needs (`dismissed`: the reply was a hidden dismissal, no event). */
+async function recordReply(s: AgentSession): Promise<{ preview: string | null; replyId: string | null; wrappedUp: boolean; dismissed: boolean }> {
   let preview: string | null = null;
   let replyId: string | null = null;
   let wrappedUp = false;
+  let dismissed = false;
   try {
     const t = await sessionTranscript(s.thread_id, { limit: REPLY_SCAN_ITEMS });
     const items = (t.items ?? []) as TranscriptItem[];
-    const last = [...items].reverse().find((it) => it.role === "assistant" && it.text);
-    // A ```decision-none answer to an unfiled-ask nudge keeps the old preview: the user never sees it.
-    if (last?.text && !isDismissalOnly(last.text)) preview = messagePreview([{ type: "text", text: last.text }]);
+    // A ```decision-none answer to an unfiled-ask nudge keeps the old preview and fires no worker event: the user never sees it.
+    const shown = latestShownReply(items);
+    const last = shown.last;
+    dismissed = shown.dismissed;
+    if (last?.text) preview = messagePreview([{ type: "text", text: last.text }]);
     replyId = last?.id ?? null;
     // A fence can sit in any assistant message of the turn, not just the final one.
     const turnStart = items.findLastIndex((it) => it.role === "user" && !it.tool);
@@ -131,7 +140,7 @@ async function recordReply(s: AgentSession): Promise<{ preview: string | null; r
   if (wrappedUp) {
     await completePendingWorkerArchive(s.thread_id);
   }
-  return { preview, replyId, wrappedUp };
+  return { preview, replyId, wrappedUp, dismissed };
 }
 
 const isQuiet = (status: string | null | undefined) => status === "idle" || status === "done";
@@ -263,7 +272,7 @@ async function pollServer(server: string | null, rows: AgentSession[]): Promise<
         if (finished) {
           const reply = await recordReply(s);
           // A /done wrap-up is the orchestrator's own request; it isn't news.
-          if (orchestratorOn && !reply.wrappedUp) noteWorkerEdge({ workerThreadId: s.thread_id, type: "worker_done", key: reply.replyId ?? String(Date.now()), detail: reply.preview });
+          if (orchestratorOn && !reply.wrappedUp && !reply.dismissed) noteWorkerEdge({ workerThreadId: s.thread_id, type: "worker_done", key: reply.replyId ?? String(Date.now()), detail: reply.preview });
           if (orchestratorOn) void backfillPostCompactionContext(cur).catch(() => { /* next turn */ });
         } else if (orchestratorOn && next.status === "blocked") {
           noteWorkerEdge({ workerThreadId: s.thread_id, type: "worker_blocked", key: String(Date.now()), detail: next.dialog?.split("\n").find((l) => l.trim()) ?? next.line });

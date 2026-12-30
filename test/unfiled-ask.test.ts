@@ -223,7 +223,11 @@ test("detector: open conversational prompts and past \"your call\" mentions are 
     assert.deepEqual(findUnfiledAsks(s), [], s);
     assert.equal(evaluateOrchestratorTurn({ finalTexts: [s] }, { mode: "session" }).nudge, false, s);
   }
-  for (const s of ["It's your call.", "Ship now or wait? Your call.", "Your call on whether to ship today.", "What do you want me to deploy first, the API or the web app?", "What would you like me to call the branch?"]) {
+  for (const s of [
+    "It's your call.", "Ship now or wait? Your call.", "Your call on whether to ship today.", "What do you want me to deploy first, the API or the web app?", "What would you like me to call the branch?",
+    "Your call from here.", "Your call before I deploy.", "It's up to you from here.",
+    "What would you like to cover first, billing or security?", "What do you want to discuss first, the migration or the rollout?",
+  ]) {
     assert.equal(evaluateOrchestratorTurn({ finalTexts: [s] }).nudge, true, s);
   }
 });
