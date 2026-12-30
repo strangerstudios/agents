@@ -375,9 +375,49 @@ export const ALLOWED_GEMINI_TTS_VOICES = [
   "Alnilam",
 ] as const;
 
+/** All verified prebuilt voices accepted by Gemini TTS models. */
+export const GEMINI_TTS_PREBUILT_VOICES = [
+  "Achernar",
+  "Achird",
+  "Algenib",
+  "Algieba",
+  "Alnilam",
+  "Aoede",
+  "Autonoe",
+  "Callirrhoe",
+  "Charon",
+  "Despina",
+  "Enceladus",
+  "Erinome",
+  "Fenrir",
+  "Gacrux",
+  "Iapetus",
+  "Kore",
+  "Laomedeia",
+  "Leda",
+  "Orus",
+  "Puck",
+  "Pulcherrima",
+  "Rasalgethi",
+  "Sadachbia",
+  "Sadaltager",
+  "Schedar",
+  "Sulafat",
+  "Umbriel",
+  "Vindemiatrix",
+  "Zephyr",
+  "Zubenelgenubi",
+] as const;
+
+export const VOICE_PRESET_PREFIX = "preset:";
+export const VOICE_PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
 const ALLOWED_VOICE_OVERRIDE_SET = new Set<string>(ALLOWED_VOICE_OVERRIDES);
 const ALLOWED_GEMINI_TTS_VOICE_BY_LOWER = new Map<string, string>(
   ALLOWED_GEMINI_TTS_VOICES.map((voice) => [voice.toLowerCase(), voice]),
+);
+const GEMINI_TTS_PREBUILT_BY_LOWER = new Map<string, string>(
+  GEMINI_TTS_PREBUILT_VOICES.map((voice) => [voice.toLowerCase(), voice]),
 );
 const ALLOWED_VOICE_TONE_SET = new Set<string>(ALLOWED_VOICE_TONE_PRESETS);
 
@@ -437,9 +477,36 @@ export function normalizeGeminiVoiceOverride(raw: unknown): string | null {
   return clean ? (ALLOWED_GEMINI_TTS_VOICE_BY_LOWER.get(clean) ?? null) : null;
 }
 
-/** Normalize a voice override across both Gemini TTS (Dictate) and OpenAI Realtime/TTS (Live) allowlists. */
+/** Normalize any supported Gemini TTS prebuilt voice name into canonical casing, or null if unsupported. */
+export function normalizeGeminiTtsVoice(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().toLowerCase();
+  return clean ? (GEMINI_TTS_PREBUILT_BY_LOWER.get(clean) ?? null) : null;
+}
+
+/** Extract a safe custom voice preset slug from a `"preset:<id>"` selection, or null if invalid. */
+export function parseVoicePresetId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed.toLowerCase().startsWith(VOICE_PRESET_PREFIX)) return null;
+  const slug = trimmed.slice(VOICE_PRESET_PREFIX.length).trim().toLowerCase();
+  return VOICE_PRESET_ID_RE.test(slug) ? slug : null;
+}
+
+/** Format a custom voice preset slug into its dropdown/preference value (`"preset:<id>"`). */
+export function formatVoicePresetValue(presetId: string): string {
+  return `${VOICE_PRESET_PREFIX}${presetId.trim().toLowerCase()}`;
+}
+
+/** Normalize a `"preset:<id>"` voice selection into canonical `"preset:<slug>"` form, or null if invalid. */
+export function normalizeVoicePresetSelection(raw: unknown): string | null {
+  const id = parseVoicePresetId(raw);
+  return id ? formatVoicePresetValue(id) : null;
+}
+
+/** Normalize a voice override across custom presets (`preset:<id>`), Gemini TTS (Dictate), and OpenAI Realtime/TTS (Live) allowlists. */
 export function normalizeTtsVoiceOverride(raw: unknown): string | null {
-  return normalizeGeminiVoiceOverride(raw) ?? normalizeVoiceOverride(raw);
+  return normalizeVoicePresetSelection(raw) ?? normalizeGeminiVoiceOverride(raw) ?? normalizeVoiceOverride(raw);
 }
 
 /** Normalize an allowlisted delivery tone preset, defaulting to "default". */

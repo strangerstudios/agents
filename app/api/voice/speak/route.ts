@@ -22,6 +22,7 @@ export async function POST(request: Request) {
       responseFormat: appConfig.llm.voiceTtsFormat,
       language: appConfig.llm.voiceTtsLanguage,
       agentVoicesRaw: appConfig.llm.voiceTtsAgentVoices,
+      voicePresetsPath: appConfig.llm.voicePresetsPath,
     },
     readAgentVoiceMeta: (agentId) => readAgentVoiceMeta(agentId, appConfig.paths.dataDir),
   });

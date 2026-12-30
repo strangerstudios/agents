@@ -9,13 +9,24 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   clampVoiceSpeechRate,
+  GEMINI_TTS_PREBUILT_VOICES,
+  normalizeGeminiTtsVoice,
   normalizeGeminiVoiceOverride,
   normalizeTtsVoiceOverride,
   normalizeVoiceOverride,
   normalizeVoiceTonePreset,
+  parseVoicePresetId,
   sanitizeVoiceCustomStyleNote,
+  VOICE_PRESET_ID_RE,
   type VoiceTonePreset,
 } from "./voice";
+import {
+  getVoicePresetById,
+  isPresetCompatibleWithProvider,
+  type VoicePreset,
+} from "./voice-presets";
+
+export { GEMINI_TTS_PREBUILT_VOICES, normalizeGeminiTtsVoice };
 
 export const DEFAULT_TTS_BASE_URL = "https://generativelanguage.googleapis.com";
 export const DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts";
@@ -41,49 +52,13 @@ const SAFE_AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const XAI_HOSTS = new Set(["api.x.ai", "api.grok.com"]);
 const GEMINI_HOSTS = new Set(["generativelanguage.googleapis.com"]);
 
-/** All verified prebuilt voices accepted by Gemini TTS models. */
-export const GEMINI_TTS_PREBUILT_VOICES = [
-  "Achernar",
-  "Achird",
-  "Algenib",
-  "Algieba",
-  "Alnilam",
-  "Aoede",
-  "Autonoe",
-  "Callirrhoe",
-  "Charon",
-  "Despina",
-  "Enceladus",
-  "Erinome",
-  "Fenrir",
-  "Gacrux",
-  "Iapetus",
-  "Kore",
-  "Laomedeia",
-  "Leda",
-  "Orus",
-  "Puck",
-  "Pulcherrima",
-  "Rasalgethi",
-  "Sadachbia",
-  "Sadaltager",
-  "Schedar",
-  "Sulafat",
-  "Umbriel",
-  "Vindemiatrix",
-  "Zephyr",
-  "Zubenelgenubi",
-] as const;
-
-const GEMINI_TTS_VOICE_BY_LOWER = new Map<string, string>(
-  GEMINI_TTS_PREBUILT_VOICES.map((voice) => [voice.toLowerCase(), voice]),
-);
-
 const warnedInvalidGeminiVoices = new Set<string>();
+const warnedMissingPresets = new Set<string>();
 
-/** Reset the once-per-voice Gemini fallback warning set (used by tests). */
+/** Reset the once-per-voice/preset fallback warning sets (used by tests). */
 export function resetWarnedGeminiVoices(): void {
   warnedInvalidGeminiVoices.clear();
+  warnedMissingPresets.clear();
 }
 
 const CONTENT_TYPE_BY_FORMAT: Record<string, string> = {
@@ -111,6 +86,7 @@ export type SpeakRequestInput = {
   text: string;
   agentId?: string;
   voiceOverride?: string;
+  presetId?: string;
   tonePreset?: VoiceTonePreset;
   speechRate?: number;
   customStyleNote?: string;
@@ -118,8 +94,9 @@ export type SpeakRequestInput = {
 
 /**
  * Validate POST /api/voice/speak JSON payload strictly.
- * Raw client-supplied `voice` is ignored; optional allowlisted `voiceOverride`,
- * `tonePreset`, `speechRate`, and sanitized `customStyleNote` are strictly server-validated.
+ * Raw client-supplied `voice` is ignored unless it is a safe `"preset:<slug>"` reference;
+ * optional `presetId`, allowlisted `voiceOverride`, `tonePreset`, `speechRate`, and sanitized
+ * `customStyleNote` are strictly server-validated. Client-supplied `model` or `style` are never accepted.
  */
 export function validateSpeakRequest(body: unknown): SpeakRequestInput {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -145,7 +122,20 @@ export function validateSpeakRequest(body: unknown): SpeakRequestInput {
     if (clean) agentId = clean;
   }
 
-  const voiceOverride = normalizeTtsVoiceOverride(obj.voiceOverride) ?? undefined;
+  let presetId: string | undefined;
+  if (typeof obj.presetId === "string") {
+    const cleanSlug = obj.presetId.trim().toLowerCase();
+    if (VOICE_PRESET_ID_RE.test(cleanSlug)) {
+      presetId = cleanSlug;
+    }
+  }
+  if (!presetId) {
+    presetId = parseVoicePresetId(obj.voiceOverride) ?? parseVoicePresetId(obj.voice) ?? undefined;
+  }
+
+  const normalizedOverride = normalizeTtsVoiceOverride(obj.voiceOverride);
+  const voiceOverride =
+    normalizedOverride && !parseVoicePresetId(normalizedOverride) ? normalizedOverride : undefined;
   const tonePreset =
     typeof obj.tonePreset === "string" ? normalizeVoiceTonePreset(obj.tonePreset) : undefined;
   const speechRate =
@@ -158,6 +148,7 @@ export function validateSpeakRequest(body: unknown): SpeakRequestInput {
     text,
     ...(agentId !== undefined ? { agentId } : {}),
     ...(voiceOverride !== undefined ? { voiceOverride } : {}),
+    ...(presetId !== undefined ? { presetId } : {}),
     ...(tonePreset !== undefined && tonePreset !== "default" ? { tonePreset } : {}),
     ...(speechRate !== undefined ? { speechRate } : {}),
     ...(customStyleNote !== undefined ? { customStyleNote } : {}),
@@ -204,13 +195,6 @@ export async function readBoundedBodyText(request: Request, maxBytes = VOICE_TTS
     offset += chunk.byteLength;
   }
   return new TextDecoder().decode(combined);
-}
-
-/** Normalize any supported Gemini TTS prebuilt voice name into canonical casing, or null if unsupported. */
-export function normalizeGeminiTtsVoice(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const clean = raw.trim().toLowerCase();
-  return clean ? (GEMINI_TTS_VOICE_BY_LOWER.get(clean) ?? null) : null;
 }
 
 /** True when the configured model targets a Gemini TTS model (e.g. gemini-3.8-flash-lite-tts). */
@@ -497,7 +481,7 @@ export function resolveVoiceName(opts: {
   readAgentVoice?: (agentId: string) => string | null;
 }): string {
   const override = normalizeTtsVoiceOverride(opts.voiceOverride);
-  if (override) return override;
+  if (override && !parseVoicePresetId(override)) return override;
   if (opts.agentId?.trim()) {
     const key = opts.agentId.trim().toLowerCase();
     const mapped = opts.agentVoicesMap?.[key];
@@ -853,9 +837,11 @@ export type VoiceSpeakRouteDeps = {
     responseFormat?: string;
     language?: string;
     agentVoicesRaw?: string;
+    voicePresetsPath?: string;
   };
   readAgentVoice?: (agentId: string) => string | null;
   readAgentVoiceMeta?: (agentId: string) => AgentVoiceMeta;
+  getVoicePresetById?: (id: string) => VoicePreset | null;
   fetchImpl?: typeof fetch;
   logError?: (...args: unknown[]) => void;
   logWarn?: (...args: unknown[]) => void;
@@ -902,26 +888,74 @@ export async function handleVoiceSpeakPost(request: Request, deps: VoiceSpeakRou
   const isXai = provider === "xai";
   const isGemini = provider === "gemini";
   const isOpenAi = isOpenAiTtsBaseUrl(deps.config.baseUrl, deps.config.model);
-  const supportsInstructions = !isXai && ttsModelSupportsInstructions(deps.config.model, { isGemini });
-  const allowClientVoiceOverride = (isGemini || isOpenAi) && supportsInstructions;
   const agentMeta = input.agentId && deps.readAgentVoiceMeta
     ? deps.readAgentVoiceMeta(input.agentId)
     : null;
 
+  // Resolve custom presets strictly from server-loaded config/voice-presets.json while preserving provider/key isolation.
+  let activePreset: VoicePreset | null = null;
+  if (input.presetId) {
+    const candidate = deps.getVoicePresetById
+      ? deps.getVoicePresetById(input.presetId)
+      : getVoicePresetById(input.presetId, {
+          filePath: deps.config.voicePresetsPath || undefined,
+          logWarn: deps.logWarn,
+        });
+    if (candidate && isPresetCompatibleWithProvider(candidate, provider)) {
+      activePreset = candidate;
+    } else {
+      const warnKey = `${provider}:${input.presetId}`;
+      if (!warnedMissingPresets.has(warnKey)) {
+        warnedMissingPresets.add(warnKey);
+        const warn = deps.logWarn ?? console.warn;
+        warn(
+          candidate
+            ? `[voice/speak] Custom preset "${input.presetId}" targets "${candidate.tts.provider}" but server TTS provider is "${provider}"; falling back to default voice.`
+            : `[voice/speak] Unknown custom preset "${input.presetId}"; falling back to default voice.`,
+        );
+      }
+    }
+  }
+
+  let effectiveModel = deps.config.model;
+  if (activePreset?.tts.model) {
+    const modelMatchesProvider = isGemini
+      ? isGeminiTtsModel(activePreset.tts.model)
+      : !isGeminiTtsModel(activePreset.tts.model);
+    if (modelMatchesProvider) {
+      try {
+        const candidateUrl = buildTtsSpeechUrl(deps.config.baseUrl, activePreset.tts.model);
+        if (
+          resolveTtsProvider(candidateUrl) === provider &&
+          new URL(candidateUrl).host === new URL(targetUrl).host
+        ) {
+          effectiveModel = activePreset.tts.model;
+        }
+      } catch {
+        /* keep server-configured model */
+      }
+    }
+  }
+
+  const supportsInstructions = !isXai && ttsModelSupportsInstructions(effectiveModel, { isGemini });
+  const allowClientVoiceOverride = (isGemini || isOpenAi) && supportsInstructions;
+
   // Scope client voiceOverride strictly to the active provider so Live/Dictate voices never collide.
-  const effectiveClientOverride = allowClientVoiceOverride
+  const effectiveClientOverride = !activePreset && allowClientVoiceOverride
     ? (isGemini ? normalizeGeminiVoiceOverride(input.voiceOverride) : normalizeVoiceOverride(input.voiceOverride)) ?? undefined
     : undefined;
 
-  const rawVoice = resolveVoiceName({
-    agentId: input.agentId,
-    voiceOverride: effectiveClientOverride,
-    defaultVoice: deps.config.defaultVoice,
-    // Provider-scoped fallback defaults: omit on xAI, Aoede on Gemini, alloy on OpenAI-compatible hosts.
-    fallbackDefault: provider === "xai" ? "" : provider === "gemini" ? DEFAULT_TTS_VOICE : OPENAI_DEFAULT_TTS_VOICE,
-    agentVoicesMap: parseAgentVoiceMap(deps.config.agentVoicesRaw),
-    readAgentVoice: (id) => (agentMeta?.voice ?? deps.readAgentVoice?.(id) ?? null),
-  });
+  const rawVoice = activePreset
+    ? activePreset.tts.voice
+    : resolveVoiceName({
+        agentId: input.agentId,
+        voiceOverride: effectiveClientOverride,
+        defaultVoice: deps.config.defaultVoice,
+        // Provider-scoped fallback defaults: omit on xAI, Aoede on Gemini, alloy on OpenAI-compatible hosts.
+        fallbackDefault: provider === "xai" ? "" : provider === "gemini" ? DEFAULT_TTS_VOICE : OPENAI_DEFAULT_TTS_VOICE,
+        agentVoicesMap: parseAgentVoiceMap(deps.config.agentVoicesRaw),
+        readAgentVoice: (id) => (agentMeta?.voice ?? deps.readAgentVoice?.(id) ?? null),
+      });
 
   let voice = rawVoice;
   if (isGemini) {
@@ -942,13 +976,14 @@ export async function handleVoiceSpeakPost(request: Request, deps: VoiceSpeakRou
 
   const instructions = supportsInstructions
     ? buildTtsInstructions({
-        agentVoiceInstructions: agentMeta?.voiceInstructions,
+        agentVoiceInstructions: activePreset?.tts.style ?? agentMeta?.voiceInstructions,
         tonePreset: input.tonePreset,
         speechRate: input.speechRate,
         customStyleNote: input.customStyleNote,
       })
     : undefined;
 
+  // Resolve API key strictly from server instance config (never influenced by preset fields).
   const apiKey = resolveTtsApiKey({
     baseUrl: deps.config.baseUrl,
     model: deps.config.model,
@@ -961,7 +996,7 @@ export async function handleVoiceSpeakPost(request: Request, deps: VoiceSpeakRou
     const audio = await synthesizeSpeech(input.text, {
       baseUrl: deps.config.baseUrl,
       apiKey,
-      model: deps.config.model,
+      model: effectiveModel,
       voice,
       responseFormat: deps.config.responseFormat,
       language: deps.config.language,

@@ -24,6 +24,7 @@ Start here.
 - **[orchestrator.md](./orchestrator.md)** — orchestrator chat, managed workers, structured 1-3-1 decision cards, and the durable task ledger.
 - **[browser.md](./browser.md)** — shared server-side Chromium browser view in the workspace panel driven by both user and agent.
 - **[apps.md](./apps.md)** — Apps Hub (`config/apps.json`) for launching standalone local or remote web apps from the left rail with origin isolation.
+- **[voice-mode.md](./voice-mode.md)** — inline Voice Mode (Dictate & Live) and declarative custom DSP voice presets (`config/voice-presets.json`).
 - **[chat-platforms.md](./chat-platforms.md)** — Slack / Discord / Ember / Webchat (via the companion gateway), Claude Code / Codex (shared memory), and the gateway **claims verification pass** (cheap outside reviewer + interim hold-on notes + `language:` policy).
 - **[published-artifacts.md](./published-artifacts.md)** — how published bundles are served, who can open public vs. private ones, and the trust boundary that applies to artifact HTML.
 

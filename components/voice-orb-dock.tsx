@@ -17,6 +17,7 @@ import {
   clampVoiceOutputVolume,
   clampVoiceSpeechRate,
   DEFAULT_VOICE_PREFS,
+  formatVoicePresetValue,
   getAmbientWakeDisplayName,
   isAmbientAgentNameSupported,
   isCustomAmbientWakeWordInvalid,
@@ -534,8 +535,14 @@ function VoiceOrbDockActive({
   const effectiveVolume = clampVoiceOutputVolume(voice.prefs.outputVolume ?? 1.0);
   const effectiveTone: VoiceTonePreset = voice.prefs.tonePreset ?? "default";
   const availableVoices: ReadonlyArray<string> = isLive ? ALLOWED_VOICE_OVERRIDES : ALLOWED_GEMINI_TTS_VOICES;
-  const effectiveVoiceOverride =
-    voice.prefs.voiceOverride && availableVoices.includes(voice.prefs.voiceOverride)
+  const customPresets = !isLive ? (voice.customPresets ?? []) : [];
+  const matchedCustomPreset =
+    !isLive && voice.prefs.voiceOverride
+      ? customPresets.find((preset) => formatVoicePresetValue(preset.id) === voice.prefs.voiceOverride) ?? null
+      : null;
+  const effectiveVoiceOverride = matchedCustomPreset
+    ? formatVoicePresetValue(matchedCustomPreset.id)
+    : voice.prefs.voiceOverride && availableVoices.includes(voice.prefs.voiceOverride)
       ? voice.prefs.voiceOverride
       : null;
   const effectiveStyleNote = voice.prefs.customStyleNote ?? "";
@@ -546,7 +553,8 @@ function VoiceOrbDockActive({
     effectiveVolume < 1.0 ||
     effectiveStyleNote.length > 0;
   const outputOverrideParts: string[] = [];
-  if (effectiveVoiceOverride) outputOverrideParts.push(formatVoiceLabel(effectiveVoiceOverride));
+  if (matchedCustomPreset) outputOverrideParts.push(matchedCustomPreset.label);
+  else if (effectiveVoiceOverride) outputOverrideParts.push(formatVoiceLabel(effectiveVoiceOverride));
   if (effectiveSpeechRate !== 1.0) outputOverrideParts.push(`${effectiveSpeechRate}×`);
   if (effectiveTone !== "default") {
     const toneOpt = TONE_PRESET_OPTIONS.find((t) => t.id === effectiveTone);
@@ -1017,11 +1025,30 @@ function VoiceOrbDockActive({
                     <option value="">
                       Auto{isLive && voice.liveVoice ? ` (${formatVoiceLabel(voice.liveVoice)})` : " (agent default)"}
                     </option>
-                    {availableVoices.map((voiceId) => (
-                      <option key={voiceId} value={voiceId}>
-                        {formatVoiceLabel(voiceId)}
-                      </option>
-                    ))}
+                    {!isLive && customPresets.length > 0 ? (
+                      <>
+                        <optgroup label="Custom Presets">
+                          {customPresets.map((preset) => (
+                            <option key={preset.id} value={formatVoicePresetValue(preset.id)}>
+                              {preset.label}
+                            </option>
+                          ))}
+                        </optgroup>
+                        <optgroup label="Built-in Voices">
+                          {availableVoices.map((voiceId) => (
+                            <option key={voiceId} value={voiceId}>
+                              {formatVoiceLabel(voiceId)}
+                            </option>
+                          ))}
+                        </optgroup>
+                      </>
+                    ) : (
+                      availableVoices.map((voiceId) => (
+                        <option key={voiceId} value={voiceId}>
+                          {formatVoiceLabel(voiceId)}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
 

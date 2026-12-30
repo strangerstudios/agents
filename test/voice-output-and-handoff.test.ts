@@ -31,6 +31,9 @@ const createdBufferSources: Array<{
 let rejectHtmlAudioPlayWith: Error | null = null;
 const createdGainNodes: Array<{ gain: { value: number } }> = [];
 let createdCompressorCount = 0;
+let createdBiquadFilterCount = 0;
+let createdDelayCount = 0;
+let createdMediaElementSourceCount = 0;
 
 class FakeAnalyserNode {
   fftSize = 512;
@@ -84,8 +87,31 @@ class FakeCompressorNode {
   threshold = { value: -24 };
   knee = { value: 30 };
   ratio = { value: 12 };
+  attack = { value: 0.003 };
+  release = { value: 0.25 };
   constructor() {
     createdCompressorCount += 1;
+  }
+  connect() {}
+  disconnect() {}
+}
+
+class FakeBiquadFilterNode {
+  type = "lowpass";
+  frequency = { value: 350 };
+  Q = { value: 1 };
+  gain = { value: 0 };
+  constructor() {
+    createdBiquadFilterCount += 1;
+  }
+  connect() {}
+  disconnect() {}
+}
+
+class FakeDelayNode {
+  delayTime = { value: 0 };
+  constructor() {
+    createdDelayCount += 1;
   }
   connect() {}
   disconnect() {}
@@ -98,10 +124,21 @@ class FakeAudioContext {
   destination = {};
   createAnalyser() { return new FakeAnalyserNode(); }
   createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+  createMediaElementSource() {
+    createdMediaElementSourceCount += 1;
+    return { connect() {}, disconnect() {} };
+  }
   createBufferSource() { return new FakeBufferSource(); }
   createOscillator() { return new FakeOscillator(); }
   createGain() { return new FakeGainNode(); }
   createDynamicsCompressor() { return new FakeCompressorNode(); }
+  createBiquadFilter() { return new FakeBiquadFilterNode(); }
+  createDelay() { return new FakeDelayNode(); }
+  createChannelSplitter() { return { connect() {}, disconnect() {} }; }
+  createBuffer(channels: number, length: number) {
+    const ch = Array.from({ length: channels }, () => new Float32Array(length));
+    return { numberOfChannels: channels, length, getChannelData: (i: number) => ch[i] } as unknown as AudioBuffer;
+  }
   async decodeAudioData() { return { duration: 0.4 } as unknown as AudioBuffer; }
   async resume() { this.state = "running"; }
   async close() { this.state = "closed"; }
@@ -715,6 +752,56 @@ test("Q3 + M2 VoiceOrbDock: single sr-only live region, Alt+Shift+V/M shortcuts,
     assert.ok(dictateOptionValues.includes("Puck"));
     assert.equal(dictateOptionValues.includes("marin"), false, "Dictate voice picker must not list OpenAI Realtime-only voices");
     assert.equal(dictateSelect.value, "", "stale OpenAI voiceOverride must display as Auto in Dictate mode");
+    assert.equal(dictateSelect.querySelector('optgroup[label="Custom Presets"]'), null, "no Custom Presets optgroup when customPresets is empty");
+
+    // Dictate mode with customPresets renders <optgroup label="Custom Presets">, selects preset:<id>, shows label chip,
+    // falls back cleanly if a saved preset disappears, and adds ZERO DSP sliders to Settings
+    const flintBasaltPreset = {
+      id: "flint-basalt",
+      label: "Flint — Basalt",
+      agent: "flint",
+      tts: { provider: "gemini" as const, voice: "Charon" },
+      dsp: { playbackRate: 1.25, preservePitch: true, pitchSemitones: -1 },
+    };
+    await act(async () => {
+      root.render(React.createElement(VoiceOrbDock, {
+        voice: {
+          ...baseVoice,
+          customPresets: [flintBasaltPreset],
+          prefs: { ...baseVoice.prefs, mode: "dictate", voiceOverride: "preset:flint-basalt", speechRate: 1.0, tonePreset: "default", outputVolume: 1.0 },
+        },
+        agentName: "Flint",
+      }));
+    });
+    const presetSelect = container.querySelector('select[aria-label="Voice"]') as HTMLSelectElement | null;
+    assert.ok(presetSelect);
+    const customGroup = presetSelect.querySelector('optgroup[label="Custom Presets"]');
+    assert.ok(customGroup, "Dictate voice picker must render Custom Presets optgroup when presets exist");
+    const customOpts = [...customGroup.querySelectorAll("option")];
+    assert.equal(customOpts.length, 1);
+    assert.equal(customOpts[0].value, "preset:flint-basalt");
+    assert.equal(customOpts[0].textContent, "Flint — Basalt");
+    assert.equal(presetSelect.value, "preset:flint-basalt");
+    assert.ok(container.textContent?.includes("Flint — Basalt"), "active preset chip must show preset label");
+    // Only the existing Volume range slider should exist — zero DSP sliders!
+    const rangeInputs = [...container.querySelectorAll('input[type="range"]')];
+    assert.equal(rangeInputs.length, 1, "Settings popover must have zero DSP sliders (only output volume)");
+    assert.equal(rangeInputs[0].getAttribute("aria-label"), "Output volume");
+
+    // Saved preset that disappeared from config falls back cleanly to Auto in the dropdown
+    await act(async () => {
+      root.render(React.createElement(VoiceOrbDock, {
+        voice: {
+          ...baseVoice,
+          customPresets: [flintBasaltPreset],
+          prefs: { ...baseVoice.prefs, mode: "dictate", voiceOverride: "preset:removed-preset" },
+        },
+        agentName: "Flint",
+      }));
+    });
+    const fallbackSelect = container.querySelector('select[aria-label="Voice"]') as HTMLSelectElement | null;
+    assert.ok(fallbackSelect);
+    assert.equal(fallbackSelect.value, "", "missing custom preset must fall back cleanly to Auto");
   } finally {
     await act(async () => { root.unmount(); });
     container.remove();
@@ -753,4 +840,144 @@ test("M1 watchdog reset restores Ambient Live interrupt VAD from 500ms if output
   // Also verify use-live-voice wires restoreAmbientInterruptVad inside onWatchdogReset.
   const liveHookSrc = readFileSync(join(process.cwd(), "lib/use-live-voice.ts"), "utf-8");
   assert.match(liveHookSrc, /onWatchdogReset:\s*\(\)\s*=>\s*\{[\s\S]*?restoreAmbientInterruptVad\(\);/);
+});
+
+test("Dictate hook: plain built-in voice skips Web Audio DSP completely, while custom preset:<id> loads /api/voice/config and plays through DSP chain", async () => {
+  createdHtmlAudios.length = 0;
+  createdBufferSources.length = 0;
+  createdBiquadFilterCount = 0;
+  createdDelayCount = 0;
+  createdMediaElementSourceCount = 0;
+
+  win.localStorage.setItem(
+    voiceMod.VOICE_PREFS_STORAGE_KEY,
+    JSON.stringify({
+      ...voiceMod.DEFAULT_VOICE_PREFS,
+      mode: "dictate",
+      dictateEngine: "batch",
+      cadence: "manual",
+      responseStyle: "direct",
+      earcons: false,
+      voiceOverride: "Charon",
+      speechRate: 1.0,
+    }),
+  );
+
+  const speakPayloads: Array<Record<string, unknown>> = [];
+  let configFetches = 0;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("/api/voice/config")) {
+      configFetches += 1;
+      return Response.json({
+        provider: "gemini",
+        customPresets: [
+          {
+            id: "flint-basalt",
+            label: "Flint — Basalt",
+            agent: "flint",
+            tts: { provider: "gemini", voice: "Charon" },
+            dsp: {
+              playbackRate: 1.25,
+              preservePitch: true,
+              pitchSemitones: -1,
+              eq: {
+                highpassHz: 320,
+                lowShelf: { frequencyHz: 150, gainDb: -0.5 },
+                presencePeak: { frequencyHz: 2800, q: 1.1, gainDb: -4 },
+                lowpassHz: 12000,
+              },
+              combFilter: { mix: 0.35, delayMs: 8, feedback: 0, wetLowpassHz: 6500 },
+              compressor: { mode: "gentle", thresholdDb: -20, kneeDb: 16, ratio: 2.2, attackMs: 10, releaseMs: 180, makeupDb: 1.8 },
+            },
+          },
+        ],
+      });
+    }
+    if (url.includes("/api/voice/speak")) {
+      speakPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
+        status: 200,
+        headers: { "Content-Type": "audio/wav" },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  let latestVoice: ComposerVoice | null = null;
+  let currentMessages: Array<{ id: string; role: string; parts: Array<{ type: string; text: string }> }> = [];
+  let currentChatActive = false;
+
+  function Harness({ onVoice }: { onVoice: (v: ComposerVoice) => void }) {
+    const voice = useVoiceMode({
+      enabled: true,
+      activeThreadId: "t-dsp",
+      agentId: "flint",
+      agentName: "Flint",
+      messages: currentMessages as never,
+      isChatActive: currentChatActive,
+      onSubmitMessage: () => {},
+    });
+    onVoice(voice);
+    return null;
+  }
+
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container);
+  const rerender = async () => {
+    await act(async () => {
+      root.render(React.createElement(Harness, { onVoice: (v) => { latestVoice = v; } }));
+    });
+  };
+
+  try {
+    await rerender();
+    await act(async () => { await latestVoice!.start(); });
+    await flushTicks();
+    assert.equal(configFetches, 1, "Dictate start must fetch /api/voice/config");
+    assert.equal(latestVoice!.customPresets?.length, 1);
+
+    // 1. Plain built-in voice ("Charon") MUST NOT instantiate any DSP Biquad/Delay/MediaElementSource nodes
+    await act(async () => { latestVoice!.armForReply(); });
+    currentChatActive = true;
+    currentMessages = [{ id: "m-plain", role: "assistant", parts: [{ type: "text", text: "Plain built-in voice." }] }];
+    await rerender();
+    currentChatActive = false;
+    await rerender();
+    await flushTicks();
+
+    assert.equal(speakPayloads.length, 1);
+    assert.equal(speakPayloads[0].voiceOverride, "Charon");
+    assert.equal(createdBiquadFilterCount, 0, "plain built-in voice must bypass DSP completely");
+    assert.equal(createdDelayCount, 0, "plain built-in voice must bypass DSP completely");
+    assert.equal(createdMediaElementSourceCount, 0, "plain built-in voice must bypass DSP completely");
+
+    // 2. Selecting preset:flint-basalt sends voiceOverride: "preset:flint-basalt" and routes through DSP chain
+    await act(async () => { latestVoice!.updatePrefs({ voiceOverride: "preset:flint-basalt" }); });
+    await act(async () => { latestVoice!.armForReply(); });
+    currentChatActive = true;
+    currentMessages = [
+      ...currentMessages,
+      { id: "m-dsp", role: "assistant", parts: [{ type: "text", text: "Basalt voice active." }] },
+    ];
+    await rerender();
+    currentChatActive = false;
+    await rerender();
+    await flushTicks(12);
+
+    assert.equal(speakPayloads.length, 2);
+    assert.equal(speakPayloads[1].voiceOverride, "preset:flint-basalt");
+    assert.ok(createdBiquadFilterCount >= 4, "custom DSP preset must build EQ + comb wet lowpass biquads");
+    assert.ok(createdDelayCount >= 1, "custom DSP preset must build comb/pitch delay nodes");
+    assert.equal(createdMediaElementSourceCount, 1, "custom DSP preset at 1.25x preservePitch must route HTMLAudioElement via MediaElementAudioSourceNode");
+    const lastAudio = createdHtmlAudios[createdHtmlAudios.length - 1];
+    assert.equal(lastAudio.preservesPitch, true);
+    assert.equal(lastAudio.playbackRate, 1.25);
+
+    await act(async () => { latestVoice!.stop(); });
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+  }
 });

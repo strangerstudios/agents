@@ -84,6 +84,8 @@ export const appConfig = {
     voiceTtsFormat: process.env.VOICE_TTS_FORMAT || "",
     voiceTtsLanguage: process.env.VOICE_TTS_LANGUAGE || "",
     voiceTtsAgentVoices: process.env.VOICE_TTS_AGENT_VOICES || "",
+    // Optional path override for declarative custom DSP voice presets (defaults to config/voice-presets.json)
+    voicePresetsPath: process.env.VOICE_PRESETS_PATH || "",
     // Google AI (Gemini models)
     googleAiApiKey: process.env.GOOGLE_AI_API_KEY || "",
     geminiApiKey: process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY || "",

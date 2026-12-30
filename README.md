@@ -59,6 +59,7 @@ STRANGER_AGENTS_VIDEO_AGENTIC_MIN_SECONDS=600
 # VOICE_TTS_VOICE=Aoede
 # VOICE_TTS_BASE_URL=https://generativelanguage.googleapis.com
 # VOICE_TTS_API_KEY=
+# VOICE_PRESETS_PATH=             # optional override for config/voice-presets.json (see docs/voice-mode.md)
 ```
 
 Only one provider key is strictly required to start chatting. See
