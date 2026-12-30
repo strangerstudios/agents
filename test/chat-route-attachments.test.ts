@@ -13,8 +13,10 @@ const tmp = mkdtempSync(join(tmpdir(), "chat-route-attachments-"));
 process.env.DATA_DIR = join(tmp, "data");
 mkdirSync(process.env.DATA_DIR, { recursive: true });
 (process.env as Record<string, string>).NODE_ENV = "test";
-// config/app.ts snapshots provider env at import time.
+// config/app.ts snapshots provider and AutoMem env at import time.
 for (const key of ["OPENAI_API_KEY", "GOOGLE_AI_API_KEY", "OPENAI_COMPATIBLE_BASE_URL", "AUTOHUB_BASE_URL"]) delete process.env[key];
+process.env.AUTOMEM_API_KEY = "";
+process.env.AUTOMEM_ENDPOINT = "";
 process.env.ANTHROPIC_API_KEY = "sk-ant-test";
 mkdirSync(join(tmp, "config"), { recursive: true });
 writeFileSync(join(tmp, "config", "models.json"), JSON.stringify([
@@ -54,8 +56,10 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 }) as typeof fetch;
 
 const db = await import("../lib/db" + ".ts");
+const { getChatModels } = await import("../lib/models" + ".ts");
 const { hashApiKey } = await import("../lib/api-auth" + ".ts");
 const chatRoute = await import("../app/api/chat/route" + ".ts");
+const MODEL = getChatModels().find((m: { provider: string }) => m.provider === "anthropic")!.id;
 
 after(() => {
   globalThis.fetch = realFetch;
@@ -87,14 +91,14 @@ async function send(threadId: string, text: string, attachmentIds: string[] = []
     method: "POST",
     headers: { authorization: `Bearer fg_key${ALEX}`, "content-type": "application/json" },
     body: JSON.stringify({
-      threadId, model: "acme-vision", attachmentIds,
+      threadId, model: MODEL, attachmentIds,
       messages: [{ id: `m${++n}`, role: "user", parts: [{ type: "text", text }] }],
     }),
   }));
   assert.equal(res.status, 200, await res.clone().text());
   await res.text(); // drain the stream so the turn (and its onFinish write-backs) completes
   // The turn finishes in the background after the stream closes; wait for its write-backs.
-  for (let i = 0; i < 50 && db.getThread(threadId)?.model !== "acme-vision"; i++) await new Promise((r) => setTimeout(r, 20));
+  for (let i = 0; i < 50 && db.getThread(threadId)?.model !== MODEL; i++) await new Promise((r) => setTimeout(r, 5));
   const call = requests.find((r) => r.url.startsWith("https://api.anthropic.com/") && r.body.stream);
   assert.ok(call, "the turn reached the model");
   return JSON.stringify(call.body);

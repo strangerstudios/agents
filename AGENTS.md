@@ -30,6 +30,15 @@ These rules apply to any AI agent (Claude Code, Codex, Copilot, Cursor, Antigrav
 - **When the rules bot comments,** fix every item it lists by editing the description or pushing a commit. Don't argue with it in comments.
 - **Security issues** are never filed or fixed in public; report them privately via [`SECURITY.md`](SECURITY.md).
 
+## Testing rules
+
+- **Keep the bar:** tests protect real behavior and security boundaries. Do not weaken assertions, mock away subprocess/jail integration coverage, or skip slow suites like `test/jail-escape.test.ts` to make runs look faster.
+- **Iterate narrow, verify full:** run the relevant domain script (`npm run test:sessions`, `test:orchestrator`, `test:jobs`, `test:voice`, `test:gateway`) or single test file while iterating, then run the full suite (`npm test`, plus `npm run test:gateway` when gateway code changed) once before opening a PR.
+- **No real sleeps or polling over 50ms:** use virtual clocks (`t.mock.timers`), explicit readiness markers, or injectable timeout/grace options (preserving production defaults) instead of wall-clock waits.
+- **No orphaned children or open pipe FDs:** clean up child process trees on exit and redirect background helper stdio so test runners never block waiting for pipe EOF.
+- **No live network, AutoMem, or ambient env leaks:** blank `AUTOMEM_API_KEY` / `AUTOMEM_ENDPOINT` and external provider keys before importing app modules (`config/app.ts` snapshots env at import time), and return non-retryable HTTP statuses (such as `400`) on stubbed fallback endpoints so SDK retry backoff never fires.
+- **Keep SQLite tests fast without touching `lib/db.ts` pragmas:** use `new Database(":memory:")` (with `PRAGMA foreign_keys = ON`) for pure store tests, and wrap bulk seed inserts in `db.transaction(...)`.
+
 ## Shared markdown editing + file trees
 
 The Rich/Code editing UX is ONE implementation: `components/markdown-editor.tsx`

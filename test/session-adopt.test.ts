@@ -15,6 +15,7 @@ process.env.CLAUDE_PROJECTS_DIR = join(tmp, "claude-projects");
 process.env.HERDR_BIN = fileURLToPath(new URL("./fixtures/fake-herdr.mjs", import.meta.url));
 // These tests rewrite the fake herdr's state between calls and expect the next snapshot to see it.
 process.env.HERDR_SNAPSHOT_CACHE_MS = "0";
+process.env.HERDR_START_SETTLE_MS = "0";
 process.env.FAKE_HERDR_STATE = join(tmp, "herdr.json");
 process.env.FAKE_HERDR_LOG = join(tmp, "herdr.log");
 register("../scripts/test-ts-loader.mjs", import.meta.url);

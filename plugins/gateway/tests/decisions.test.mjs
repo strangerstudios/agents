@@ -124,13 +124,25 @@ test("resolveModelPolicy hands the policy's classifier_guidance to the classifie
 });
 
 test("a failing Decisions classifier falls back instead of breaking the turn", async () => {
-  const fake = async () => new Response("upstream down", { status: 502 });
+  const seen = [];
+  const fake = async (url) => {
+    const href = String(url);
+    seen.push(href);
+    // Keep 502 on Decisions; return non-retryable 400 on the fallback LLM provider to avoid SDK retry backoff.
+    if (href.includes("/decisions")) return new Response("upstream down", { status: 502 });
+    return new Response(JSON.stringify({ error: { message: "classifier unavailable" } }), {
+      status: 400,
+      headers: { "content-type": "application/json" },
+    });
+  };
   const savedError = console.error;
   console.error = () => {};
   try {
     const decision = await withFetch(fake, () => resolveModelPolicy({ policy: DECISIONS_POLICY, text: "thanks, sounds good!" }));
-    assert.ok(["base", "mid", "top"].includes(decision.tier));
-    assert.notEqual(decision.method, "decisions");
+    assert.ok(seen.some((u) => u.includes("/decisions")), "tried the Decisions endpoint first");
+    assert.equal(decision.method, "regex");
+    assert.equal(decision.tier, "base");
+    assert.equal(decision.modelId, "model-base");
   } finally {
     console.error = savedError;
   }

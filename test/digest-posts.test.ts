@@ -688,13 +688,17 @@ test("agy: model ids run the CLI with the prompt on stdin and return the result"
 
   const dir = mkdtempSync(join(tmpdir(), "agy-fake-"));
   const bin = join(dir, "agy");
+  const readyFile = join(dir, "hang-ready");
+  const sigtermFile = join(dir, "hang-sigterm");
   // Fake agy: echoes model, event, prompt, and whether a secret leaked; modes via the model arg.
   writeFileSync(
     bin,
     `#!/usr/bin/env node
+const fs = require("node:fs");
 const model = process.argv[3];
 if (model === "HANG") {
-  process.on("SIGTERM", () => {});
+  process.on("SIGTERM", () => { fs.writeFileSync(${JSON.stringify(sigtermFile)}, "ignored"); });
+  fs.writeFileSync(${JSON.stringify(readyFile)}, String(process.pid));
   setInterval(() => {}, 1000);
 } else if (model === "CRASH") {
   console.error("boom: not logged in");
@@ -720,6 +724,13 @@ process.stdin.on("end", () => {
 `,
     { mode: 0o755 },
   );
+  const waitForFile = async (path: string, timeoutMs = 5_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!existsSync(path)) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
   process.env.FAKE_API_KEY = "leak";
   try {
     assert.equal(
@@ -728,10 +739,21 @@ process.stdin.on("end", () => {
     );
     await assert.rejects(agy.generateWithAgy("x", "FAIL", { bin }), /agy FAIL failed: quota/);
     await assert.rejects(agy.generateWithAgy("x", "CRASH", { bin }), /agy CRASH failed: boom: not logged in/);
-    await assert.rejects(agy.generateWithAgy("x", "HANG", { bin, timeoutMs: 200 }), /agy HANG timed out after 200ms/);
+    await assert.rejects(
+      agy.generateWithAgy("x", "HANG", { bin, timeoutMs: 200, killGraceMs: 50 }),
+      /agy HANG timed out after 200ms/,
+    );
+    rmSync(readyFile, { force: true });
+    rmSync(sigtermFile, { force: true });
     const ctl = new AbortController();
-    setTimeout(() => ctl.abort(), 100);
-    await assert.rejects(agy.generateWithAgy("x", "HANG", { bin, signal: ctl.signal }), /agy HANG aborted/);
+    const pendingAbort = agy.generateWithAgy("x", "HANG", { bin, killGraceMs: 50, signal: ctl.signal });
+    // Wait until the child has installed its SIGTERM handler so escalation to SIGKILL is genuinely exercised.
+    await waitForFile(readyFile);
+    const childPid = Number(readFileSync(readyFile, "utf8").trim());
+    ctl.abort();
+    await assert.rejects(pendingAbort, /agy HANG aborted/);
+    assert.equal(readFileSync(sigtermFile, "utf8"), "ignored");
+    assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" });
     await assert.rejects(
       agy.generateWithAgy("x".repeat(agy.AGY_MAX_INPUT_BYTES), "m", { bin }),
       /bytes \(max 150000\)/,

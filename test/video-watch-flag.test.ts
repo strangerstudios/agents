@@ -12,6 +12,9 @@ process.env.DATA_DIR = dataDir;
 delete process.env.STRANGER_AGENTS_FEATURES;
 delete process.env.STRANGER_AGENTS_VIDEO_CHAT_WATCHES_PER_HOUR;
 process.env.GEMINI_API_KEY = "test-key";
+// config/app.ts snapshots AutoMem env at import time; keep tests off any local AutoMem server.
+process.env.AUTOMEM_API_KEY = "";
+process.env.AUTOMEM_ENDPOINT = "";
 register("../scripts/test-ts-loader.mjs", import.meta.url);
 
 // Bundled plugins load through require(), which the test loader doesn't provide; register feeds by hand.

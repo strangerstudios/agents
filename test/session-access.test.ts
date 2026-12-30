@@ -17,6 +17,7 @@ process.env.CLAUDE_PROJECTS_DIR = join(tmp, "claude-default");
 process.env.HERDR_BIN = fileURLToPath(new URL("./fixtures/fake-herdr.mjs", import.meta.url));
 // These tests rewrite the fake herdr's state between calls and expect the next snapshot to see it.
 process.env.HERDR_SNAPSHOT_CACHE_MS = "0";
+process.env.HERDR_START_SETTLE_MS = "0";
 process.env.FAKE_HERDR_BY_SOCKET = "1";
 process.env.STRANGER_AGENTS_FEATURES = "sessions";
 process.env.STRANGER_AGENTS_SESSIONS_ALLOW_EMAIL_ONLY = "1";
