@@ -1028,6 +1028,8 @@ export function matchVoiceOutputCommand(
 }
 
 export const AMBIENT_FOLLOW_UP_WINDOW_MS = 20_000;
+/** Max trailing silence before committing a clip in Ambient wake watch while speaking, so stop/wake interrupts promptly. */
+export const AMBIENT_SPEAKING_WATCH_MAX_SILENCE_MS = 650;
 
 const AMBIENT_STOPWORD_NAMES = new Set([
   "the", "and", "for", "are", "but", "not", "you", "all", "can", "her", "was", "one",
@@ -1039,9 +1041,18 @@ const AMBIENT_STOPWORD_NAMES = new Set([
 ]);
 
 const WAKE_WORD_ALIASES: Record<string, ReadonlyArray<string>> = {
-  flint: ["flynt"],
+  flint: ["flynt", "flynn", "flinn", "flints"],
   roxie: ["roxy"],
 };
+
+// Borderline STT homophones / possessive forms that only wake when preceded by an explicit greeting (hey/okay/ok/yo).
+const GREETING_WAKE_WORD_ALIASES: Record<string, ReadonlyArray<string>> = {
+  flint: ["clint", "flin", "flyn", "flint's", "flint\u2019s"],
+};
+
+function escapeWakeRegex(token: string): string {
+  return token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 function extractAmbientWakeToken(agentName?: string): string {
   const first = String(agentName || "").trim().toLowerCase().split(/\s+/)[0] || "";
@@ -1144,9 +1155,67 @@ export function isLikelyTtsEcho(transcript: string, recentTtsTexts: readonly str
   return shared / content.length >= minOverlap;
 }
 
+/** True when any recent TTS text already mentions the active wake phrase (or one of its aliases). */
+export function hasWakePhraseInTexts(texts: readonly string[], wakePhrase?: string): boolean {
+  const words = normalizeCustomWakeWords(wakePhrase);
+  if (!words || texts.length === 0) return false;
+  if (words.length === 1) {
+    const canonical = words[0].toLowerCase();
+    const tokenSet = new Set([
+      canonical,
+      ...(WAKE_WORD_ALIASES[canonical] ?? []),
+      ...(GREETING_WAKE_WORD_ALIASES[canonical] ?? []),
+    ]);
+    for (const text of texts) {
+      for (const token of ttsEchoTokens(text)) {
+        if (tokenSet.has(token)) return true;
+      }
+    }
+    return false;
+  }
+  const phrase = words.map((w) => w.toLowerCase()).join(" ");
+  for (const text of texts) {
+    const joined = ttsEchoTokens(text).join(" ");
+    if (
+      joined === phrase ||
+      joined.startsWith(`${phrase} `) ||
+      joined.endsWith(` ${phrase}`) ||
+      joined.includes(` ${phrase} `)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE = /^[\s.,!?;:'"“”‘’()[\]-]+|[\s.,!?;:'"“”‘’()[\]-]+$/g;
+const AMBIENT_SPEECH_STOP_RE =
+  /^(?:(?:hey|ok|okay|please)(?:[\s,!?:;]+))?(?:stop(?:\s+(?:talking|reading|speaking))?|be\s+quiet|quiet|shut\s+up|hush|cancel\s+speech)(?:[\s,!?:;]+please)?$/i;
+
 /**
- * Match a single-word wake name (with optional leading greeting + small alias map) or a
- * 2-to-3-word custom wake phrase ONLY at the start of an utterance or start of a sentence.
+ * True when an utterance is a short, unambiguous speech-stop command ("stop", "stop talking",
+ * "be quiet", "okay stop", etc.). Anchored at both ends so longer background sentences never match.
+ */
+export function matchAmbientSpeechStop(text: string): boolean {
+  const clean = String(text || "")
+    .replace(AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return false;
+  return AMBIENT_SPEECH_STOP_RE.test(clean);
+}
+
+const WAKE_SENTENCE_BOUNDARY = `(?:^|[.!?]+["')\\]]*\\s+)["'(\\[\\s]*`;
+const WAKE_CLAUSE_BOUNDARY = `(?:[,;]+["')\\]]*\\s+|[\\u2014\\u2013]+["')\\]]*\\s*|\\s+-\\s+)["'(\\[\\s]*`;
+const WAKE_GREETING_SEP = `(?:[,!?:;.\\u2014\\u2013\\-]*\\s+|[,!?:;\\u2014\\u2013]+\\s*)`;
+const WAKE_SENTENCE_GREETINGS = `(?:hey|hi|yo|okay|ok|hello|alright|all\\s+right|um|uh)`;
+const WAKE_EXPLICIT_GREETINGS = `(?:hey|okay|ok|yo)`;
+const WAKE_TRAILING_BOUNDARY = `(?=$|[\\s,!?:;.\\u2014\\u2013)\\]"]|-(?:\\s|$))(?:[\\s,!?:;.\\u2014\\u2013)\\]"]+|-(?:\\s+|$))*`;
+
+/**
+ * Match a single-word wake name (bare or greeted at sentence start, or explicitly greeted after a
+ * clause boundary such as `,`, `;`, `—`, `–`, or ` - `) or a 2-to-3-word custom wake phrase at
+ * sentence start.
  */
 export function matchWakeWord(text: string, wakePhrase?: string): WakeWordMatch {
   const raw = String(text || "").trim();
@@ -1159,22 +1228,30 @@ export function matchWakeWord(text: string, wakePhrase?: string): WakeWordMatch 
     return { matched: false, bareWake: false, strippedText: "" };
   }
 
-  let corePattern: string;
+  let wakeRe: RegExp;
   if (words.length === 1) {
     const canonical = words[0].toLowerCase();
-    const candidates = [canonical, ...(WAKE_WORD_ALIASES[canonical] ?? [])];
-    const namesPattern = candidates.join("|");
-    corePattern = `(?:(?:hey|hi|yo|okay|ok|hello|alright|all\\s+right|um|uh)(?:[,!?:;.\\u2014\\u2013\\-]*\\s+|[,!?:;\\u2014\\u2013]+\\s*))?(?:${namesPattern})`;
+    const primaryCandidates = [canonical, ...(WAKE_WORD_ALIASES[canonical] ?? [])]
+      .sort((a, b) => b.length - a.length)
+      .map(escapeWakeRegex);
+    const allGreetingCandidates = [
+      canonical,
+      ...(WAKE_WORD_ALIASES[canonical] ?? []),
+      ...(GREETING_WAKE_WORD_ALIASES[canonical] ?? []),
+    ]
+      .sort((a, b) => b.length - a.length)
+      .map(escapeWakeRegex);
+    const primaryPattern = primaryCandidates.join("|");
+    const allGreetingPattern = allGreetingCandidates.join("|");
+    const sentenceStartMatch = `${WAKE_SENTENCE_BOUNDARY}(?:${WAKE_SENTENCE_GREETINGS}${WAKE_GREETING_SEP})?(?:${primaryPattern})`;
+    const explicitGreetingMatch = `(?:${WAKE_SENTENCE_BOUNDARY}|${WAKE_CLAUSE_BOUNDARY})${WAKE_EXPLICIT_GREETINGS}${WAKE_GREETING_SEP}(?:${allGreetingPattern})`;
+    wakeRe = new RegExp(`(?:(?:${sentenceStartMatch})|(?:${explicitGreetingMatch}))${WAKE_TRAILING_BOUNDARY}`, "i");
   } else {
-    corePattern = words
-      .map((w) => w.toLowerCase())
+    const corePattern = words
+      .map((w) => escapeWakeRegex(w.toLowerCase()))
       .join("(?:[,!?:;\\u2014\\u2013\\-]*\\s+|[,!?:;\\u2014\\u2013]+\\s*)");
+    wakeRe = new RegExp(`${WAKE_SENTENCE_BOUNDARY}${corePattern}${WAKE_TRAILING_BOUNDARY}`, "i");
   }
-
-  const wakeRe = new RegExp(
-    `(?:^|[.!?]+["')\\]]*\\s+)["'(\\[\\s]*${corePattern}(?=$|[\\s,!?:;.\\u2014\\u2013)\\]"]|-(?:\\s|$))(?:[\\s,!?:;.\\u2014\\u2013)\\]"]+|-(?:\\s+|$))*`,
-    "i",
-  );
 
   const match = wakeRe.exec(raw);
   if (!match) {

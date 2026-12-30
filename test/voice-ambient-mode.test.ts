@@ -1760,7 +1760,9 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
         throw new DOMException("Aborted", "AbortError");
       }
       if (transcribeBehavior === "echo") {
-        return Response.json({ text: typeof sentPrompt === "string" ? sentPrompt : "Possible name mentioned: Flint." });
+        return Response.json({
+          text: typeof sentPrompt === "string" ? sentPrompt : "Speaker may address Flint (Hey Flint) or say stop.",
+        });
       }
       if (transcribeBehavior === "wake") {
         return Response.json({ text: "Jarvis check the logs" });
@@ -1813,7 +1815,7 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
     await flushTicks(6);
     assert.equal(
       capturedPrompts[0],
-      "Possible name mentioned: Flint.",
+      "Speaker may address Flint (Hey Flint) or say stop.",
       "Ambient Live Standby must pass context sentence prompt to /api/transcribe",
     );
 
@@ -1874,7 +1876,7 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
     await flushTicks(6);
     assert.equal(
       capturedPrompts[idxDictateEcho],
-      "Possible name mentioned: Jarvis.",
+      "Speaker may address Jarvis (Hey Jarvis) or say stop.",
       "Ambient Dictate standby must pass custom wakePhrase context prompt",
     );
     assert.equal(submitted.length, 0, "Ambient Dictate verbatim prompt echo must NOT submit or wake");
@@ -1897,7 +1899,7 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
     fakeMicByteValue = 128;
     await act(async () => { latestVoice.pauseRamble(); });
     await flushTicks(6);
-    assert.equal(capturedPrompts[idxLatchFirst], "Possible name mentioned: Jarvis.");
+    assert.equal(capturedPrompts[idxLatchFirst], "Speaker may address Jarvis (Hey Jarvis) or say stop.");
     assert.equal(latestVoice.draftText, "check the logs", "chunk 1 should latch Ambient Dictate turn");
 
     transcribeBehavior = "ok";
@@ -2617,6 +2619,443 @@ test("Ambient wake watch on the AudioWorklet path: a steer's commit keeps the ne
     assert.deepEqual(submitted.slice(-2), ["pause the deploy", "and page the on-call"], "steer B survives with its wake word");
   } finally {
     mock.restore();
+    fakeMicByteValue = 128;
+    win.localStorage.clear();
+    await act(async () => { latestVoice?.stop(); root.unmount(); });
+    container.remove();
+    resetClock();
+  }
+});
+
+// ─── Wake-word phonetic reliability, clause-boundary greetings, and speech-stop matcher ───
+
+test("Ambient wake-word reliability: expanded aliases, greeting-gated homophones, clause-boundary greetings, and matchAmbientSpeechStop", () => {
+  // High-confidence phonetic aliases for Flint match at sentence start (with or without greeting)
+  for (const phrase of [
+    "Flynn, check the build",
+    "Flinn, check the build",
+    "Flynt, check the build",
+    "Flints, check the build",
+    "Hey Flynn, check the build",
+    "Okay Flinn, check the build",
+  ]) {
+    assert.deepEqual(
+      voice.matchWakeWord(phrase, "Flint"),
+      { matched: true, bareWake: false, strippedText: "check the build" },
+      `expected alias match for: ${phrase}`,
+    );
+  }
+
+  // Greeting-gated aliases match ONLY when preceded by an explicit greeting (hey, okay, ok, yo)
+  assert.deepEqual(voice.matchWakeWord("Hey Clint, check the build", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "check the build",
+  });
+  assert.deepEqual(voice.matchWakeWord("Okay Flin, what's up?", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "what's up?",
+  });
+  assert.deepEqual(voice.matchWakeWord("Yo Flyn!", "Flint"), {
+    matched: true,
+    bareWake: true,
+    strippedText: "",
+  });
+  assert.deepEqual(voice.matchWakeWord("Hey Flint's, check the build", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "check the build",
+  });
+  assert.deepEqual(voice.matchWakeWord("Okay Flint\u2019s", "Flint"), {
+    matched: true,
+    bareWake: true,
+    strippedText: "",
+  });
+
+  // Bare greeting-gated homophones and third-person possessives MUST NEVER false-trigger
+  for (const nonMatch of [
+    "Clint, check the build",
+    "Um Clint, check the build",
+    "Flin, do this",
+    "Flyn, do this",
+    "Flint's plan is solid",
+    "Well, Clint is coming",
+  ]) {
+    assert.deepEqual(
+      voice.matchWakeWord(nonMatch, "Flint"),
+      { matched: false, bareWake: false, strippedText: "" },
+      `expected non-match for: ${nonMatch}`,
+    );
+  }
+
+  // Comma / semicolon / dash-preceded explicit greeting wakes match and strip everything through the wake phrase
+  assert.deepEqual(voice.matchWakeWord("yeah sure, hey Flint, check the build", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "check the build",
+  });
+  assert.deepEqual(voice.matchWakeWord("...yeah I see it, hey Flint, check that", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "check that",
+  });
+  assert.deepEqual(voice.matchWakeWord("hold on — okay Flint, stop that", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "stop that",
+  });
+  assert.deepEqual(voice.matchWakeWord("wait - yo Flint, status?", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "status?",
+  });
+  assert.deepEqual(voice.matchWakeWord("yeah sure; hey Clint, check logs", "Flint"), {
+    matched: true,
+    bareWake: false,
+    strippedText: "check logs",
+  });
+  assert.deepEqual(voice.matchWakeWord("hold on, hey Flint!", "Flint"), {
+    matched: true,
+    bareWake: true,
+    strippedText: "",
+  });
+
+  // Bare mid-sentence / comma-preceded non-greeted chatter and So/Oh guards MUST NEVER false-trigger
+  for (const nonMatch of [
+    "grab some flint and tinder",
+    "well, flint and tinder",
+    "well, Flint was right",
+    "I think, um, Flint was right",
+    "So Flint was saying",
+    "Oh Flint is so slow",
+    "I said hey Flint earlier",
+  ]) {
+    assert.deepEqual(
+      voice.matchWakeWord(nonMatch, "Flint"),
+      { matched: false, bareWake: false, strippedText: "" },
+      `expected non-match for: ${nonMatch}`,
+    );
+  }
+
+  // matchAmbientSpeechStop: short unambiguous stop commands match
+  for (const stopPhrase of [
+    "stop",
+    "Stop.",
+    "STOP!",
+    "stop talking",
+    "stop reading",
+    "stop speaking",
+    "be quiet",
+    "quiet",
+    "shut up",
+    "hush",
+    "okay stop",
+    "ok stop",
+    "hey stop",
+    "please stop",
+    "stop, please",
+    "cancel speech",
+    "okay, stop talking!",
+  ]) {
+    assert.equal(voice.matchAmbientSpeechStop(stopPhrase), true, `expected stop match for: ${stopPhrase}`);
+  }
+
+  // matchAmbientSpeechStop: WoW chatter & longer sentences MUST NOT match
+  for (const chatter of [
+    "",
+    "stop pulling mobs",
+    "don't stop now",
+    "I stopped by the inn",
+    "I can't stop laughing",
+    "stop the deploy",
+    "quiet down everyone",
+    "be quiet over there",
+    "hey stop pulling",
+  ]) {
+    assert.equal(voice.matchAmbientSpeechStop(chatter), false, `expected non-stop for: ${chatter}`);
+  }
+
+  // hasWakePhraseInTexts detects agent name or alias in recent TTS without false positives
+  assert.equal(voice.hasWakePhraseInTexts(["Flint, redis restarted cleanly."], "Flint"), true);
+  assert.equal(voice.hasWakePhraseInTexts(["The deploy finished and staging is green."], "Flint"), false);
+  assert.equal(voice.hasWakePhraseInTexts(["Hey Buddy, the build is green."], "Hey Buddy"), true);
+  assert.equal(voice.hasWakePhraseInTexts(["The build is green."], "Hey Buddy"), false);
+});
+
+// ─── Voice interrupt while speaking in Ambient Dictate mode ───
+
+test("Ambient Dictate voice interrupt while speaking: bare stop, wake+stop, bare wake follow-up, wake+command, TTS bleed wake, non-speaking guard, and 650ms speaking cap", async (t) => {
+  const resetClock = enableVoiceClock(t);
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "dictate",
+    ambientMode: true,
+    cadence: "thoughtful",
+    earcons: true,
+    responseStyle: "direct",
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+  autoFinishPlayback = false;
+  activePlaybacks = [];
+  earconStartCount = 0;
+
+  const submitted: string[] = [];
+  const spoken: string[] = [];
+  const capturedPrompts: Array<FormDataEntryValue | null> = [];
+  const transcribeQueue: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/transcribe")) {
+      const form = init?.body as FormData;
+      capturedPrompts.push(form?.get("prompt") ?? null);
+      return Response.json({ text: transcribeQueue.shift() ?? "" });
+    }
+    if (url.endsWith("/api/voice/speak")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+      if (body.text) spoken.push(body.text);
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  const render = async (opts: { isChatActive?: boolean; assistantMessages?: VoiceAssistantMessage[] } = {}) => {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        isWorkspaceSession: true,
+        isChatActive: opts.isChatActive ?? false,
+        assistantMessages: opts.assistantMessages ?? [],
+        ambientFollowUpMs: 2_000,
+        ttsEchoWindowMs: 3_000,
+        onSubmitMessage: (text) => { submitted.push(text); },
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+  };
+
+  // Speak for 420ms then pause `silenceMs` (default 800ms — well under Thoughtful's 3500ms, proving the 650ms speaking cap!)
+  const speak = async (silenceMs = 800) => {
+    fakeMicByteValue = 215;
+    await advanceClock(t, act, 420);
+    fakeMicByteValue = 128;
+    await advanceClock(t, act, silenceMs);
+    await flushTicks(6);
+  };
+
+  // Helper to get into state === "speaking" on a completed reply (isChatActive === false) or streaming reply (isChatActive === true)
+  const startSpeakingTurn = async (
+    userPrompt: string,
+    replyId: string,
+    replyText: string,
+    existing: VoiceAssistantMessage[],
+    stillStreaming: boolean,
+  ) => {
+    transcribeQueue.push(userPrompt);
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    await render({ isChatActive: true, assistantMessages: existing });
+    await render({
+      isChatActive: stillStreaming,
+      assistantMessages: [...existing, { id: replyId, text: replyText }],
+    });
+    await flushTicks(8);
+    assert.equal(latestVoice.state, "speaking", `expected speaking state for ${replyId}`);
+    assert.ok(activePlaybacks.length > 0, `expected active TTS playback for ${replyId}`);
+  };
+
+  try {
+    const msgs: VoiceAssistantMessage[] = [];
+    await render({ isChatActive: false, assistantMessages: msgs });
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+
+    // 0. Bare "stop" while idle / standby (listening) is ignored (does NOT trigger speech_stopped or submit)
+    transcribeQueue.push("stop");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.equal(submitted.length, 0);
+    assert.equal(latestVoice.debugBus.getSnapshot().events.some((e) => e.code === "speech_stopped"), false);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // 1. Bare "stop" while speaking (finished reply, Thoughtful 3500ms cadence):
+    // commits promptly under the 650ms speaking cap, cancels TTS, plays stopped earcon,
+    // shows "Stopped reading", emits speech_stopped, does NOT submit, does NOT open follow-up window!
+    await startSpeakingTurn("Hey Flint, summarize the raid logs", "m1", "Here is the long raid summary from last night.", msgs, false);
+    msgs.push({ id: "m1", text: "Here is the long raid summary from last night." });
+    const pb1 = activePlaybacks.at(-1)!;
+    const earconsBeforeStop = earconStartCount;
+    const promptsBeforeStop = capturedPrompts.length;
+    transcribeQueue.push("stop");
+    // Only 800ms of silence under Thoughtful (3500ms) cadence — proves the 650ms speaking-state silence cap!
+    await speak(800);
+    assert.equal(
+      capturedPrompts[promptsBeforeStop],
+      "Speaker may address Flint (Hey Flint) or say stop.",
+      "ambientWakeWatch must pass wake transcribe prompt",
+    );
+    assert.equal(pb1.stopped, true, "bare 'stop' while speaking must cancel active TTS");
+    assert.ok(earconStartCount > earconsBeforeStop, "bare 'stop' must play stopped earcon");
+    assert.equal(latestVoice.voiceToast, "Stopped reading");
+    assert.equal(latestVoice.state, "listening");
+    assert.equal(latestVoice.ambientStandby, true, "bare 'stop' must NOT open follow-up window");
+    assert.equal(latestVoice.ambientFollowUpRemainingSec, 0);
+    assert.deepEqual(submitted, ["summarize the raid logs"], "bare 'stop' must NOT submit to chat");
+    assert.equal(
+      latestVoice.debugBus.getSnapshot().events.filter((e) => e.code === "speech_stopped").length,
+      1,
+      "bare 'stop' must emit speech_stopped verdict",
+    );
+
+    // 2. Bare "stop" while speaking AND reply is still streaming (isChatActive === true):
+    // cancels active TTS AND suppresses further TTS chunks for the rest of that streaming turn!
+    await startSpeakingTurn(
+      "Hey Flint, explain the auth flow",
+      "m2",
+      "First paragraph of the auth explanation. Working on the next part",
+      msgs,
+      true,
+    );
+    const pb2 = activePlaybacks.at(-1)!;
+    const spokenCountBeforeStreamStop = spoken.length;
+    transcribeQueue.push("stop talking");
+    await speak(800);
+    assert.equal(pb2.stopped, true, "bare 'stop talking' while streaming must stop active TTS");
+    assert.equal(latestVoice.state, "thinking", "while still streaming, stopping speech returns to silent thinking");
+    // More sentences stream in on the SAME turn and then the turn finishes — NONE should be spoken!
+    await render({
+      isChatActive: true,
+      assistantMessages: [...msgs, { id: "m2", text: "First paragraph of the auth explanation. Working on the next part. Second paragraph arrives now. Still going" }],
+    });
+    await flushTicks(6);
+    await render({
+      isChatActive: false,
+      assistantMessages: [...msgs, { id: "m2", text: "First paragraph of the auth explanation. Working on the next part. Second paragraph arrives now. All done." }],
+    });
+    await flushTicks(6);
+    msgs.push({ id: "m2", text: "First paragraph of the auth explanation. Working on the next part. Second paragraph arrives now. All done." });
+    assert.equal(spoken.length, spokenCountBeforeStreamStop, "remaining streamed chunks must stay suppressed after 'stop'");
+    assert.equal(latestVoice.state, "listening", "returns cleanly to Ambient standby once suppressed turn ends");
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // 3. Bare "stop" while thinking (NOT speaking) is ignored!
+    transcribeQueue.push("Hey Flint, check staging");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    await render({ isChatActive: true, assistantMessages: msgs });
+    await flushTicks(2);
+    assert.equal(latestVoice.state, "thinking");
+    const stopEventsBeforeThinking = latestVoice.debugBus.getSnapshot().events.filter((e) => e.code === "speech_stopped").length;
+    transcribeQueue.push("stop");
+    await speak(3700);
+    assert.equal(
+      latestVoice.debugBus.getSnapshot().events.filter((e) => e.code === "speech_stopped").length,
+      stopEventsBeforeThinking,
+      "bare 'stop' while thinking must NOT fire speech_stopped",
+    );
+    assert.equal(latestVoice.state, "thinking");
+
+    // 4. Wake + pure stop ("Hey Flint, stop") while speaking:
+    // cancels TTS, does NOT submit "stop" to chat, returns cleanly to standby.
+    await render({
+      isChatActive: false,
+      assistantMessages: [...msgs, { id: "m3", text: "Staging has three containers running smoothly." }],
+    });
+    await flushTicks(8);
+    msgs.push({ id: "m3", text: "Staging has three containers running smoothly." });
+    assert.equal(latestVoice.state, "speaking");
+    const pb3 = activePlaybacks.at(-1)!;
+    const submittedBeforeWakeStop = submitted.length;
+    transcribeQueue.push("Hey Flint, stop");
+    await speak(800);
+    assert.equal(pb3.stopped, true, "'Hey Flint, stop' while speaking must cancel TTS");
+    assert.equal(submitted.length, submittedBeforeWakeStop, "'Hey Flint, stop' must NOT submit 'stop' as a chat turn");
+    assert.equal(latestVoice.state, "listening");
+    assert.equal(latestVoice.ambientStandby, true, "'Hey Flint, stop' must return to Ambient standby");
+
+    // 5. Bare wake ("Hey Flint") while speaking (!isChatActive):
+    // cancels TTS immediately, transitions to listening, opens follow-up window that SURVIVES beginListening(),
+    // and next utterance submits cleanly without repeating "Hey Flint"!
+    await startSpeakingTurn("Hey Flint, read the changelog", "m4", "Version three adds several voice improvements.", msgs, false);
+    msgs.push({ id: "m4", text: "Version three adds several voice improvements." });
+    const pb4 = activePlaybacks.at(-1)!;
+    const submittedBeforeBareWake = submitted.length;
+    transcribeQueue.push("Hey Flint");
+    await speak(800);
+    assert.equal(pb4.stopped, true, "bare 'Hey Flint' while speaking must cancel TTS immediately");
+    assert.equal(submitted.length, submittedBeforeBareWake, "bare 'Hey Flint' must NOT submit to chat");
+    assert.equal(latestVoice.state, "listening");
+    assert.equal(latestVoice.ambientStandby, false, "bare 'Hey Flint' while speaking must open follow-up window");
+    assert.ok(latestVoice.ambientFollowUpRemainingSec > 0, "follow-up window must survive beginListening()");
+
+    // Next utterance inside that follow-up window submits WITHOUT repeating "Hey Flint"!
+    transcribeQueue.push("check the staging logs instead");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.equal(submitted.at(-1), "check the staging logs instead");
+
+    // 6. Bare wake ("Hey Flint") while speaking AND still streaming (isChatActive === true):
+    // cancels TTS, suppresses remaining narration, and opens ambientWakeWatchFollowUpUntilRef so next steer lands!
+    await render({ isChatActive: true, assistantMessages: msgs });
+    await render({
+      isChatActive: true,
+      assistantMessages: [...msgs, { id: "m5", text: "Scanning staging logs right now. Checking errors next" }],
+    });
+    await flushTicks(8);
+    assert.equal(latestVoice.state, "speaking");
+    const pb5 = activePlaybacks.at(-1)!;
+    transcribeQueue.push("Hey Flint");
+    await speak(800);
+    assert.equal(pb5.stopped, true, "bare 'Hey Flint' while streaming+speaking must cancel TTS");
+    assert.equal(latestVoice.state, "thinking");
+    // Speak follow-up command without wake word while still thinking -> lands via ambientWakeWatchFollowUpUntilRef!
+    transcribeQueue.push("only show errors from today");
+    await speak(3700);
+    assert.equal(submitted.at(-1), "only show errors from today");
+
+    // 7. Wake + command ("Hey Flint, check X") while speaking (!isChatActive, reply finished streaming):
+    // cancels old TTS immediately, submits "check X" as a fresh turn, and arms TTS so the NEW reply speaks aloud!
+    await render({
+      isChatActive: false,
+      assistantMessages: [...msgs, { id: "m5", text: "Scanning staging logs right now. Checking errors next." }, { id: "m6", text: "There are zero errors from today." }],
+    });
+    await flushTicks(8);
+    msgs.push({ id: "m5", text: "Scanning staging logs right now. Checking errors next." }, { id: "m6", text: "There are zero errors from today." });
+    assert.equal(latestVoice.state, "speaking");
+    const pb6 = activePlaybacks.at(-1)!;
+    transcribeQueue.push("Hey Flint, check the database");
+    await speak(800);
+    assert.equal(pb6.stopped, true, "'Hey Flint, check the database' while speaking must cancel old TTS immediately");
+    assert.equal(submitted.at(-1), "check the database");
+    assert.equal(latestVoice.state, "thinking");
+    // New turn's reply streams in and MUST be spoken aloud!
+    const spokenBeforeNewReply = spoken.length;
+    await render({ isChatActive: true, assistantMessages: msgs });
+    await render({
+      isChatActive: false,
+      assistantMessages: [...msgs, { id: "m7", text: "Database connections are healthy." }],
+    });
+    await flushTicks(8);
+    msgs.push({ id: "m7", text: "Database connections are healthy." });
+    assert.equal(spoken.length, spokenBeforeNewReply + 1, "new turn reply after speaking interrupt must be spoken aloud");
+    assert.equal(spoken.at(-1), "Database connections are healthy.");
+    assert.equal(latestVoice.state, "speaking");
+
+    // 8. TTS bleed + explicit user wake (wake phrase NOT in recentTts) must NOT be discarded by isLikelyTtsEcho!
+    const pb7 = activePlaybacks.at(-1)!;
+    transcribeQueue.push("Database connections are healthy, hey Flint, restart worker");
+    await speak(800);
+    assert.equal(pb7.stopped, true, "explicit user wake over TTS bleed must stop playback");
+    assert.equal(submitted.at(-1), "restart worker", "explicit user wake over TTS bleed must not be dropped as TTS echo");
+  } finally {
+    autoFinishPlayback = true;
     fakeMicByteValue = 128;
     win.localStorage.clear();
     await act(async () => { latestVoice?.stop(); root.unmount(); });

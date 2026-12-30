@@ -29,30 +29,54 @@ export function sanitizeTranscribePrompt(raw?: unknown): string | undefined {
   return capped.length > 0 ? capped : undefined;
 }
 
+const WAKE_GREETING_PREFIX_RE = /^(?:hey|hi|yo|okay|ok)\b/i;
+
 /**
- * Build a non-wake-matching STT vocabulary hint sentence for Ambient standby wake checks.
- * Uses a colon prefix so a verbatim STT echo does not match start-of-sentence wake rules.
+ * Build a non-wake-matching STT vocabulary hint sentence for Ambient standby and mid-turn wake checks.
+ * Includes the wake name, greeted form, and "stop" while keeping them mid-sentence so verbatim echoes
+ * do not trigger start-of-sentence or clause-boundary wake rules.
  */
 export function buildWakeTranscribePrompt(wakePhrase?: string | null): string | undefined {
   const cleanWake = sanitizeTranscribePrompt(wakePhrase);
   if (!cleanWake) return undefined;
-  return sanitizeTranscribePrompt(`Possible name mentioned: ${cleanWake}.`);
+  const full = WAKE_GREETING_PREFIX_RE.test(cleanWake)
+    ? `Speaker may address ${cleanWake} or say stop.`
+    : `Speaker may address ${cleanWake} (Hey ${cleanWake}) or say stop.`;
+  if (Array.from(full).length <= MAX_TRANSCRIBE_PROMPT_CHARS) {
+    return sanitizeTranscribePrompt(full);
+  }
+  return sanitizeTranscribePrompt(`Speaker may address ${cleanWake} or say stop.`);
 }
 
 function normalizeForPromptEcho(text: string): string {
   return text
     .replace(STRIP_CONTROL_CHARS_RE, "")
+    .replace(/[()[\]]/g, " ")
     .replace(/\s+/g, " ")
     .replace(EDGE_PUNCTUATION_RE, "")
     .toLowerCase();
 }
 
-/** True when a transcript is a verbatim echo of the sent STT vocabulary hint prompt. */
+/** True when a transcript is a verbatim or distinctive partial echo of the sent STT vocabulary hint prompt. */
 export function isTranscribePromptEcho(transcript: string, sentPrompt?: string | null): boolean {
   if (!sentPrompt) return false;
   const normPrompt = normalizeForPromptEcho(sentPrompt);
   if (!normPrompt) return false;
-  return normalizeForPromptEcho(transcript) === normPrompt;
+  const normTranscript = normalizeForPromptEcho(transcript);
+  if (!normTranscript) return false;
+  if (normTranscript === normPrompt) return true;
+
+  // Catch truncated or partial echoes that reproduce the boilerplate prefix or a >=4-word span of the prompt.
+  const promptWords = normPrompt.split(" ").filter(Boolean);
+  const transcriptWords = normTranscript.split(" ").filter(Boolean);
+  if (promptWords.length >= 3 && transcriptWords.length >= 3) {
+    const boilerplatePrefix = promptWords.slice(0, 3).join(" ");
+    if (normTranscript.startsWith(boilerplatePrefix)) return true;
+  }
+  if (transcriptWords.length >= 4 && normPrompt.includes(normTranscript)) {
+    return true;
+  }
+  return false;
 }
 
 /** True when either dictation or inline voice mode allows calling /api/transcribe. */
