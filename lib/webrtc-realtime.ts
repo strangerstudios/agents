@@ -12,6 +12,28 @@ export const REALTIME_DATA_CHANNEL_LABEL = "oai-events";
 export const DEFAULT_ICE_GATHER_TIMEOUT_MS = 2_000;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 
+/** Prefer H.264 on a WebRTC video transceiver when the browser exposes codec capabilities. */
+export function preferH264OnTransceiver(
+  transceiver: Pick<RTCRtpTransceiver, "setCodecPreferences"> | null | undefined,
+  senderStatic: { getCapabilities?: (kind: string) => RTCRtpCapabilities | null } | undefined =
+    typeof RTCRtpSender !== "undefined" ? RTCRtpSender : undefined,
+): boolean {
+  if (!transceiver || typeof transceiver.setCodecPreferences !== "function") return false;
+  if (typeof senderStatic?.getCapabilities !== "function") return false;
+  try {
+    const caps = senderStatic.getCapabilities("video");
+    const codecs = caps?.codecs ?? [];
+    const h264 = codecs.filter(
+      (c) => typeof c.mimeType === "string" && c.mimeType.toLowerCase() === "video/h264",
+    );
+    if (h264.length === 0) return false;
+    transceiver.setCodecPreferences(h264);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export type RealtimeWebRtcState =
   | "connecting"
   | "connected"
@@ -32,6 +54,12 @@ export type ConnectRealtimeWebRtcOptions = {
   track?: MediaStreamTrack | null;
   /** Audio transceiver direction ("sendonly" for transcription-only, "sendrecv" for full-duplex live mode). */
   audioDirection?: "sendonly" | "sendrecv";
+  /** Optional send-only video transceiver (used by GPT-Live 1.2 for single-window/tab screen share). */
+  video?: {
+    enabled: boolean;
+    track?: MediaStreamTrack | null;
+    preferH264?: boolean;
+  };
   /** Optional remote media track callback for full-duplex live voice (M3). */
   onRemoteTrack?: (track: MediaStreamTrack, stream: MediaStream | null, event: RTCTrackEvent) => void;
   /** Called for each parsed JSON event received on the "oai-events" data channel. */
@@ -55,6 +83,10 @@ export type RealtimeWebRtcClient = {
   send: (event: Record<string, unknown>) => boolean;
   /** Replace the outbound audio track via RTCRtpSender.replaceTrack (pass null to stop RTP packets). */
   setTrack: (track: MediaStreamTrack | null) => Promise<void>;
+  /** Replace the outbound video track on a negotiated sendonly video transceiver (GPT-Live screen share). */
+  setVideoTrack?: (track: MediaStreamTrack | null) => Promise<boolean>;
+  /** True when a send-only video transceiver was negotiated on this peer connection. */
+  hasVideoTransceiver?: () => boolean;
   /** Close the data channel and peer connection cleanly (idempotent). */
   close: () => void;
   /** Current transport state. */
@@ -150,6 +182,8 @@ export async function connectRealtimeWebRtc(
   let resolvedCallId: string | null = null;
   let resolvedMaxDurationMs: number | null = null;
   let audioSender: RTCRtpSender | null = null;
+  let videoSender: RTCRtpSender | null = null;
+  let videoTransceiver: RTCRtpTransceiver | null = null;
 
   const setState = (next: RealtimeWebRtcState) => {
     if (state === next) return;
@@ -163,8 +197,22 @@ export async function connectRealtimeWebRtc(
       direction: opts.audioDirection ?? "sendonly",
     });
     audioSender = transceiver.sender ?? null;
-  } else if (opts.track && typeof pc.addTrack === "function") {
-    audioSender = pc.addTrack(opts.track);
+    if (opts.video?.enabled) {
+      videoTransceiver = pc.addTransceiver(opts.video.track ?? "video", {
+        direction: "sendonly",
+      });
+      if (opts.video.preferH264 !== false) {
+        preferH264OnTransceiver(videoTransceiver);
+      }
+      videoSender = videoTransceiver.sender ?? null;
+    }
+  } else {
+    if (opts.track && typeof pc.addTrack === "function") {
+      audioSender = pc.addTrack(opts.track);
+    }
+    if (opts.video?.enabled && opts.video.track && typeof pc.addTrack === "function") {
+      videoSender = pc.addTrack(opts.video.track);
+    }
   }
 
   if (opts.onRemoteTrack) {
@@ -353,6 +401,20 @@ export async function connectRealtimeWebRtc(
       if (track && typeof pc.addTrack === "function") {
         audioSender = pc.addTrack(track);
       }
+    },
+    async setVideoTrack(track: MediaStreamTrack | null): Promise<boolean> {
+      if (closed || !videoSender || typeof videoSender.replaceTrack !== "function") {
+        return false;
+      }
+      await videoSender.replaceTrack(track);
+      return true;
+    },
+    hasVideoTransceiver(): boolean {
+      if (closed || !videoSender) return false;
+      if (videoTransceiver && typeof videoTransceiver.currentDirection === "string") {
+        return videoTransceiver.currentDirection === "sendonly" || videoTransceiver.currentDirection === "sendrecv";
+      }
+      return true;
     },
     close,
     getState(): RealtimeWebRtcState {

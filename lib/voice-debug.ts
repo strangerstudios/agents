@@ -174,6 +174,92 @@ export function estimateRealtimeTurnUsage(
   };
 }
 
+export type GptLiveModelPricing = Readonly<{
+  contextWindowTokens: number;
+  audioPerMinuteUsd: number;
+  audioVideoPerMinuteUsd: number;
+  standbyPerMinuteUsd: number;
+}>;
+
+/** Verified OpenAI GPT-Live 1.2 per-minute session pricing ($0.05/min audio, $0.07/min audio+video, $0.02/min standby). */
+export const GPT_LIVE_MODEL_PRICING: Readonly<Record<string, GptLiveModelPricing>> = Object.freeze({
+  "gpt-live-1.2": Object.freeze({
+    contextWindowTokens: DEFAULT_REALTIME_CONTEXT_WINDOW_TOKENS,
+    audioPerMinuteUsd: 0.05,
+    audioVideoPerMinuteUsd: 0.07,
+    standbyPerMinuteUsd: 0.02,
+  }),
+});
+
+/** Look up per-minute pricing and context limit for a GPT-Live model with safe fallback. */
+export function getGptLiveModelPricing(model?: string | null): GptLiveModelPricing {
+  const key = String(model || "").trim().toLowerCase();
+  if (key && GPT_LIVE_MODEL_PRICING[key]) return GPT_LIVE_MODEL_PRICING[key];
+  return GPT_LIVE_MODEL_PRICING["gpt-live-1.2"];
+}
+
+export type GptLiveUsageEstimate = {
+  costUsd: number;
+  audioOnlySeconds: number;
+  videoSeconds: number;
+  standbySeconds: number;
+  totalSeconds: number;
+  contextUsedTokens: number;
+  contextLimitTokens: number;
+  contextWindowPct: number;
+};
+
+function nonNegNumber(raw: unknown): number {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Compute USD spend and context-window gauge metrics for GPT-Live 1.2 from disjoint
+ * billed durations (`audioOnlySeconds`, `videoSeconds`, `standbySeconds`) plus
+ * `context_window.usage_ratio`. Callers must pass non-overlapping buckets (active
+ * audio-only seconds + active audio+video seconds + standby seconds) so standby time
+ * is never double-counted alongside total active `usage.seconds`.
+ */
+export function estimateGptLiveUsage(params: {
+  audioOnlySeconds?: number;
+  videoSeconds?: number;
+  standbySeconds?: number;
+  contextUsageRatio?: number | null;
+  model?: string | null;
+}): GptLiveUsageEstimate {
+  const pricing = getGptLiveModelPricing(params.model);
+  const audioOnlySeconds = nonNegNumber(params.audioOnlySeconds);
+  const videoSeconds = nonNegNumber(params.videoSeconds);
+  const standbySeconds = nonNegNumber(params.standbySeconds);
+  const totalSeconds = audioOnlySeconds + videoSeconds + standbySeconds;
+
+  const costUsd =
+    Math.round(
+      ((audioOnlySeconds / 60) * pricing.audioPerMinuteUsd +
+        (videoSeconds / 60) * pricing.audioVideoPerMinuteUsd +
+        (standbySeconds / 60) * pricing.standbyPerMinuteUsd) *
+        1_000_000,
+    ) / 1_000_000;
+
+  const rawRatio = typeof params.contextUsageRatio === "number" ? params.contextUsageRatio : NaN;
+  const clampedRatio = Number.isFinite(rawRatio) ? Math.min(1, Math.max(0, rawRatio)) : 0;
+  const contextLimitTokens = pricing.contextWindowTokens;
+  const contextUsedTokens = Math.round(clampedRatio * contextLimitTokens);
+  const contextWindowPct = Math.round(clampedRatio * 1000) / 10;
+
+  return {
+    costUsd,
+    audioOnlySeconds,
+    videoSeconds,
+    standbySeconds,
+    totalSeconds,
+    contextUsedTokens,
+    contextLimitTokens,
+    contextWindowPct,
+  };
+}
+
 export type VoiceDebugPeerStatus = "off" | "standby" | "connecting" | "connected";
 export type VoiceDebugAudioGate = "closed" | "open";
 export type VoiceDebugMode = "dictate" | "live";
