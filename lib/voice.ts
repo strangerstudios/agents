@@ -931,6 +931,7 @@ export type WakeWordMatch = {
 
 /** How long played TTS text stays eligible as a mic echo source after playback starts or ends. */
 export const TTS_ECHO_WINDOW_MS = 6_000;
+const TTS_ECHO_MIN_CONTENT_WORDS = 3;
 
 const TTS_ECHO_STOPWORDS = new Set([
   "the", "and", "for", "you", "your", "are", "was", "but", "not", "with", "this", "that", "its", "it's",
@@ -953,10 +954,11 @@ export function isLikelyTtsEcho(transcript: string, recentTtsTexts: readonly str
   if (words.length === 0) return false;
   const spoken = new Set(recentTtsTexts.flatMap((t) => ttsEchoTokens(t)));
   if (spoken.size === 0) return false;
+  // Real echoes are long; short replies like "stop the deploy" are too easy to confuse with the agent's question.
   const content = words.filter((w) => w.length >= 3 && !TTS_ECHO_STOPWORDS.has(w));
-  const counted = content.length > 0 ? content : words;
-  const shared = counted.filter((w) => spoken.has(w)).length;
-  return shared / counted.length >= minOverlap;
+  if (content.length < TTS_ECHO_MIN_CONTENT_WORDS) return false;
+  const shared = content.filter((w) => spoken.has(w)).length;
+  return shared / content.length >= minOverlap;
 }
 
 /**

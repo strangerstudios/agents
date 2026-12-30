@@ -2052,6 +2052,16 @@ test("Ambient Dictate: wake word while thinking or speaking is captured and sent
     assert.equal(activePlaybacks[0].stopped, false, "own-speech echo must not stop playback");
     assert.equal(latestVoice.state, "speaking");
 
+    // A pure voice-output command mid-reply adjusts playback and leaves the turn alone.
+    const rateBefore = latestVoice.prefs.speechRate;
+    transcribeQueue.push("Flint, slow down");
+    await speak();
+    assert.equal(submitted.length, countBeforeEcho, "output commands are not sent to the agent");
+    assert.equal(latestVoice.state, "speaking", "an output command must never flip a running turn to listening");
+    assert.equal(activePlaybacks[0].stopped, false, "an output command must not stop playback");
+    assert.ok(latestVoice.prefs.speechRate < rateBefore, "slow down lowers the speech rate");
+    assert.equal(latestVoice.ambientWakeWatch, true);
+
     // Talking over the reply with different words still steers and stops playback.
     transcribeQueue.push("Flint, skip the disk check");
     await speak();
@@ -2093,6 +2103,9 @@ test("isLikelyTtsEcho: rejects the agent's own speech, keeps user steers that on
   assert.equal(voice.isLikelyTtsEcho("Flint, redeploy staging with the old build", spoken), false);
   assert.equal(voice.isLikelyTtsEcho("Flint, the deploy finished and staging looks healthy", []), false);
   assert.equal(voice.isLikelyTtsEcho("", spoken), false);
+  // Short answers to the agent's own question are not treated as echo.
+  assert.equal(voice.isLikelyTtsEcho("stop the deploy", ["Should I stop the deploy?"]), false);
+  assert.equal(voice.isLikelyTtsEcho("Should I stop the deploy now, or wait for staging?", ["Should I stop the deploy now, or wait for staging?"]), true);
 });
 
 // ─── Mid-turn wake watch races: follow-up window reuse, queued steers, worklet capture ───
@@ -2146,7 +2159,11 @@ test("Ambient wake watch races: a used follow-up window needs the wake word agai
         agentName: "Flint",
         isWorkspaceSession: true,
         isChatActive,
-        onSubmitMessage: async (t) => { submitted.push(t); if (submitGate) await submitGate; },
+        onSubmitMessage: async (t) => {
+          submitted.push(t);
+          if (submitGate) await submitGate;
+          if (t === "trigger a failure") throw new Error("send failed");
+        },
         onVoice: (v) => { latestVoice = v; },
       }));
     });
@@ -2182,10 +2199,11 @@ test("Ambient wake watch races: a used follow-up window needs the wake word agai
     queue.push(clipA.promise, clipB.promise);
     await speak();
     await speak();
-    await act(async () => { clipA.resolve("roll back production"); });
-    await flushTicks(6);
-    assert.deepEqual(submitted, ["check the server", "roll back production"]);
+    // The later chatter clip finishes transcribing first; verdicts still run in capture order.
     await act(async () => { clipB.resolve("nice shot, push left"); });
+    await flushTicks(6);
+    assert.deepEqual(submitted, ["check the server"], "a later clip must wait for the earlier clip's verdict");
+    await act(async () => { clipA.resolve("roll back production"); });
     await flushTicks(6);
     assert.deepEqual(
       submitted,
@@ -2201,17 +2219,29 @@ test("Ambient wake watch races: a used follow-up window needs the wake word agai
     await speak();
     const gate = deferred<void>();
     submitGate = gate.promise;
+    await act(async () => { clipD.resolve("Flint, and page the on-call"); });
+    await flushTicks(6);
+    assert.equal(submitted.at(-1), "roll back production", "a later steer can't jump ahead of an earlier one");
     await act(async () => { clipC.resolve("Flint, pause the deploy"); });
     await flushTicks(6);
     assert.equal(submitted.at(-1), "pause the deploy");
-    await act(async () => { clipD.resolve("Flint, and page the on-call"); });
-    await flushTicks(6);
-    assert.equal(submitted.at(-1), "pause the deploy", "second steer waits while the first submit is in flight");
+    assert.equal(submitted.includes("and page the on-call"), false, "second steer waits while the first submit is in flight");
     submitGate = null;
     await act(async () => { gate.resolve(); });
     await act(async () => { await new Promise((r) => setTimeout(r, 250)); });
     await flushTicks(6);
     assert.deepEqual(submitted.slice(-2), ["pause the deploy", "and page the on-call"], "queued steer is sent after the in-flight one");
+
+    // A failed send drops the steer with a toast, keeps the turn running, and doesn't block the next steer.
+    queue.push("Flint, trigger a failure");
+    await speak();
+    assert.equal(submitted.at(-1), "trigger a failure");
+    assert.equal(latestVoice.state, "thinking", "a failed mid-turn steer must not flip the turn to listening");
+    assert.equal(latestVoice.draftText, "", "a failed mid-turn steer is dropped, not kept as a draft");
+    assert.ok(latestVoice.voiceToast?.includes("Couldn't send that steer"));
+    queue.push("Flint, check the logs instead");
+    await speak();
+    assert.equal(submitted.at(-1), "check the logs instead", "the next steer goes straight through");
   } finally {
     fakeMicByteValue = 128;
     win.localStorage.clear();

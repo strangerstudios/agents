@@ -2754,14 +2754,25 @@ export function useVoiceMode({
     return { queued: false, finalClip: null };
   }, [canUseStreaming, closeStreamingGate, playEarcon, syncDraftUi, transcribeSegmentInBackground]);
 
-  const commitCurrentTurn = useCallback(async (finalClip: Blob | null) => {
+  const commitCurrentTurn = useCallback(async (finalClip: Blob | null, opts?: { midTurn?: boolean }) => {
     if (!activeSessionRef.current || pausedAwayRef.current || committingDraftRef.current) return;
     committingDraftRef.current = true;
     const commitToken = ++commitTokenRef.current;
     const gen = draftGenRef.current;
+    // Mid-turn wake steers keep the running turn's state; they never fall back to listening or keep a draft.
+    const midTurn = Boolean(opts?.midTurn);
+    const dropMidTurnSteer = (toast: string) => {
+      dictateSpeechStoppedPerfRef.current = null;
+      resetDraft();
+      if (commitTokenRef.current === commitToken) {
+        committingDraftRef.current = false;
+      }
+      showVoiceToast(toast);
+      playEarcon("error");
+    };
 
     const silentStandbyCheck =
-      isAmbientDictateActive() && !ambientTurnLatchedRef.current && !isAmbientFollowUpActive();
+      midTurn || (isAmbientDictateActive() && !ambientTurnLatchedRef.current && !isAmbientFollowUpActive());
     if (!silentStandbyCheck) {
       setVoiceState("thinking");
       setCaption("Transcribing…");
@@ -2795,6 +2806,11 @@ export function useVoiceMode({
       const firstErr = segmentErrorsRef.current.values().next().value as Error | undefined;
       const wasAmbientDroppedOrBare = ambientDroppedInTurnRef.current || ambientBareWakeInTurnRef.current;
       const text = buildDraftText(draftStateRef.current);
+
+      if (midTurn && (!text || failedCount > 0)) {
+        dropMidTurnSteer("Didn't catch that steer — say it again.");
+        return;
+      }
 
       // Handle total transcription failure or empty clip inline without self-cancelling via draftGenRef bump.
       if (!text) {
@@ -2833,6 +2849,11 @@ export function useVoiceMode({
         return;
       }
 
+      if (midTurn && blockedRef.current?.dialogUp) {
+        dropMidTurnSteer("Steer not sent — answer the prompt first.");
+        return;
+      }
+
       if (blockedRef.current?.dialogUp) {
         // Keep verbatim draft preserved while the user resolves the blocked dialog.
         draftPausedRef.current = true;
@@ -2852,10 +2873,11 @@ export function useVoiceMode({
           dictateSpeechStoppedPerfRef.current = null;
           resetDraft();
           playEarcon("ready");
-          setCaption(outputCmd.summary);
           if (commitTokenRef.current === commitToken) {
             committingDraftRef.current = false;
           }
+          if (midTurn) return;
+          setCaption(outputCmd.summary);
           beginListeningRef.current({ preRollMs: DEFAULT_PRE_ROLL_MS });
           return;
         }
@@ -2912,6 +2934,16 @@ export function useVoiceMode({
       if (!activeSessionRef.current) return;
       if (phase === "transcribe" && gen !== draftGenRef.current) return;
       if (phase === "submit" && armedGen !== null && ttsGenRef.current !== armedGen) return;
+      if (midTurn) {
+        dropMidTurnSteer("Couldn't send that steer — say it again.");
+        // Keep tracking the running turn's reply instead of returning to listening.
+        if (awaitingReplyRef.current) {
+          setVoiceState("thinking");
+          setCaption("");
+          syncReplyGuard();
+        }
+        return;
+      }
       clearSpeechQueue();
       if (phase === "submit" && submittedText) {
         // Restore the verbatim draft so a transient send failure never loses a long ramble.
@@ -4240,32 +4272,51 @@ export function useVoiceMode({
     // Never merge into a commit already in flight or a draft the regular listener is building.
     const busy = () =>
       committingDraftRef.current || draftStateRef.current.slots.length > 0 || segmentPromisesRef.current.size > 0;
+    const deadline = Date.now() + WAKE_STEER_QUEUE_MAX_MS;
+    const prev = wakeSteerChainRef.current;
     const run = async () => {
       if (busy()) {
         debugBus.emit({ kind: "verdict", code: "steer_queued", label: "Mid-turn steer queued", text: steerText, turnId, redactable: true });
       }
-      const deadline = Date.now() + WAKE_STEER_QUEUE_MAX_MS;
+      let waitTimer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        prev,
+        new Promise<void>((r) => { waitTimer = setTimeout(r, Math.max(0, deadline - Date.now())); }),
+      ]);
+      if (waitTimer !== null) clearTimeout(waitTimer);
       while (busy() && wakeOk() && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 100));
       }
       if (!wakeOk()) return;
-      if (busy()) {
+      if (busy() || Date.now() >= deadline) {
         debugBus.emit({ kind: "verdict", code: "steer_dropped", label: "Mid-turn steer dropped (busy)", text: steerText, turnId, redactable: true });
         showVoiceToast("Didn't send that steer — say it again.");
         playEarcon("error");
         return;
       }
+      // Pure voice-output commands ("slow down") adjust playback without touching the running turn.
+      const outputCmd = matchVoiceOutputCommand(steerText, prefsRef.current);
+      if (outputCmd.matched && outputCmd.pure) {
+        updatePrefsRef.current(outputCmd.patch);
+        showVoiceToast(outputCmd.summary);
+        playEarcon("ready");
+        debugBus.emit({ kind: "verdict", code: "output_command", label: "Voice output command", text: steerText, turnId, redactable: true });
+        return;
+      }
       draftStateRef.current = createVoiceDraftState(steerText);
-      await commitCurrentTurn(null);
+      await commitCurrentTurn(null, { midTurn: true });
     };
-    const next = wakeSteerChainRef.current.then(run, run);
+    const next = run();
     wakeSteerChainRef.current = next.catch(() => {});
     return next;
   }, [commitCurrentTurn, debugBus, isAmbientDictateActive, playEarcon, showVoiceToast]);
 
-  const handleAmbientWakeWatchClip = useCallback(async (clip: Blob, reservedAtMs: number) => {
-    const wakePhrase = getActiveAmbientWakePhrase();
-    if (!wakePhrase) return;
+  const decideAmbientWakeWatchClip = useCallback(async (
+    clip: Blob,
+    reservedAtMs: number,
+    wakePhrase: string,
+    prevVerdict: Promise<void>,
+  ): Promise<{ text: string; turnId: string } | null> => {
     const turnId = `watch-${++ambientWakeWatchSeqRef.current}`;
     const watchUntil = ambientWakeWatchFollowUpUntilRef.current;
     const followUpOpen = () =>
@@ -4285,9 +4336,11 @@ export function useVoiceMode({
       counters: { standbyTranscribeCalls: 1 },
     });
     let text = "";
+    let failed = false;
     try {
       text = await transcribeWavBlob(clip, controller.signal, { wakePrompt: !reservedInFollowUp });
     } catch (err) {
+      failed = true;
       if (!controller.signal.aborted) {
         debugBus.emit({
           kind: "standby",
@@ -4297,22 +4350,23 @@ export function useVoiceMode({
           turnId,
         });
       }
-      return;
     } finally {
       ambientWakeWatchControllersRef.current.delete(controller);
     }
+    await prevVerdict;
     if (
+      failed ||
       controller.signal.aborted ||
       !activeSessionRef.current ||
       pausedAwayRef.current ||
       mutedRef.current ||
       !isAmbientDictateActive()
     ) {
-      return;
+      return null;
     }
     if (sentPrompt && isTranscribePromptEcho(text, sentPrompt)) {
       debugBus.emit({ kind: "verdict", code: "echo", label: "Prompt echo ignored", text, turnId, redactable: true, counters: { droppedTurns: 1 } });
-      return;
+      return null;
     }
     const echoSince = reservedAtMs - ttsEchoWindowMsRef.current;
     const recentTts = recentTtsRef.current
@@ -4320,14 +4374,14 @@ export function useVoiceMode({
       .map((e) => e.text);
     if (isLikelyTtsEcho(text, recentTts)) {
       debugBus.emit({ kind: "verdict", code: "tts_echo", label: "Own speech echo ignored", text, turnId, redactable: true, counters: { droppedTurns: 1 } });
-      return;
+      return null;
     }
     // The window may have been used by an earlier clip while this one was transcribing; then the wake word is required.
     const acceptAsFollowUp = reservedInFollowUp && followUpOpen();
     let steerText = "";
     if (acceptAsFollowUp) {
       steerText = text.trim();
-      if (!steerText) return;
+      if (!steerText) return null;
       ambientWakeWatchFollowUpUntilRef.current = 0;
       clearAmbientFollowUpWindow();
     } else {
@@ -4336,7 +4390,7 @@ export function useVoiceMode({
         if (text.trim()) {
           debugBus.emit({ kind: "verdict", code: "no_wake_word", label: "No wake word", text, turnId, redactable: true, counters: { droppedTurns: 1 } });
         }
-        return;
+        return null;
       }
       debugBus.emit({
         kind: "verdict",
@@ -4349,22 +4403,40 @@ export function useVoiceMode({
       if (wake.bareWake) {
         openAmbientFollowUpWindow({ playEarcon: true });
         ambientWakeWatchFollowUpUntilRef.current = ambientFollowUpUntilRef.current;
-        return;
+        return null;
       }
       steerText = wake.strippedText;
-      if (!steerText) return;
+      if (!steerText) return null;
       ambientWakeWatchFollowUpUntilRef.current = 0;
     }
-    await sendAmbientWakeSteer(steerText, turnId);
+    return { text: steerText, turnId };
   }, [
     clearAmbientFollowUpWindow,
     debugBus,
-    getActiveAmbientWakePhrase,
     isAmbientDictateActive,
     openAmbientFollowUpWindow,
-    sendAmbientWakeSteer,
     transcribeWavBlob,
   ]);
+
+  const wakeVerdictChainRef = useRef<Promise<void>>(Promise.resolve());
+  const handleAmbientWakeWatchClip = useCallback(async (clip: Blob, reservedAtMs: number) => {
+    const wakePhrase = getActiveAmbientWakePhrase();
+    if (!wakePhrase) return;
+    // Verdicts run in capture order even when transcriptions finish out of order.
+    const prevVerdict = wakeVerdictChainRef.current;
+    let releaseVerdict!: () => void;
+    wakeVerdictChainRef.current = new Promise<void>((r) => { releaseVerdict = r; });
+    try {
+      const steer = await decideAmbientWakeWatchClip(clip, reservedAtMs, wakePhrase, prevVerdict);
+      if (steer) {
+        const sent = sendAmbientWakeSteer(steer.text, steer.turnId);
+        releaseVerdict();
+        await sent;
+      }
+    } finally {
+      releaseVerdict();
+    }
+  }, [decideAmbientWakeWatchClip, getActiveAmbientWakePhrase, sendAmbientWakeSteer]);
 
   const ambientWakeWatchWanted =
     prefs.mode === "dictate" &&
@@ -4444,44 +4516,41 @@ export function useVoiceMode({
     } else if (typeof MediaRecorder !== "undefined" && analyser && buf) {
       // Fallback path: one MediaRecorder per utterance when AudioWorklet is unavailable (older browsers, jsdom).
       const mimeType = pickRecorderMimeType((t) => MediaRecorder.isTypeSupported(t));
-      let recorder: MediaRecorder | null = null;
-      let chunks: Blob[] = [];
-      let keepClip = false;
-      let speechStartedAt = Date.now();
-      const startRecorder = (): boolean => {
+      // Each recorder carries its own keep flag and speech start, since stop() fires onstop asynchronously.
+      let current: { rec: MediaRecorder; keep: boolean } | null = null;
+      const startRecorder = (speechStartedAt: number): boolean => {
         try {
           const rec = new MediaRecorder(stream, {
             ...(mimeType ? { mimeType } : {}),
             audioBitsPerSecond: AUDIO_BITS_PER_SECOND,
           });
+          const handle = { rec, keep: false };
           const recChunks: Blob[] = [];
-          chunks = recChunks;
           rec.ondataavailable = (e) => {
             if (e.data.size > 0) recChunks.push(e.data);
           };
           rec.onstop = () => {
-            if (!keepClip) return;
-            keepClip = false;
+            if (!handle.keep || disposed) return;
             const clip = new Blob(recChunks, { type: rec.mimeType || mimeType || recChunks[0]?.type || "" });
-            if (clip.size > 0 && !disposed) void handleAmbientWakeWatchClip(clip, speechStartedAt);
+            if (clip.size > 0) void handleAmbientWakeWatchClip(clip, speechStartedAt);
           };
           if (mimeType && mimeType.includes("mp4")) rec.start();
           else rec.start(250);
-          recorder = rec;
+          current = handle;
           return true;
         } catch {
-          recorder = null;
+          current = null;
           return false;
         }
       };
       const stopRecorderLocal = (keep: boolean) => {
-        const rec = recorder;
-        recorder = null;
-        keepClip = keep;
-        if (rec && rec.state !== "inactive") {
-          try { rec.stop(); } catch { /* already stopped */ }
+        const handle = current;
+        current = null;
+        if (!handle) return;
+        handle.keep = keep;
+        if (handle.rec.state !== "inactive") {
+          try { handle.rec.stop(); } catch { /* already stopped */ }
         }
-        if (!keep) chunks = [];
       };
       let vadState = createVadState(Date.now());
       timer = setInterval(() => {
@@ -4489,11 +4558,10 @@ export function useVoiceMode({
         const now = Date.now();
         const res = stepVad(vadState, computeRms(analyser, buf), now, vadConfig());
         vadState = res.next;
-        if (res.next.speechStartedAt !== null && !recorder) {
-          speechStartedAt = res.next.speechStartedAt;
-          if (!startRecorder()) return;
+        if (res.next.speechStartedAt !== null && !current) {
+          if (!startRecorder(res.next.speechStartedAt)) return;
         }
-        if (res.next.speechStartedAt === null && !res.next.speechDetected && recorder) {
+        if (res.next.speechStartedAt === null && !res.next.speechDetected && current) {
           stopRecorderLocal(false);
         }
         if (res.shouldCommit) {
