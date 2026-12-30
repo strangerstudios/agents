@@ -49,6 +49,16 @@ AUTOMEM_API_KEY=
 STRANGER_AGENTS_VIDEO_MODEL=gemini-3.8-flash
 STRANGER_AGENTS_VIDEO_MODEL_FALLBACK=gemini-3.6-flash
 STRANGER_AGENTS_VIDEO_AGENTIC_MIN_SECONDS=600
+
+# --- Optional: Voice Mode Dictate TTS (feature chat.voice) ---
+# Defaults to Gemini TTS (gemini-3.8-flash-lite-tts, voice Aoede) using GEMINI_API_KEY
+# or GOOGLE_AI_API_KEY. Override VOICE_TTS_BASE_URL + VOICE_TTS_API_KEY for xAI /v1/tts
+# (https://api.x.ai) or any custom OpenAI-compatible /v1/audio/speech host (e.g. Kokoro).
+# GEMINI_API_KEY=
+# VOICE_TTS_MODEL=gemini-3.8-flash-lite-tts
+# VOICE_TTS_VOICE=Aoede
+# VOICE_TTS_BASE_URL=https://generativelanguage.googleapis.com
+# VOICE_TTS_API_KEY=
 ```
 
 Only one provider key is strictly required to start chatting. See

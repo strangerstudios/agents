@@ -362,7 +362,23 @@ export const ALLOWED_VOICE_OVERRIDES = [
   "verse",
 ] as const;
 
+export const ALLOWED_GEMINI_TTS_VOICES = [
+  "Aoede",
+  "Charon",
+  "Fenrir",
+  "Kore",
+  "Leda",
+  "Orus",
+  "Puck",
+  "Zephyr",
+  "Callirrhoe",
+  "Alnilam",
+] as const;
+
 const ALLOWED_VOICE_OVERRIDE_SET = new Set<string>(ALLOWED_VOICE_OVERRIDES);
+const ALLOWED_GEMINI_TTS_VOICE_BY_LOWER = new Map<string, string>(
+  ALLOWED_GEMINI_TTS_VOICES.map((voice) => [voice.toLowerCase(), voice]),
+);
 const ALLOWED_VOICE_TONE_SET = new Set<string>(ALLOWED_VOICE_TONE_PRESETS);
 
 export const VOICE_CUSTOM_STYLE_NOTE_MAX_CHARS = 160;
@@ -407,11 +423,23 @@ export function clampVoiceOutputVolume(vol: unknown): number {
   return Math.round(clamped * 100) / 100;
 }
 
-/** Normalize an allowlisted voice override name, returning null when unset or not allowlisted. */
+/** Normalize an allowlisted OpenAI voice override name, returning null when unset or not allowlisted. */
 export function normalizeVoiceOverride(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const clean = raw.trim().toLowerCase();
   return clean && ALLOWED_VOICE_OVERRIDE_SET.has(clean) ? clean : null;
+}
+
+/** Normalize an allowlisted Gemini TTS voice override name into canonical casing, or null if not allowlisted. */
+export function normalizeGeminiVoiceOverride(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().toLowerCase();
+  return clean ? (ALLOWED_GEMINI_TTS_VOICE_BY_LOWER.get(clean) ?? null) : null;
+}
+
+/** Normalize a voice override across both Gemini TTS (Dictate) and OpenAI Realtime/TTS (Live) allowlists. */
+export function normalizeTtsVoiceOverride(raw: unknown): string | null {
+  return normalizeGeminiVoiceOverride(raw) ?? normalizeVoiceOverride(raw);
 }
 
 /** Normalize an allowlisted delivery tone preset, defaulting to "default". */
@@ -649,7 +677,7 @@ export function parseVoicePrefs(raw: string | null | undefined): VoicePrefs {
       typeof obj.ambientWakeWord === "string"
         ? obj.ambientWakeWord.trim().slice(0, AMBIENT_WAKE_WORD_MAX_CHARS)
         : DEFAULT_VOICE_PREFS.ambientWakeWord;
-    const voiceOverride = normalizeVoiceOverride(obj.voiceOverride);
+    const voiceOverride = normalizeTtsVoiceOverride(obj.voiceOverride);
     const speechRate =
       typeof obj.speechRate === "number" && Number.isFinite(obj.speechRate)
         ? clampVoiceSpeechRate(obj.speechRate)

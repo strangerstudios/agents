@@ -15,6 +15,7 @@ export async function POST(request: Request) {
     config: {
       baseUrl: appConfig.llm.voiceTtsBaseUrl,
       voiceTtsApiKey: appConfig.llm.voiceTtsApiKey,
+      geminiApiKey: appConfig.llm.geminiApiKey,
       openaiApiKey: appConfig.llm.openaiApiKey,
       model: appConfig.llm.voiceTtsModel,
       defaultVoice: appConfig.llm.voiceTtsVoice,

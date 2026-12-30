@@ -52,6 +52,7 @@ models in the dropdown.
 | `GITHUB_TOKEN` | GitHub browsing tools — see [github-plugin.md](./github-plugin.md) |
 | `FIRECRAWL_API_KEY` | Web-scraping plugin |
 | `STRANGER_AGENTS_VAPID_PUBLIC_KEY` + `STRANGER_AGENTS_VAPID_PRIVATE_KEY` + `STRANGER_AGENTS_VAPID_SUBJECT` | Notifications with the app closed (Web Push, feature `notifications.push`) — see [notifications.md](./notifications.md) |
+| `GEMINI_API_KEY` (or `GOOGLE_AI_API_KEY`; override with `VOICE_TTS_BASE_URL` + `VOICE_TTS_API_KEY`) | Voice Mode Dictate TTS (`gemini-3.8-flash-lite-tts` default, or xAI `/v1/tts` / custom OpenAI-compatible `/v1/audio/speech` host; feature `chat.voice`) |
 
 If you use the default `email-only` auth behind a VPN or Cloudflare Access, you
 need **zero** auth-related keys.

@@ -10,6 +10,7 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import { Icons } from "./nav/icons";
 import type { ComposerVoice, VoiceState } from "@/lib/use-voice-mode";
 import {
+  ALLOWED_GEMINI_TTS_VOICES,
   ALLOWED_VOICE_OVERRIDES,
   ALLOWED_VOICE_SPEECH_RATES,
   AMBIENT_WAKE_WORD_MAX_CHARS,
@@ -532,7 +533,11 @@ function VoiceOrbDockActive({
   const effectiveSpeechRate = clampVoiceSpeechRate(voice.prefs.speechRate ?? 1.0);
   const effectiveVolume = clampVoiceOutputVolume(voice.prefs.outputVolume ?? 1.0);
   const effectiveTone: VoiceTonePreset = voice.prefs.tonePreset ?? "default";
-  const effectiveVoiceOverride = voice.prefs.voiceOverride ?? null;
+  const availableVoices: ReadonlyArray<string> = isLive ? ALLOWED_VOICE_OVERRIDES : ALLOWED_GEMINI_TTS_VOICES;
+  const effectiveVoiceOverride =
+    voice.prefs.voiceOverride && availableVoices.includes(voice.prefs.voiceOverride)
+      ? voice.prefs.voiceOverride
+      : null;
   const effectiveStyleNote = voice.prefs.customStyleNote ?? "";
   const hasOutputOverrides =
     effectiveVoiceOverride !== null ||
@@ -1009,9 +1014,9 @@ function VoiceOrbDockActive({
                     value={effectiveVoiceOverride ?? ""}
                   >
                     <option value="">
-                      Auto{voice.liveVoice ? ` (${formatVoiceLabel(voice.liveVoice)})` : " (agent default)"}
+                      Auto{isLive && voice.liveVoice ? ` (${formatVoiceLabel(voice.liveVoice)})` : " (agent default)"}
                     </option>
-                    {ALLOWED_VOICE_OVERRIDES.map((voiceId) => (
+                    {availableVoices.map((voiceId) => (
                       <option key={voiceId} value={voiceId}>
                         {formatVoiceLabel(voiceId)}
                       </option>

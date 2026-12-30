@@ -673,7 +673,11 @@ test("Q3 + M2 VoiceOrbDock: single sr-only live region, Alt+Shift+V/M shortcuts,
     assert.ok(dialog);
     assert.ok(dialog.contains(win.document.activeElement), "opening Voice settings must move focus inside popover");
 
-    assert.ok(dialog.querySelector('select[aria-label="Voice"]'));
+    const voiceSelect = dialog.querySelector('select[aria-label="Voice"]') as HTMLSelectElement | null;
+    assert.ok(voiceSelect);
+    const liveOptionValues = [...voiceSelect.querySelectorAll("option")].map((o) => o.value);
+    assert.ok(liveOptionValues.includes("marin"), "Live voice picker must keep OpenAI Realtime voices");
+    assert.equal(liveOptionValues.includes("Aoede"), false, "Live voice picker must not list Gemini-only voices");
     assert.ok(dialog.querySelector('[aria-label="Speech speed"]'));
     assert.ok(dialog.querySelector('[aria-label="Voice tone"]'));
     assert.ok(dialog.querySelector('input[aria-label="Output volume"]'));
@@ -693,6 +697,24 @@ test("Q3 + M2 VoiceOrbDock: single sr-only live region, Alt+Shift+V/M shortcuts,
     });
     assert.equal(container.querySelector('[role="dialog"][aria-label="Voice settings"]'), null);
     assert.equal(win.document.activeElement, triggerBtn, "closing Voice settings via Escape must restore focus to trigger");
+
+    // Dictate mode voice picker exposes verified Gemini TTS voices (and hides OpenAI Realtime-only voices)
+    await act(async () => {
+      root.render(React.createElement(VoiceOrbDock, {
+        voice: { ...baseVoice, prefs: { ...baseVoice.prefs, mode: "dictate", voiceOverride: "marin" } },
+        agentName: "Flint",
+      }));
+    });
+    await act(async () => {
+      (container.querySelector('button[aria-label="Voice settings"]') as HTMLButtonElement).click();
+    });
+    const dictateSelect = container.querySelector('select[aria-label="Voice"]') as HTMLSelectElement | null;
+    assert.ok(dictateSelect);
+    const dictateOptionValues = [...dictateSelect.querySelectorAll("option")].map((o) => o.value);
+    assert.ok(dictateOptionValues.includes("Aoede"), "Dictate voice picker must expose verified Gemini TTS voices");
+    assert.ok(dictateOptionValues.includes("Puck"));
+    assert.equal(dictateOptionValues.includes("marin"), false, "Dictate voice picker must not list OpenAI Realtime-only voices");
+    assert.equal(dictateSelect.value, "", "stale OpenAI voiceOverride must display as Auto in Dictate mode");
   } finally {
     await act(async () => { root.unmount(); });
     container.remove();

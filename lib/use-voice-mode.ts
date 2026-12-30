@@ -49,7 +49,7 @@ import {
   isPlainChatTailAssistant,
   matchVoiceOutputCommand,
   matchWakeWord,
-  normalizeVoiceOverride,
+  normalizeTtsVoiceOverride,
   normalizeVoiceTonePreset,
   parseVoicePrefs,
   pickThinkingAckPhrase,
@@ -1693,7 +1693,7 @@ export function useVoiceMode({
       sanitizedPatch.ambientWakeWord = patch.ambientWakeWord.trim().slice(0, 32);
     }
     if (patch.voiceOverride !== undefined) {
-      sanitizedPatch.voiceOverride = normalizeVoiceOverride(patch.voiceOverride);
+      sanitizedPatch.voiceOverride = normalizeTtsVoiceOverride(patch.voiceOverride);
     }
     if (patch.speechRate !== undefined) {
       sanitizedPatch.speechRate = clampVoiceSpeechRate(patch.speechRate);

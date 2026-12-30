@@ -76,7 +76,7 @@ export const appConfig = {
     openaiRealtimeLiveVoice: process.env.OPENAI_REALTIME_LIVE_VOICE || "",
     openaiRealtimeLiveTranscribeModel: process.env.OPENAI_REALTIME_LIVE_TRANSCRIBE_MODEL || "",
     openaiRealtimeLiveDailyMinutes: Number(process.env.OPENAI_REALTIME_LIVE_DAILY_MINUTES || 120),
-    // Inline Voice Mode TTS (feature chat.voice); OpenAI-compatible /v1/audio/speech
+    // Inline Voice Mode TTS (feature chat.voice); defaults to Gemini TTS, or OpenAI-compatible /v1/audio/speech & xAI /v1/tts
     voiceTtsBaseUrl: process.env.VOICE_TTS_BASE_URL || "",
     voiceTtsApiKey: process.env.VOICE_TTS_API_KEY || "",
     voiceTtsModel: process.env.VOICE_TTS_MODEL || "",
@@ -86,6 +86,7 @@ export const appConfig = {
     voiceTtsAgentVoices: process.env.VOICE_TTS_AGENT_VOICES || "",
     // Google AI (Gemini models)
     googleAiApiKey: process.env.GOOGLE_AI_API_KEY || "",
+    geminiApiKey: process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY || "",
     // Optional OpenAI-compatible provider (custom endpoints)
     openaiCompatibleBaseUrl: process.env.OPENAI_COMPATIBLE_BASE_URL || "",
     openaiCompatibleApiKey: process.env.OPENAI_COMPATIBLE_API_KEY || "",

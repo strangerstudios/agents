@@ -152,7 +152,7 @@ const CORE_FEATURES: FeatureDef[] = [
   {
     id: "chat.voice",
     label: "Voice mode",
-    description: "An inline voice chat button in the composer opens a live talking orb right above the input box, records turns automatically, and speaks replies back through a configurable OpenAI-compatible TTS endpoint (VOICE_TTS_BASE_URL, VOICE_TTS_API_KEY or OPENAI_API_KEY, VOICE_TTS_MODEL, VOICE_TTS_VOICE). Uses /api/transcribe for speech-to-text. Browsers only offer the mic over https or localhost.",
+    description: "An inline voice chat button in the composer opens a live talking orb right above the input box, records turns automatically, and speaks replies back through Gemini TTS by default (GEMINI_API_KEY or GOOGLE_AI_API_KEY, VOICE_TTS_MODEL, VOICE_TTS_VOICE) or a configurable xAI /v1/tts or OpenAI-compatible TTS endpoint (VOICE_TTS_BASE_URL, VOICE_TTS_API_KEY). Uses /api/transcribe for speech-to-text. Browsers only offer the mic over https or localhost.",
     stage: "beta",
   },
   {
