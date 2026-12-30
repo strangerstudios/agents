@@ -614,6 +614,15 @@ test("SessionView: 404s while our own first message is starting the session don'
     await flushMicrotasks();
     text = container.textContent ?? "";
     assert.ok(text.includes("You can\u2019t view this session\u2019s transcript"), text);
+
+    // A 403 during a start (e.g. sign-in expired) is still shown, not hidden behind the pending message.
+    globalThis.fetch = (async () => new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 })) as typeof fetch;
+    await act(async () => {
+      root.render(React.createElement(SessionView, { ...props, key: "t-starting-3", threadId: "t-starting-3", pendingStart: { text: "hello again", starting: false } }));
+    });
+    await flushMicrotasks();
+    text = container.textContent ?? "";
+    assert.ok(text.includes("You can\u2019t view this session\u2019s transcript"), text);
   } finally {
     await act(async () => { root.unmount(); });
     container.remove();
