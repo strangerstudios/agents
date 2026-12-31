@@ -30,6 +30,16 @@ These rules apply to any AI agent (Claude Code, Codex, Copilot, Cursor, Antigrav
 - **When the rules bot comments,** fix every item it lists by editing the description or pushing a commit. Don't argue with it in comments.
 - **Security issues** are never filed or fixed in public; report them privately via [`SECURITY.md`](SECURITY.md).
 
+### Everything you write here is public
+
+Commits, branch names, pull request descriptions, review comments, issues, release notes, and attachments are all public and indexed, and editing them leaves the old text in GitHub's edit history. Read [`docs/working-in-public.md`](docs/working-in-public.md) before you write any of them. In short:
+
+- **No secrets, hosts, or paths from a real install:** no keys or tokens, hostnames, domains, IPs, SSH aliases, or `/home/<user>/` paths.
+- **No identity of the install you work for:** no names of its agents, bots, workspaces, channels, organizations, users, customers, or teammates, and no quoted conversations. Use `acme` / `botley` / `example.com`.
+- **Describe the failure and its conditions, not the incident.** Write "skill runs get 401 when the MCP config hardcodes the key," not which deployment broke or who noticed.
+- **Keep rollout notes out:** which boxes you deployed to, process IDs, backup paths, and rollback steps go in your operator's private notes.
+- **Reread before posting:** the title, description, commit messages, and every screenshot. Agents explaining a fix tend to retell the incident behind it.
+
 ## Testing rules
 
 - **Keep the bar:** tests protect real behavior and security boundaries. Do not weaken assertions, mock away subprocess/jail integration coverage, or skip slow suites like `test/jail-escape.test.ts` to make runs look faster.
@@ -102,4 +112,6 @@ When changing model-selection behavior specifically: new capabilities go in
 code with generic defaults; which models a deployment actually uses goes in
 that deployment's untracked `config/models.json` (see `models.example.json`).
 Never commit a real fixture of Slack/Discord/support traffic — synthetic
-fixtures only.
+fixtures only. The same goes for what you write *about* the code (commits,
+pull requests, issues, release notes): see
+[`docs/working-in-public.md`](docs/working-in-public.md).

@@ -43,3 +43,7 @@ Start here.
 - **[provider-quotas.md](./provider-quotas.md)** — Claude quota cache, account isolation, stale meters, and rate-limit refresh behavior.
 - **[notifications.md](./notifications.md)** — the app icon badge (what it counts, where it shows) and notifications.
 - **[tool-call-evals.md](./tool-call-evals.md)** — the tool-call eval harness (working note).
+
+## Contributing
+
+- **[working-in-public.md](./working-in-public.md)** — this repository is public: what to keep out of commits, pull requests, issues, and attachments, and how to describe a bug from your own install.
