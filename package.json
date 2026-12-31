@@ -1,6 +1,6 @@
 {
   "name": "stranger-agents",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Self-hosted AI chat workspace with artifacts, plugins, skills, and optional semantic memory.",
   "license": "GPL-2.0-or-later",
   "repository": {
