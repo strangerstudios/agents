@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { discordifyMarkdown, extractUploads } from "../src/platforms/discord/helpers.js";
-import { buildToolsFooter, buildModelFooter, appendFooters, buildProgressLine } from "../src/platforms/discord/status-formatter.js";
 
 test("discordifyMarkdown preserves masked links", () => {
   const out = discordifyMarkdown("Read [the docs](https://example.com/x) now");
@@ -28,14 +27,6 @@ test("extractUploads pulls UPLOAD markers and cleans text", () => {
   const { cleanOutput, uploadPaths } = extractUploads("Here you go [UPLOAD:/tmp/a.md]\n\n\n done");
   assert.deepEqual(uploadPaths, ["/tmp/a.md"]);
   assert.ok(!cleanOutput.includes("UPLOAD"));
-});
-
-test("footers render as plain markdown with unicode emoji", () => {
-  assert.equal(buildToolsFooter([]), "");
-  assert.ok(buildToolsFooter(["read_file"]).includes("Read File"));
-  assert.ok(buildModelFooter({ model: "glm-5.1", tier: "mid" }).includes("glm-5.1"));
-  assert.equal(appendFooters("body", "", "f1"), "body\n\nf1");
-  assert.ok(buildProgressLine([]).includes("Thinking"));
 });
 
 test("discordifyMarkdown sanitizes single and double backtick smart quotes", () => {

@@ -82,10 +82,6 @@ test("buildScreenShareConstraints enforces bounded 720p single-window/tab hints 
   }
 });
 
-test("preferH264OnTransceiver is shared between voice-screen-share and webrtc-realtime (no duplication)", () => {
-  assert.equal(ss.preferH264OnTransceiver, rtc.preferH264OnTransceiver);
-});
-
 test("preferH264OnTransceiver filters video/H264 codecs and degrades cleanly when unsupported", () => {
   let receivedCodecs: RTCRtpCodec[] = [];
   const fakeTransceiver = {

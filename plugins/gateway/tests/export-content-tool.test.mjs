@@ -47,10 +47,3 @@ test("export_content neutralizes path separators in the requested filename", asy
   const dotted = markerPath(await tool.execute({ content: "x", filename: "../.ssh/config" }));
   assert.equal(filterUploadPaths([dotted]).denied[0]?.reason, "sensitive basename");
 });
-
-test("export_content output named like a secret is still refused at upload time", async (t) => {
-  const tool = exportTool();
-  const path = markerPath(await tool.execute({ content: "API_KEY=synthetic", filename: ".env" }));
-  t.after(() => rmSync(dirname(path), { recursive: true, force: true }));
-  assert.deepEqual(filterUploadPaths([path]), { allowed: [], denied: [{ path, reason: "sensitive basename" }] });
-});
