@@ -459,6 +459,19 @@ export class EmberClient {
     });
   }
 
+  posterForNotify(roomId) {
+    const targetOrigin = this.settings.notifyOrigin || this.settings.origin;
+    const crossOrigin = targetOrigin !== this.settings.origin;
+    const targetBotKey = crossOrigin ? this.settings.notifyBotKey : (this.settings.notifyBotKey || this.botKey);
+    if (!targetBotKey) return null;
+    return new EmberPoster({
+      origin: targetOrigin,
+      postPath: `/rooms/${encodeURIComponent(roomId)}/${encodeURIComponent(targetBotKey)}/messages`,
+      threadParentId: null,
+      fetchImpl: this.fetchImpl,
+    });
+  }
+
   /**
    * Unanswered member questions in configured rooms (acl.workspaces.<ws>.ambient_replies),
    * through the Slack responder and a Slack-shaped view of the Ember rooms.
@@ -513,7 +526,9 @@ export class EmberClient {
   /** Refused-DM / non-admin-DM notice to the configured room, at most once per person per 5 minutes. */
   async notifyAdmin(delivery, { refused = false } = {}) {
     const { notifyRoom, dmRefusedNotify, dmAdminNotify } = this.settings;
-    if (!notifyRoom || !this.botKey || !(refused ? dmRefusedNotify : dmAdminNotify)) return;
+    if (!notifyRoom || !(refused ? dmRefusedNotify : dmAdminNotify)) return;
+    const poster = this.posterForNotify(notifyRoom);
+    if (!poster) return;
     const last = this.notifyCooldowns.get(delivery.userId) || 0;
     if (Date.now() - last < 5 * 60_000) return;
     this.notifyCooldowns.set(delivery.userId, Date.now());
@@ -522,7 +537,7 @@ export class EmberClient {
     const preview = defuse(String(delivery.text || "").slice(0, 300)).replace(/\n/g, "\n> ");
     const label = refused ? "⛔ Refused DM" : "📨 Non-admin DM";
     try {
-      await this.postMarkdown(this.posterForRoom(notifyRoom), `${label} from **${defuse(delivery.userName)}** (\`${delivery.userId}\`) in ${this.settings.workspaceLabel}:\n> ${preview}`);
+      await this.postMarkdown(poster, `${label} from **${defuse(delivery.userName)}** (\`${delivery.userId}\`) in ${this.settings.workspaceLabel}:\n> ${preview}`);
     } catch (err) {
       this.logger.warn?.(`[agents-gateway][ember] admin notice failed: ${err.message}`);
     }

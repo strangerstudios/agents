@@ -113,7 +113,24 @@ export function normalizeEmberConfig(emberConfig, { logger = console, deployment
       .filter((room) => room.id && room.name),
     roomPollMs: positive(emberConfig.room_poll_seconds, 60) * 1000,
     // Room for refused-DM / non-admin-DM notices (the Slack DM to the admin, on Ember). Unset: none.
-    notifyRoom: String(emberConfig.notify_room || "").trim() || null,
+    ...(() => {
+      const rawOrigin = emberConfig.notify_origin === undefined || emberConfig.notify_origin === null ? "" : String(emberConfig.notify_origin).trim();
+      const notifyOrigin = rawOrigin ? normalizeEmberOrigin(rawOrigin) : null;
+      if (rawOrigin && !notifyOrigin) {
+        logger.warn?.("[agents-gateway][ember] notify_origin is not a valid https URL — disabling admin DM notices");
+      }
+      const notifyBotKey = String(
+        emberConfig.notify_bot_key
+          || (emberConfig.notify_bot_key_env ? process.env[emberConfig.notify_bot_key_env] : "")
+          || "",
+      ).trim() || null;
+      const rawRoom = String(emberConfig.notify_room || "").trim() || null;
+      return {
+        notifyRoom: rawOrigin && !notifyOrigin ? null : rawRoom,
+        notifyOrigin,
+        notifyBotKey,
+      };
+    })(),
     dmRefusedNotify: emberConfig.dm_refused_notify !== false,
     dmAdminNotify: emberConfig.dm_admin_notify !== false,
     ackBoost: emberConfig.ack_boost === false ? null : String(emberConfig.ack_boost || "👀"),

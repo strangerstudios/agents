@@ -421,6 +421,33 @@ test("a refused DM posts a notice to notify_room once per cooldown", async (t) =
   assert.match(notices[0].body, /Mallory/);
 });
 
+test("cross-origin notify_origin sends admin DM notices to another Ember instance with notify_bot_key", async (t) => {
+  const HUB = "https://hub.example.test";
+  const deployment = { acl: { workspaces: { "ember-acme": { dms: { allowed_profiles: ["team"] } } } } };
+  const { client, hook, calls } = await setup(t, {
+    deployment,
+    settings: { notify_room: "dm-admin", notify_origin: HUB, notify_bot_key: "9-hubkey" },
+  });
+  await hook(payload({ roomId: "r21b", roomName: null, messageId: "rd3", user: "u-x2", name: "Eve", plain: "hello" }));
+  await client.whenIdle();
+  const notices = calls.filter((c) => c.method === "POST" && c.url === `${HUB}/rooms/dm-admin/9-hubkey/messages`);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].body, /Refused DM/);
+  assert.match(notices[0].body, /Eve/);
+});
+
+test("cross-origin notify_origin without notify_bot_key does not send the source bot key", async (t) => {
+  const HUB = "https://hub.example.test";
+  const deployment = { acl: { workspaces: { "ember-acme": { dms: { allowed_profiles: ["team"] } } } } };
+  const { client, hook, calls } = await setup(t, {
+    deployment,
+    settings: { notify_room: "dm-admin", notify_origin: HUB },
+  });
+  await hook(payload({ roomId: "r21c", roomName: null, messageId: "rd4", user: "u-x3", name: "Mallory", plain: "ping" }));
+  await client.whenIdle();
+  assert.equal(calls.filter((c) => c.url.startsWith(HUB)).length, 0);
+});
+
 test("the reminder messenger posts into the stored Ember thread", async (t) => {
   const { getMessenger } = await import("../src/services/reminders/messengers.js");
   const { client, hook, calls } = await setup(t);
