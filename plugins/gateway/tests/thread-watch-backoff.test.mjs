@@ -17,11 +17,14 @@ const HOUR = 60 * MIN;
 
 const silentLogger = { log() {}, warn() {}, error() {} };
 
-test("backoff: 20s for five minutes, then every five minutes, then stop", () => {
+test("backoff: 20s for five minutes, every minute to thirty, then every five minutes, then stop", () => {
   const schedule = new BackoffSchedule();
   assert.equal(schedule.getInterval(0), 20000);
   assert.equal(schedule.getInterval(4 * MIN), 20000);
-  assert.equal(schedule.getInterval(6 * MIN), 5 * MIN);
+  assert.equal(schedule.getInterval(5 * MIN), MIN);
+  assert.equal(schedule.getInterval(6 * MIN), MIN);
+  assert.equal(schedule.getInterval(29 * MIN), MIN);
+  assert.equal(schedule.getInterval(30 * MIN), 5 * MIN);
   assert.equal(schedule.getInterval(3 * HOUR), 5 * MIN);
   assert.equal(schedule.getInterval(23 * HOUR), 5 * MIN);
   assert.equal(schedule.getInterval(25 * HOUR), null);

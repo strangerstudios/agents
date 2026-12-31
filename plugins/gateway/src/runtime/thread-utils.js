@@ -45,7 +45,8 @@ export class BackoffSchedule {
   constructor() {
     this.phases = [
       { maxMs: 5 * 60 * 1000, intervalMs: 20000 },
-      { maxMs: WATCH_WINDOW_MS - 5 * 60 * 1000, intervalMs: 5 * 60 * 1000 },
+      { maxMs: 25 * 60 * 1000, intervalMs: 60 * 1000 },
+      { maxMs: WATCH_WINDOW_MS - 30 * 60 * 1000, intervalMs: 5 * 60 * 1000 },
     ];
   }
 

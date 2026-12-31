@@ -82,7 +82,7 @@ for (const [authorId, bot] of [[BOT, false], ["902", true]]) {
 
 test("watcher preserves elapsed backoff when the pre-turn fetch fails", async (t) => {
   const { watcher, thread, calls, dbPath } = setup(t, { recheckError: new Error("rate limited") });
-  thread.started_at = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  thread.started_at = new Date(Date.now() - 40 * 60 * 1000).toISOString();
   await watcher.checkThread(thread);
   assert.equal(calls.sent.length, 0);
   assert.equal(calls.turns.length, 0);

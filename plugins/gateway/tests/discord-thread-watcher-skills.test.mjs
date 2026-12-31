@@ -267,7 +267,7 @@ test("watched failed delivery deletes progress and retries delivery on the secon
   const fixture = setup(t, async () => ({ text: "Answer", toolsUsed: [] }));
   const { watcher, thread, readThread, calls, placeholder } = fixture;
   injectFailedDelivery(fixture);
-  thread.started_at = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  thread.started_at = new Date(Date.now() - 40 * 60 * 1000).toISOString();
   await watcher.checkThread(thread);
   assert.equal(placeholder.deleted, true);
   assert.equal(watcher.pendingDeliveries.get(THREAD)?.attempts, 1);
