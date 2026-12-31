@@ -8,6 +8,7 @@ import { isStaffAt, resolveAmbientConfig, slackTsMs } from "./ambient-replies.js
 import { isWatchdogReplyConsumed } from "../../runtime/skills/watchdog.js";
 import { getActiveWatchedThreads, getOrCreateConversationSession, getWatchedThread, getWatchedThreadsCount, dropOldestWatchedThread, registerWatchedThread, stopWatchingThread, storeMessage, trackSessionActivity, updateWatchedThread } from "../../history/store.js";
 import { buildAssistantTurnMetadata } from "../../history/tool-trace.js";
+import { createProgressUpdater } from "./progress-updater.js";
 import { appendSlackFooters, buildModelFooter, buildProgressLine, buildSlackBlocks, buildSlackFallbackText, buildToolsFooter, planSlackReply } from "./status-formatter.js";
 import {
   createSlackBridgeIo,
@@ -27,11 +28,14 @@ const LISTEN_ONLY_PATTERNS = [
 ];
 
 export class SlackThreadWatcher {
-  constructor({ deployment, slackClient, botUserId, botToken, workspace, workspaceId = null, sessionBridge = null, rememberOwnPost = null, nativeStatus = null, logger = console, helpers, responseDecider = shouldRespond }) {
+  constructor({ deployment, slackClient, progressClient = null, botUserId, botToken, workspace, workspaceId = null, sessionBridge = null, rememberOwnPost = null, nativeStatus = null, logger = console, helpers, responseDecider = shouldRespond, turnHandler = handleTurn }) {
+    this.turnHandler = turnHandler;
     this.deployment = deployment;
     this.nativeStatus = nativeStatus;
     this.rememberOwnPost = typeof rememberOwnPost === "function" ? rememberOwnPost : () => {};
     this.slackClient = slackClient;
+    // Drops rate-limited calls instead of queueing them (see workspace-client.js).
+    this.progressClient = progressClient || slackClient;
     this.botUserId = botUserId;
     this.botToken = botToken;
     this.workspace = workspace || deployment?.platforms?.slack?.workspace;
@@ -428,22 +432,20 @@ export class SlackThreadWatcher {
 
       try {
         const toolEvents = [];
-        const updateProgress = async (toolEvent) => {
+        const progress = createProgressUpdater({
+          send: (text) => this.progressClient.chat.update({
+            channel: thread.channel_id,
+            ts: placeholderTs,
+            text,
+          }),
+        });
+        const updateProgress = (toolEvent) => {
           toolEvents.push(toolEvent);
-          if (!placeholderTs) return;
-          try {
-            await this.slackClient.chat.update({
-              channel: thread.channel_id,
-              ts: placeholderTs,
-              text: buildProgressLine(toolEvents),
-            });
-          } catch {
-            // Progress display is best-effort.
-          }
+          if (placeholderTs) progress.update(buildProgressLine(toolEvents));
         };
         let result;
         try {
-          result = await handleTurn({
+          result = await this.turnHandler({
             deployment: this.deployment,
             context,
             text: cleanText,
@@ -471,6 +473,7 @@ export class SlackThreadWatcher {
             },
           });
         } catch (err) {
+          await progress.close();
           this.logger.error?.(`[agents-gateway] watched handleTurn failed ws=${thread.workspace || this.workspace} thread=${thread.thread_ts}: ${err.stack || err.message}`);
           const errorText = "I hit an internal error while building that reply, so no tools ran. The error is logged on the gateway.";
           if (placeholderTs) {
@@ -487,6 +490,10 @@ export class SlackThreadWatcher {
           this.scheduleNextCheck(thread, watchElapsedMs(thread), latestMsg.ts);
           return;
         }
+
+        // The placeholder is about to become the reply (or be deleted): no
+        // queued progress edit may land on top of it.
+        await progress.close();
 
         // Gate decided a human already handled it / pile-on — drop the draft,
         // delete the placeholder, and advance past the new messages so the next

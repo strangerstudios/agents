@@ -9,6 +9,7 @@ import { getOrCreateConversationSession, getWatchedThread, stopWatchingThread, s
 import { buildAssistantTurnMetadata } from "../../history/tool-trace.js";
 import { SlackThreadWatcher } from "./thread-watcher.js";
 import { SlackUserIdentities } from "./user-identities.js";
+import { PROGRESS_CLIENT_OPTIONS, createProgressUpdater } from "./progress-updater.js";
 import { appendSlackFooters, buildModelFooter, buildProgressLine, buildSlackBlocks, buildToolsFooter, planSlackReply } from "./status-formatter.js";
 import { handleReaction } from "../../runtime/skills/index.js";
 import { handleWatchdogReply } from "../../runtime/skills/watchdog.js";
@@ -288,6 +289,9 @@ export class SlackWorkspaceClient {
     this.botUserId = auth.user_id;
     this.botId = auth.bot_id || null;
     this.workspaceId = auth.team_id;
+    // Progress edits get their own client, with its own request queue: on a 429
+    // it drops the call instead of pausing the queue replies go through.
+    this.progressClient = new webApi.WebClient(this.botToken, PROGRESS_CLIENT_OPTIONS);
     this.userIdentities = new SlackUserIdentities({
       identities: this.userIdentityConfig,
       botClient: this.app.client,
@@ -301,6 +305,7 @@ export class SlackWorkspaceClient {
     this.threadWatcher = new SlackThreadWatcher({
       deployment: this.deployment,
       slackClient: this.app.client,
+      progressClient: this.progressClient,
       botUserId: this.botUserId,
       botToken: this.botToken,
       workspace: this.workspace,
@@ -943,28 +948,39 @@ export class SlackWorkspaceClient {
       });
     }
     const deferPlaceholder = Boolean(mentionsOther);
-    const updateProgress = async (toolEvent) => {
+    // Turns posted as a user identity keep that identity's client: only the
+    // author of a message can edit it.
+    const progressClient = identity ? client : (this.progressClient || client);
+    const progress = createProgressUpdater({
+      send: (text) => progressClient.chat.update({ channel: event.channel, ts: progressTs, text }),
+    });
+    let progressPosting = null;
+    const updateProgress = (toolEvent) => {
       toolEvents.push(toolEvent);
       if (deferPlaceholder) return;
-      try {
-        if (!progressTs) {
-          const posted = await client.chat.postMessage({
-            channel: event.channel,
-            thread_ts: replyThreadTs,
-            text: buildProgressLine(toolEvents),
-          });
-          progressTs = posted.ts;
-          this.ownPosts.remember(posted.ts);
-          return;
-        }
-        await client.chat.update({
-          channel: event.channel,
-          ts: progressTs,
-          text: buildProgressLine(toolEvents),
-        });
-      } catch {
-        // Progress display is best-effort.
+      if (progressTs) {
+        progress.update(buildProgressLine(toolEvents));
+        return;
       }
+      // No placeholder yet (its post failed): try once more, one post at a time.
+      progressPosting ||= client.chat.postMessage({
+        channel: event.channel,
+        thread_ts: replyThreadTs,
+        text: buildProgressLine(toolEvents),
+      }).then((posted) => {
+        progressTs = posted.ts;
+        this.ownPosts.remember(posted.ts);
+      }).catch(() => {
+        // Progress display is best-effort.
+      }).finally(() => {
+        progressPosting = null;
+      });
+    };
+    // Before the progress message becomes something else: drop queued edits and
+    // wait for the one in flight, so a late edit cannot overwrite the new text.
+    const finishProgress = async () => {
+      await progress.close();
+      await progressPosting;
     };
     if (!deferPlaceholder) {
       try {
@@ -985,6 +1001,8 @@ export class SlackWorkspaceClient {
     // carries the continuing progress. Best-effort throughout.
     const sendInterim = async (interimText) => {
       const formatted = slackifyMarkdown(interimText);
+      await progress.settle();
+      await progressPosting;
       let interimTs = progressTs;
       if (progressTs) {
         await client.chat.update({ channel: event.channel, ts: progressTs, text: formatted });
@@ -1039,6 +1057,7 @@ export class SlackWorkspaceClient {
         slackClient: client,
       });
     } catch (err) {
+      await finishProgress();
       this.logger.error?.(`[agents-gateway] handleTurn failed ws=${this.workspace} thread=${threadId}: ${err.stack || err.message}`);
       const detail = errorDetailLine(err);
       const errorText = `:warning: ${classifyErrorMessage(err)}${detail ? `\n_${detail}_` : ""}`;
@@ -1051,6 +1070,7 @@ export class SlackWorkspaceClient {
     } finally {
       await removeReaction(client, event, "eyes");
     }
+    await finishProgress();
 
     // Silent result: skill runner already posted the visible reply directly
     // (suggestion or auto-run announcement). Clean up the "thinking" placeholder
