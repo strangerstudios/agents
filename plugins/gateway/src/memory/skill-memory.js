@@ -99,7 +99,7 @@ export async function prepareSkillMemory({ deployment, workspace, skillName, sca
   if (scanMcp && mode !== "unscoped") {
     for (const finding of findHardcodedAutoMemMcp({ cwd })) {
       warnOnce(`${finding.file}:${finding.server}`,
-        `[skill-memory] ${finding.file} MCP server "${finding.server}" sets ${finding.keys.join(", ")} itself, so skill runs can reach AutoMem without the scoped proxy. Remove those values so the server inherits them from the skill env.`,
+        `[skill-memory] ${finding.file} MCP server "${finding.server}" sets ${finding.keys.join(", ")} itself. Depending on the MCP client, skill runs then bypass the scoped proxy or reach it with the wrong key (401s unless it is this gateway's own key). Remove those values so the server inherits them from the skill env.`,
         logger);
     }
   }

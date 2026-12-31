@@ -304,13 +304,24 @@ test("associate: both ends must be in scope and one must belong to the deploymen
   });
 });
 
-test("auth: missing, wrong, or real-key tokens get 401; X-API-Key with the run token works", async () => {
+test("auth: missing or wrong tokens get 401; X-API-Key with the run token works", async () => {
   seed();
   await withProxy(async ({ call }) => {
     assert.equal((await call("GET", "/recall?query=launch", { token: null })).status, 401);
     assert.equal((await call("GET", "/recall?query=launch", { token: "nope" })).status, 401);
-    assert.equal((await call("GET", "/recall?query=launch", { token: REAL_KEY })).status, 401);
     assert.equal((await call("GET", "/recall?query=launch", { header: "x-api-key" })).status, 200);
+  });
+});
+
+test("auth: the gateway's own key (hardcoded in a Claude MCP config) is accepted but still scoped", async () => {
+  seed();
+  await withProxy(async ({ call }) => {
+    const { status, data } = await call("GET", "/recall?query=botley%20secret%20launch%20portfolio&limit=50", { token: REAL_KEY });
+    assert.equal(status, 200);
+    assert.deepEqual(ids(data), ["a1", "a2", "pub"]);
+    assert.deepEqual(lastRequest("/recall").params.getAll("tags"), ["acme"]);
+    assert.equal((await call("POST", "/memory", { token: REAL_KEY, body: { content: "x", tags: ["ws:other"] } })).status < 300, true);
+    assert.ok(!lastRequest("/memory", "POST").body.tags.includes("ws:other"));
   });
 });
 
