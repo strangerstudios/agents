@@ -2,6 +2,11 @@
 
 All notable changes to Stranger Agents are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Skill runs no longer get 401s from AutoMem when the worker's Claude config hardcodes the gateway's AutoMem key in its memory MCP server. The scoped proxy now accepts that key and still applies the deployment's memory scope, and logs a warning to remove the literal key.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added

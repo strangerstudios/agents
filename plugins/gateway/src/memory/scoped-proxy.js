@@ -241,6 +241,9 @@ export async function startScopedAutoMemProxy({ upstream, apiKey, scope, logger 
   const base = String(upstream).replace(/\/+$/, "");
   const token = randomBytes(32).toString("hex");
   const expected = tokenDigest(token);
+  // A Claude MCP config that hardcodes the gateway's own key still lands here; scope it instead of failing.
+  const gatewayKey = tokenDigest(apiKey);
+  let warnedGatewayKey = false;
 
   async function callUpstream(method, path, { query, body } = {}) {
     const url = `${base}${path}${query ? `?${query}` : ""}`;
@@ -439,11 +442,17 @@ export async function startScopedAutoMemProxy({ upstream, apiKey, scope, logger 
   const sockets = new Set();
   const server = createServer(async (req, res) => {
     const presented = presentedToken(req);
-    if (!presented || !timingSafeEqual(tokenDigest(presented), expected)) {
+    const digest = presented ? tokenDigest(presented) : null;
+    const usedGatewayKey = Boolean(digest) && timingSafeEqual(digest, gatewayKey);
+    if (!digest || (!timingSafeEqual(digest, expected) && !usedGatewayKey)) {
       req.resume();
       logger.warn?.(`[skill-memory] proxy rejected unauthenticated ${req.method} deployment=${scope.deploymentId}`);
       send(res, 401, { status: "error", error: "Unauthorized" });
       return;
+    }
+    if (usedGatewayKey && !warnedGatewayKey) {
+      warnedGatewayKey = true;
+      logger.warn?.(`[skill-memory] skill run sent the gateway's AutoMem key instead of its run token (literal key in a Claude MCP config); scoped anyway deployment=${scope.deploymentId}`);
     }
     try {
       const out = await route(req);
