@@ -130,6 +130,28 @@ test("session cache applies ?after= deltas, preserves beforeCursor, and handles 
   sessionCache.clearSessionCache();
 });
 
+test("pending transcript reads leave cached messages, cursors, and freshness intact", async (t) => {
+  sessionCache.clearSessionCache();
+  t.after(() => sessionCache.clearSessionCache());
+  const cached = sessionCache.setCachedSession("t-pending", {
+    items: [{ id: "a1", role: "assistant", text: "Cached reply" }],
+    beforeCursor: "before-1",
+    liveCursor: "cur-1",
+    fetchedAt: 1000,
+  });
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    items: [], pending: true, live_cursor: "pending-cursor",
+  }));
+
+  for (const opts of [{ limit: 60 }, { after: "cur-1" }]) {
+    const result = await sessionCache.fetchSessionTranscript("t-pending", opts);
+    assert.equal(result.data?.pending, true);
+    assert.equal(sessionCache.getCachedSession("t-pending"), cached);
+  }
+  await sessionCache.fetchSessionTranscript("t-not-cached");
+  assert.equal(sessionCache.getCachedSession("t-not-cached"), null);
+});
+
 test("prefetchSession deduplicates in-flight fetches and uses ?after= when cursor is cached", async () => {
   sessionCache.clearSessionCache();
   sessionCache.setSessionCacheUser("alice@example.com");

@@ -57,7 +57,8 @@ function withoutDialog(p: PaneState | null | undefined): PaneState | null {
   return p ? { ...p, dialog_text: null, dialog_active_tab: null, dialog_questions: null } : null;
 }
 type Item = { id: string; role: "user" | "assistant" | "tool" | "system"; text: string; tool?: ToolInfo; ts?: string | null; from?: string | null };
-type Transcript = { items: Item[]; before_cursor?: string | null; live_cursor?: string; reset?: boolean; reset_reason?: "file" | "rewrite" };
+type Transcript = { items: Item[]; before_cursor?: string | null; live_cursor?: string; reset?: boolean; reset_reason?: "file" | "rewrite"; pending?: boolean };
+const FIRST_TRANSCRIPT_GRACE_MS = 20_000;
 export type SessionInfo = { harness: string; model: string | null; cwd: string; closed_at: string | null; pending_prompt?: string | null };
 
 export type SessionVoiceSnapshot = {
@@ -404,6 +405,12 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
           const data = fetched.data as Transcript;
           if (!isCurrent() || !mountedRef.current || threadIdRef.current !== reqThread || gen !== getSessionCacheGeneration() || tGen !== getSessionThreadGeneration(reqThread)) return;
           setDenied(false);
+          // A pending reply is not an empty transcript. Preserve any visible history and
+          // keep the initial-load retry active if there is none yet.
+          if (data.pending) {
+            if (itemsRef.current.length === 0 && !beforeCursorRef.current) setLoaded(false);
+            return;
+          }
           setNoTranscript(false);
           setLoaded(true);
           if (!after || data.reset) {
@@ -491,7 +498,7 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
       clearDeniedState(fetched.status);
       return;
     }
-    if (tGen !== getSessionThreadGeneration(reqThread) || !fetched.data) return;
+    if (tGen !== getSessionThreadGeneration(reqThread) || !fetched.data || fetched.data.pending) return;
     const data = fetched.data as Transcript;
     const prev = itemsRef.current;
     const seen = new Set(prev.map((p) => p.id));
@@ -701,11 +708,21 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
   // Starting up: follow the session until the harness picks up the first message.
   const closed = !!info?.closed_at;
   const transcriptStarted = hasSessionTranscriptStarted(items, beforeCursor);
-  const awaitingFirst = !!pendingStart && !pendingStart.starting && !closed && (info?.harness ?? harnessId) !== "shell" && !transcriptStarted;
+  const awaitingFirst = !denied && !closed && activeHarness !== "shell" && !transcriptStarted
+    && (!!(pendingStart && !pendingStart.starting) || !!info?.pending_prompt);
   useEffect(() => {
     if (!pendingStart || pendingStart.starting) return;
     if (transcriptStarted || closed) onPendingStartResolvedRef.current?.();
   }, [pendingStart, transcriptStarted, closed]);
+  // An acknowledged start is not proof the harness is still booting. Keep the first prompt
+  // and the transcript retries, but offer the terminal if the log takes too long to appear.
+  const [firstTranscriptTimedOut, setFirstTranscriptTimedOut] = useState(false);
+  useEffect(() => {
+    if (!awaitingFirst) { setFirstTranscriptTimedOut(false); return; }
+    const timer = setTimeout(() => setFirstTranscriptTimedOut(true), FIRST_TRANSCRIPT_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [awaitingFirst]);
+  const firstTranscriptStalled = awaitingFirst && firstTranscriptTimedOut;
   useEffect(() => {
     if (!awaitingFirst) return;
     const kick = () => {
@@ -1176,7 +1193,7 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
             <p className="self-center py-16 text-center text-sm" style={{ color: "var(--fg-text-dim)" }}>
               {activeHarness === "shell" ? "Shell sessions don\u2019t have a transcript to view read-only." : "No transcript to show yet."}
             </p>
-          ) : !readOnly && (showScreen || (noTranscript && items.length === 0 && !firstPrompt)) ? (
+          ) : !readOnly && (showScreen || (noTranscript && items.length === 0 && !firstPrompt && !awaitingFirst)) ? (
             <div className="flex flex-col gap-1">
               <pre
                 ref={termRef}
@@ -1202,7 +1219,7 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
               {beforeCursor && (
                 <button className="self-center text-xs transition hover:opacity-70" onClick={() => void loadEarlier()} style={{ color: "var(--fg-text-muted)" }} type="button">Load earlier</button>
               )}
-              {!closed && loaded && !shownItems.length && !firstPrompt && !pendingShown.length && status !== "working" && (
+              {!closed && loaded && !shownItems.length && !firstPrompt && !awaitingFirst && !pendingShown.length && status !== "working" && (
                 <p className="self-center py-16 text-sm" style={{ color: "var(--fg-text-dim)" }}>New session · {harness}. Ask away.</p>
               )}
               {groupItems(shownItems).map((it) => {
@@ -1289,8 +1306,16 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
                   <CollapsibleUserText sendKey={sentMessageKey(threadId, p.text)} id={`${threadId}:pending:${p.id}`} text={p.text} />
                 </div>
               ))}
+              {firstTranscriptStalled && (
+                <div role="status" className="flex max-w-full flex-wrap items-baseline gap-x-3 gap-y-1 self-start rounded-2xl border px-4 py-2.5 text-sm" style={{ background: "var(--fg-assistant-bg)", borderColor: "var(--fg-assistant-border)", color: "var(--fg-text-muted)" }}>
+                  <span>Chat is still waiting for the transcript.</span>
+                  {!readOnly && onOpenTerminal && (
+                    <button className="underline underline-offset-2" onClick={onOpenTerminal} type="button">Open Terminal</button>
+                  )}
+                </div>
+              )}
               {/* What the harness is doing now: working status, live step checklist, and background tasks. */}
-              {!closed && (status === "working" || (firstPrompt && status !== "blocked") || (!firstPrompt && info?.pending_prompt && status !== "blocked")) && (
+              {!closed && (status === "working" || (!firstTranscriptStalled && (firstPrompt || awaitingFirst) && status !== "blocked")) && (
                 <div aria-live="polite" className="flex max-w-full flex-col gap-1.5 self-start rounded-2xl border px-4 py-2.5 text-sm" style={{ background: "var(--fg-assistant-bg)", borderColor: "var(--fg-assistant-border)", color: "var(--fg-text-muted)" }}>
                   <div className="flex items-center gap-2">
                     <span aria-hidden className="h-2.5 w-2.5 shrink-0 animate-spin rounded-full border-[1.5px]" style={{ borderColor: "var(--fg-accent)", borderTopColor: "transparent" }} />

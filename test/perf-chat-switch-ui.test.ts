@@ -250,6 +250,76 @@ test("DecisionsPanel: concurrent Open 403 blocks delayed Resolved 200, and Resol
   }
 });
 
+for (const mode of ["no_transcript", "pending", "unreachable"] as const) {
+  test(`SessionView: a stalled first transcript (${mode}) offers Terminal and recovers without a reload`, async (t) => {
+    sessionCache.clearSessionCache();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    t.mock.getter(document, "visibilityState", () => "visible");
+    let recovered = false;
+    let resolved = 0;
+    let screenReads = 0;
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/transcript")) {
+        if (recovered) return Response.json({ items: [
+          { id: "u1", role: "user", text: "First prompt" },
+          { id: "a1", role: "assistant", text: "Recovered reply" },
+        ] });
+        if (mode === "no_transcript") return Response.json({ code: mode }, { status: 404 });
+        if (mode === "unreachable") throw new TypeError("Transcript temporarily unreachable");
+        return Response.json({ items: [], pending: true, live_cursor: "pending-cursor" });
+      }
+      if (url.endsWith("/screen")) return Response.json({ text: `Live pane ${++screenReads}` });
+      return Response.json({ session: { harness: "claude", model: null, cwd: "/workspace", closed_at: null }, pane: null });
+    });
+
+    const pendingStart = { text: "First prompt", starting: false };
+    const draw = (showTerminal = false) => root.render(React.createElement(SessionView, {
+      threadId: "t-stalled", harnessId: "claude", status: "idle", liveTick: "start",
+      pendingStart, showTerminal, onOpenTerminal: () => draw(true),
+      onPendingStartResolved: () => { resolved++; },
+    }));
+    const tick = (ms: number) => act(async () => { t.mock.timers.tick(ms); });
+    const terminalButton = () => [...container.querySelectorAll("button")].find((b) => b.textContent === "Open Terminal");
+
+    try {
+      await act(async () => { draw(); });
+      await tick(0);
+      await tick(19_999);
+      assert.match(container.textContent ?? "", /Getting Claude Code set up/);
+      assert.equal(terminalButton(), undefined);
+      await tick(1);
+      assert.match(container.textContent ?? "", /Chat is still waiting for the transcript/);
+      assert.doesNotMatch(container.textContent ?? "", /Getting Claude Code set up/);
+      assert.match(container.textContent ?? "", /First prompt/);
+      assert.ok(terminalButton());
+      assert.equal(resolved, 0);
+      await act(async () => { terminalButton()!.click(); });
+      await tick(3000);
+      assert.match(container.querySelector("pre")?.textContent ?? "", /Live pane/);
+      const previousReads = screenReads;
+      await tick(3000);
+      assert.ok(screenReads > previousReads, "terminal stays live while idle");
+      await act(async () => { draw(false); });
+      assert.ok(terminalButton(), "switching back shows Chat again while it waits");
+
+      recovered = true;
+      await tick(1500);
+      assert.match(container.textContent ?? "", /Recovered reply/);
+      assert.equal(container.textContent?.match(/First prompt/g)?.length, 1);
+      assert.equal(terminalButton(), undefined);
+      assert.equal(resolved, 1);
+    } finally {
+      await act(async () => { root.unmount(); });
+      container.remove();
+      sessionCache.clearSessionCache();
+    }
+  });
+}
+
 // ─── 2. SessionView: loadEarlier across 403 denial + loadEarlier 403 itself ───
 
 test("SessionView: in-flight loadEarlier cannot restore state after 403 denial, and loadEarlier 403 evicts & clears", async () => {

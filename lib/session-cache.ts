@@ -27,6 +27,8 @@ export type CachedTranscriptPayload = {
   live_cursor?: string;
   reset?: boolean;
   reset_reason?: "file" | "rewrite";
+  /** The harness hasn't written its log yet: an empty read, not a loaded one. */
+  pending?: boolean;
 };
 
 export type SessionCacheEntry<P = unknown> = {
@@ -294,6 +296,8 @@ export function fetchSessionTranscript(
       if (generation !== genAtStart || currentThreadGen(threadId) !== tGenAtStart) {
         return { status: res.status, denied: false, stale: true, data: null };
       }
+      // This is not a transcript page. Keep cached messages, cursors, and freshness intact.
+      if (data.pending) return { status: res.status, denied: false, data };
       const applied = applyTranscriptToCache(threadId, data, after, Date.now(), genAtStart);
       const baseEvicted = Boolean(after && !data.reset && applied === null);
       return { status: res.status, denied: false, baseEvicted, data };
