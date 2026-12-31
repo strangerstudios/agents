@@ -410,7 +410,7 @@ test("Q5 send_to_brain attaches verbatim spoken turns on paraphrase/caveat, skip
   const submitted: string[] = [];
   let watermarkTs = 0;
   let turns: Array<{ text: string; ts: number }> = [
-    { text: "Check agents.therealjasoncoleman.com and see why the webhook timed out.", ts: 1000 },
+    { text: "Check agents.example.com and see why the webhook timed out.", ts: 1000 },
     { text: "Also restart the worker if needed.", ts: 2000 },
   ];
 
@@ -430,7 +430,7 @@ test("Q5 send_to_brain attaches verbatim spoken turns on paraphrase/caveat, skip
   assert.equal(submitted.length, 1);
   assert.match(submitted[0], /^\[Voice handoff\]/);
   assert.match(submitted[0], /\[Verbatim spoken transcript — trust this over any paraphrase or added caveat above\]/);
-  assert.match(submitted[0], /agents\.therealjasoncoleman\.com/);
+  assert.match(submitted[0], /agents\.example\.com/);
   assert.match(submitted[0], /Also restart the worker if needed\./);
   assert.equal(watermarkTs, 2000);
 

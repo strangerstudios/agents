@@ -285,7 +285,7 @@ test("Live hook: Q5 verbatim handoff + ASR vocab echo drop, M1 dynamic 500ms Amb
         maxDurationMs: 900_000,
         model: "gpt-realtime-2.1-mini",
         voice: "marin",
-        asrVocabTerms: ["flint", "agents.therealjasoncoleman.com", "stranger agents"],
+        asrVocabTerms: ["flint", "agents.example.com", "stranger agents"],
       });
     }
     if (url.includes("/api/voice/realtime/instructions")) {
@@ -359,13 +359,13 @@ test("Live hook: Q5 verbatim handoff + ASR vocab echo drop, M1 dynamic 500ms Amb
     assert.ok(remoteAudio);
     assert.equal(Number(remoteAudio.volume.toFixed(2)), 0.9);
 
-    // Q5: ASR vocab echo ("flint, agents.therealjasoncoleman.com, stranger agents") is dropped by dropPromptEcho!
+    // Q5: ASR vocab echo ("flint, agents.example.com, stranger agents") is dropped by dropPromptEcho!
     sentEvents.length = 0;
     await act(async () => {
       emitLiveEvent?.({
         type: "conversation.item.input_audio_transcription.completed",
         item_id: "item_echo",
-        transcript: "flint, agents.therealjasoncoleman.com, stranger agents",
+        transcript: "flint, agents.example.com, stranger agents",
         logprobs: [{ logprob: -0.1 }],
       });
     });
@@ -380,7 +380,7 @@ test("Live hook: Q5 verbatim handoff + ASR vocab echo drop, M1 dynamic 500ms Amb
       emitLiveEvent?.({
         type: "conversation.item.input_audio_transcription.completed",
         item_id: "item_real_1",
-        transcript: "Flint check agents.therealjasoncoleman.com and restart the worker.",
+        transcript: "Flint check agents.example.com and restart the worker.",
         logprobs: [{ logprob: -0.1 }],
       });
     });
@@ -396,7 +396,7 @@ test("Live hook: Q5 verbatim handoff + ASR vocab echo drop, M1 dynamic 500ms Amb
     await flushTicks();
     assert.equal(submittedToBrain.length, 1);
     assert.match(submittedToBrain[0], /\[Verbatim spoken transcript — trust this over any paraphrase or added caveat above\]/);
-    assert.match(submittedToBrain[0], /agents\.therealjasoncoleman\.com and restart the worker/);
+    assert.match(submittedToBrain[0], /agents\.example\.com and restart the worker/);
 
     // M1: Dynamic 500ms interrupt VAD during Ambient Live output_audio_buffer.started -> restored on stopped
     sentEvents.length = 0;

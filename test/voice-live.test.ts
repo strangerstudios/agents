@@ -438,7 +438,7 @@ test("junkVerdict and turnIgnoreVerdict return structured codes with 100% parity
 });
 
 test("dropPromptEcho catches bare and prefixed Domain terms ASR prompt echoes while passing normal speech", () => {
-  const vocab = new Set(["flint", "stranger agents", "agents.therealjasoncoleman.com", "automem"]);
+  const vocab = new Set(["flint", "stranger agents", "agents.example.com", "automem"]);
 
   // Bare and prefixed echoes must be dropped
   assert.equal(live.dropPromptEcho("Domain terms.", vocab), "");
@@ -446,7 +446,7 @@ test("dropPromptEcho catches bare and prefixed Domain terms ASR prompt echoes wh
   assert.equal(live.dropPromptEcho("Domain terms: Flint.", vocab), "");
   assert.equal(live.dropPromptEcho("Domain terms: Flint, Stranger Agents.", vocab), "");
   assert.equal(
-    live.dropPromptEcho("Domain terms: Flint, Stranger Agents, agents.therealjasoncoleman.com, AutoMem.", vocab),
+    live.dropPromptEcho("Domain terms: Flint, Stranger Agents, agents.example.com, AutoMem.", vocab),
     "",
   );
   assert.equal(live.junkVerdict("Domain terms: Flint.", -0.1, { vocabTerms: vocab }).code, "echo");

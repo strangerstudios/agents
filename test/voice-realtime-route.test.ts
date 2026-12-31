@@ -863,7 +863,7 @@ test("Q5+M2 POST /api/voice/realtime/session applies per-agent voice, ASR vocab 
       agentVoice: "ash",
       agentVoiceInstructions: "Direct, dry basement daemon tone.",
       appName: "Stranger Agents",
-      appUrl: "https://agents.therealjasoncoleman.com",
+      appUrl: "https://agents.example.com",
       workspaceName: "pmpro-core",
     }),
     fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
@@ -885,7 +885,7 @@ test("Q5+M2 POST /api/voice/realtime/session applies per-agent voice, ASR vocab 
     const j1 = (await r1.json()) as { voice: string; asrVocabTerms: string[] };
     assert.equal(j1.voice, "ash");
     assert.ok(j1.asrVocabTerms.includes("flint"));
-    assert.ok(j1.asrVocabTerms.includes("agents.therealjasoncoleman.com"));
+    assert.ok(j1.asrVocabTerms.includes("agents.example.com"));
     assert.ok(j1.asrVocabTerms.includes("pmpro-core"));
     assert.ok(j1.asrVocabTerms.includes("automem"));
 
@@ -894,7 +894,7 @@ test("Q5+M2 POST /api/voice/realtime/session applies per-agent voice, ASR vocab 
       audio: { input: { transcription: { language?: string; prompt?: string } }; output: { voice: string; speed?: number } };
     };
     assert.equal(s1.audio.input.transcription.language, "en");
-    assert.match(String(s1.audio.input.transcription.prompt), /agents\.therealjasoncoleman\.com/);
+    assert.match(String(s1.audio.input.transcription.prompt), /agents\.example\.com/);
     assert.match(String(s1.audio.input.transcription.prompt), /Paid Memberships Pro/);
     assert.match(s1.instructions, /Direct, dry basement daemon tone\./);
 
