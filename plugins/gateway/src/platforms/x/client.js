@@ -668,14 +668,17 @@ export class XClient {
     const rawText = String(ev?.text || "").trim();
     const senderLabel = username ? `@${username}` : senderId;
     const relayKey = `x:dm:${dmConversationId}`;
+    const relayDm = this.shouldRelayDm(resolution);
 
     if (!isDmAllowed(this.deployment, this.settings.workspace, resolution)) {
       this.logger.log?.(`[agents-gateway][x] DM ACL refused sender=${senderId} profile=${resolution.profileName}`);
-      await this.relay?.relayInbound(relayKey, rawText, {
-        sender: senderLabel,
-        label: "X DM",
-        note: "skipped: dm acl",
-      });
+      if (relayDm) {
+        await this.relay?.relayInbound(relayKey, rawText, {
+          sender: senderLabel,
+          label: "X DM",
+          note: "skipped: dm acl",
+        });
+      }
       return false;
     }
 
@@ -685,11 +688,13 @@ export class XClient {
       this.logger.log?.(
         `[agents-gateway][x] DM allowlist skip sender=${senderId}${username ? ` (@${username})` : ""} event=${eventId}`,
       );
-      await this.relay?.relayInbound(relayKey, rawText, {
-        sender: senderLabel,
-        label: "X DM",
-        note: "skipped: allowlist",
-      });
+      if (relayDm) {
+        await this.relay?.relayInbound(relayKey, rawText, {
+          sender: senderLabel,
+          label: "X DM",
+          note: "skipped: allowlist",
+        });
+      }
       return false;
     }
     if (dmMode === "following" && !explicitlyAllowed) {
@@ -698,19 +703,23 @@ export class XClient {
         this.logger.log?.(
           `[agents-gateway][x] DM following-only skip sender=${senderId}${username ? ` (@${username})` : ""} event=${eventId}`,
         );
-        await this.relay?.relayInbound(relayKey, rawText, {
-          sender: senderLabel,
-          label: "X DM",
-          note: "skipped: not following",
-        });
+        if (relayDm) {
+          await this.relay?.relayInbound(relayKey, rawText, {
+            sender: senderLabel,
+            label: "X DM",
+            note: "skipped: not following",
+          });
+        }
         return false;
       }
     }
 
-    await this.relay?.relayInbound(relayKey, rawText, {
-      sender: senderLabel,
-      label: "X DM",
-    });
+    if (relayDm) {
+      await this.relay?.relayInbound(relayKey, rawText, {
+        sender: senderLabel,
+        label: "X DM",
+      });
+    }
     this.enqueue({
       kind: "dm",
       event: ev,
@@ -723,6 +732,10 @@ export class XClient {
       resolution,
     });
     return true;
+  }
+
+  shouldRelayDm(resolution) {
+    return resolution?.permissionLevel !== "admin" || this.settings.dms?.relayAdminDms === true;
   }
 
   enqueue(item) {
@@ -1224,10 +1237,12 @@ export class XClient {
     const storedContent = [textSummary, attachmentNote].filter(Boolean).join("\n");
 
     this.recordReplySent({ authorId });
-    await this.relay?.relayOutbound(`x:dm:${dmConversationId}`, storedContent, {
-      recipient: authorUsername ? `@${authorUsername}` : authorId,
-      label: "X DM",
-    });
+    if (this.shouldRelayDm(resolution)) {
+      await this.relay?.relayOutbound(`x:dm:${dmConversationId}`, storedContent, {
+        recipient: authorUsername ? `@${authorUsername}` : authorId,
+        label: "X DM",
+      });
+    }
     this.logger.log?.(
       `[agents-gateway] x dm reply ws=${workspace} conv=${dmConversationId} chunks=${sentIds.length} media=${mediaIds.length} session=${session?.id || "-"} model=${turnResult?.model || "-"} tier=${turnResult?.tier || "fixed"}`,
     );
@@ -1480,10 +1495,12 @@ export class XClient {
       this.logger.log?.(
         `[agents-gateway][x] DM skipped ${guard.reason} sender=${authorId} conv=${dmConversationId} event=${eventId}`,
       );
-      await this.relay?.relayOutbound(`x:dm:${dmConversationId}`, `(no DM reply sent — ${guard.reason})`, {
-        recipient: authorUsername ? `@${authorUsername}` : authorId,
-        label: "X DM",
-      });
+      if (this.shouldRelayDm(resolution)) {
+        await this.relay?.relayOutbound(`x:dm:${dmConversationId}`, `(no DM reply sent — ${guard.reason})`, {
+          recipient: authorUsername ? `@${authorUsername}` : authorId,
+          label: "X DM",
+        });
+      }
       return;
     }
 

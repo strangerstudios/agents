@@ -128,11 +128,12 @@ export function createXMessenger(xClient, {
     },
 
     async relayPrivate(message) {
+      if (isDM && !xClient.shouldRelayDm?.(resolution)) return;
       await xClient.relay?.relayOutbound(relayKey, String(message || ""), { recipient, label: relayLabel });
     },
 
     async postFailure({ publicText, internalReason = "", skillName = null } = {}) {
-      if (internalReason) {
+      if (internalReason && (!isDM || xClient.shouldRelayDm?.(resolution))) {
         await xClient.relay?.relayOutbound(
           relayKey,
           `(skill ${skillName || "job"} failed — ${internalReason})`,

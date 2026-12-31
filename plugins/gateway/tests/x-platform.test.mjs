@@ -1041,6 +1041,7 @@ test("XClient: ActivityRelay mirrors mentions, DMs, replies, and skipped notices
   const deployment = makeDeployment({
     people: {
       alice: { x_ids: { global: "1001" }, admin: true },
+      bob: { x_ids: { global: "1002" }, admin: false },
     },
     acl: {
       workspaces: { "x-relay-test": { default_group: "chat" } },
@@ -1055,8 +1056,8 @@ test("XClient: ActivityRelay mirrors mentions, DMs, replies, and skipped notices
       const payload = JSON.parse(init.body);
       return jsonResponse({ data: { id: "9901", text: payload.text } }, 201);
     }
-    if (u.pathname === "/2/dm_conversations/500-1001/messages" && init.method === "POST") {
-      return jsonResponse({ data: { dm_event_id: "9902", dm_conversation_id: "500-1001" } }, 201);
+    if ((u.pathname === "/2/dm_conversations/500-1001/messages" || u.pathname === "/2/dm_conversations/500-1002/messages") && init.method === "POST") {
+      return jsonResponse({ data: { dm_event_id: "9902", dm_conversation_id: u.pathname.split("/")[3] } }, 201);
     }
     return jsonResponse({}, 404);
   };
@@ -1082,6 +1083,7 @@ test("XClient: ActivityRelay mirrors mentions, DMs, replies, and skipped notices
 
   const usersById = new Map([
     ["1001", { id: "1001", username: "alice", name: "Alice" }],
+    ["1002", { id: "1002", username: "bob", name: "Bob" }],
     ["2009", { id: "2009", username: "rando", name: "Rando" }],
   ]);
 
@@ -1091,8 +1093,10 @@ test("XClient: ActivityRelay mirrors mentions, DMs, replies, and skipped notices
   assert.equal(await client.acceptMention({ id: "811", text: "@botley hello there", author_id: "1001", conversation_id: "811" }, { usersById }), true);
   // Unknown DM -> relayed as skipped: allowlist.
   assert.equal(await client.acceptDmEvent({ id: "812", text: "secret", sender_id: "2009", dm_conversation_id: "500-2009" }, { usersById }), false);
-  // Allowed DM -> inbound + outbound relayed in DM thread.
-  assert.equal(await client.acceptDmEvent({ id: "813", text: "dm question", sender_id: "1001", dm_conversation_id: "500-1001" }, { usersById }), true);
+  // Non-admin allowed DM -> inbound + outbound relayed in DM thread.
+  assert.equal(await client.acceptDmEvent({ id: "813", text: "dm question", sender_id: "1002", dm_conversation_id: "500-1002" }, { usersById }), true);
+  // Admin DM -> answered on X, NOT echoed back into the admin's relay channel by default.
+  assert.equal(await client.acceptDmEvent({ id: "814", text: "admin private dm", sender_id: "1001", dm_conversation_id: "500-1001" }, { usersById }), true);
 
   await client.whenIdle();
   await client.stop();
@@ -1106,12 +1110,13 @@ test("XClient: ActivityRelay mirrors mentions, DMs, replies, and skipped notices
 
   assert.match(relayPosts[2].text, /@rando.*X DM · skipped: allowlist/);
 
-  assert.match(relayPosts[3].text, /@alice.*X DM/);
+  assert.match(relayPosts[3].text, /@bob.*X DM/);
 
   const replyTexts = relayPosts.slice(4).map((p) => p.text).join("\n");
   assert.match(replyTexts, /Tweet reply: hello there/);
   assert.match(replyTexts, /https:\/\/x\.com\/i\/status\/9901/);
   assert.match(replyTexts, /DM reply: dm question/);
+  assert.ok(!relayPosts.some((p) => p.text.includes("admin private dm")));
 
   // Mention reply threads onto mention inbound; DM reply threads onto DM inbound.
   const mentionReply = relayPosts.find((p) => p.text.includes("Tweet reply"));
