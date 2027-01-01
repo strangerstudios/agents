@@ -689,8 +689,10 @@ test("Q3 + M2 VoiceOrbDock: single sr-only live region, Alt+Shift+V/M shortcuts,
     assert.ok(dictateBtn?.className.includes("min-h-[26px]"));
     assert.ok(liveBtn?.className.includes("min-h-[26px]"));
 
-    // M2: Active override chip + toast render in dock
-    assert.ok(container.textContent?.includes("1.15× · Direct · 80%"));
+    // M2: Active override summary lives in Settings gear tooltip (no inline settings chip clutter); actionable toast still renders
+    const settingsBtnForTip = container.querySelector('button[aria-label="Voice settings"]') as HTMLButtonElement | null;
+    assert.equal(settingsBtnForTip?.title, "Voice settings — 1.15× · Direct · 80%");
+    assert.equal(container.querySelector('button[aria-label*="Voice output overrides"]'), null);
     assert.ok(container.textContent?.includes("Voice: 1.15× · Direct"));
 
     // Q3: Alt+Shift+V calls bargeIn() when speaking; Alt+Shift+M calls toggleMute()

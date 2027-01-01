@@ -264,6 +264,17 @@ test("Scenario 1: 5-state TalkingOrb grammar transitions cleanly across standby,
     await page.locator('button[aria-label="Start voice chat"]').click();
     diag.mark("clicked-start-voice");
 
+    // 0. Clicking Voice in Ambient Dictate starts awake immediately (Listening · Ns, 5 mic bars, no Wake button).
+    await waitForOrbMode(page, "listening");
+    await waitForDockText(page, "Listening ·");
+    assert.equal(await page.locator('button[aria-label="Wake Botley"]').count(), 0, "Wake button must not show while start-awake listening");
+    assert.equal(await page.locator('[data-orb-visual="mic-bars"]').count(), 1);
+    await assertDockControlsDoNotOverlap(page);
+    diag.mark("observed-start-awake");
+
+    // Put into Standby via Alt+Shift+V so we verify the full standby -> standby-hearing -> wake-word -> thinking -> speaking -> listening cycle.
+    await page.keyboard.press("Alt+Shift+KeyV");
+
     // 1. Standby state
     await waitForOrbMode(page, "standby");
     await waitForDockText(page, "Standing by");
@@ -279,7 +290,8 @@ test("Scenario 1: 5-state TalkingOrb grammar transitions cleanly across standby,
     diag.mark("speaking-wake-command");
     const speechPromise = mic.speak({ durationMs: 800, amplitude: 0.5, waitForEnd: true });
     await waitForOrbMode(page, "standby-hearing");
-    await waitForDockText(page, "Hearing you…");
+    await waitForDockText(page, 'Checking for "Botley"…');
+    await waitForDockText(page, "Tap Wake to talk directly");
     await speechPromise;
 
     // 3. After cadence silence (1.4s in quick), transcribe finishes and chat enters thinking
@@ -385,6 +397,11 @@ test("Scenario 2: Ambient Dictate softens Wake without layout jump during captur
     const wakeBtn = dock.locator('button[aria-label="Wake Botley"]');
 
     await page.locator('button[aria-label="Start voice chat"]').click();
+    // Clicking Voice starts awake (no Wake button); press Alt+Shift+V to enter Standby cleanly.
+    await waitForOrbMode(page, "listening");
+    await waitForDockText(page, "Listening ·");
+    assert.equal(await wakeBtn.count(), 0, "Wake button must not show while start-awake listening");
+    await page.keyboard.press("Alt+Shift+KeyV");
     await waitForOrbMode(page, "standby");
     await waitForDockText(page, "Standing by");
     await waitForDockText(page, 'Say "Botley" or tap Wake');
@@ -396,14 +413,16 @@ test("Scenario 2: Ambient Dictate softens Wake without layout jump during captur
     const baselineDockBox = await dock.boundingBox();
     assert.ok(baselineWakeBox && baselineDockBox, "Standby Wake button and dock must have valid geometry");
 
-    // 1. Unaddressed speech starts -> standby-hearing, NO "Standing by", Wake softened with zero layout jump
+    // 1. Unaddressed speech starts -> standby-hearing, NO visible "Standing by" / "Hearing you", Wake softened with zero layout jump
     diag.mark("unaddressed-speech-start");
     const chatterSpeech = mic.speak({ durationMs: 750, amplitude: 0.48, waitForEnd: true });
     await waitForOrbMode(page, "standby-hearing");
-    await waitForDockText(page, "Hearing you…");
-    assert.equal((await dock.textContent())?.includes("Standing by"), false, "Must NOT show 'Standing by' while capturing");
+    await waitForDockText(page, 'Checking for "Botley"…');
+    await waitForDockText(page, "Tap Wake to talk directly");
+    assert.equal((await dock.innerText()).includes("Standing by"), false, "Must NOT show 'Standing by' while capturing");
+    assert.equal((await dock.innerText()).includes("Hearing you"), false, "Must NOT show 'Hearing you' in standby");
     assert.equal(await wakeBtn.getAttribute("data-wake-busy"), "true", "Wake must be softened with data-wake-busy='true' while capturing");
-    assert.equal(await wakeBtn.getAttribute("title"), "Hearing you — click to wake immediately");
+    assert.equal(await wakeBtn.getAttribute("title"), 'Checking for "Botley" — click to wake immediately');
 
     const captureWakeBox = await wakeBtn.boundingBox();
     assert.ok(captureWakeBox, "Wake button remains mounted to prevent layout jump");
@@ -414,11 +433,11 @@ test("Scenario 2: Ambient Dictate softens Wake without layout jump during captur
     );
     await chatterSpeech;
 
-    // 2. Silence commits clip -> /api/transcribe is gated in-flight -> Checking wake word…, still NO "Standing by"
+    // 2. Silence commits clip -> /api/transcribe is gated in-flight -> Checking for "Botley"…, still NO visible "Standing by"
     await routes.waitForTranscribeCall(0, 10_000);
-    await waitForDockText(page, "Checking wake word…");
+    await waitForDockText(page, 'Checking for "Botley"…');
     assert.equal(await dock.locator("[data-orb-mode]").getAttribute("data-orb-mode"), "standby-hearing");
-    assert.equal((await dock.textContent())?.includes("Standing by"), false, "Must NOT show 'Standing by' while checking wake word");
+    assert.equal((await dock.innerText()).includes("Standing by"), false, "Must NOT show 'Standing by' while checking wake word");
     assert.equal(await wakeBtn.getAttribute("data-wake-busy"), "true", "Wake stays softened while checking wake word");
     diag.mark("unaddressed-checking-wake");
 
@@ -475,7 +494,7 @@ test("Scenario 3: Ambient Dictate 'Stop' during active TTS playback interrupts i
     },
     routeOpts: {
       transcriptions: [
-        "Botley, read me the long deployment report",
+        "read me the long deployment report",
         "Stop",
       ],
       chatReply: "Here is the detailed deployment report covering build artifacts, migrations, and post-deploy checks across every environment.",
@@ -489,9 +508,11 @@ test("Scenario 3: Ambient Dictate 'Stop' during active TTS playback interrupts i
     const { page, mic, routes, diag } = handle;
 
     await page.locator('button[aria-label="Start voice chat"]').click();
-    await waitForOrbMode(page, "standby");
+    // Ambient Dictate starts awake immediately: user can speak without saying "Botley".
+    await waitForOrbMode(page, "listening");
+    await waitForDockText(page, "Listening ·");
 
-    // 1. Trigger a long spoken reply
+    // 1. Trigger a long spoken reply immediately without needing the wake word
     diag.mark("requesting-long-tts");
     await mic.speak({ durationMs: 700, amplitude: 0.48, waitForEnd: true });
     await routes.waitForTranscribeCall(0, 10_000);
@@ -695,9 +716,19 @@ test("Scenario 4: Orchestrator defaults to Quiet, queues unsolicited worker upda
       const btn = verbosityGroup.getByRole("button", { name: tier });
       await btn.click();
       assert.equal(await btn.getAttribute("aria-pressed"), "true", `Verbosity "${tier}" button should be pressed`);
-      await dock
-        .locator(`button[aria-label*="Voice output overrides: ${tier}"]`)
-        .waitFor({ state: "visible", timeout: 5_000 });
+      assert.equal(
+        await dock.locator('button[aria-label*="Voice output overrides"]').count(),
+        0,
+        "Inline Voice output overrides pill must not clutter the dock header",
+      );
+      await page.waitForFunction(
+        (expected) => {
+          const trigger = document.querySelector('[role="region"][aria-label="Voice chat"] button[aria-label="Voice settings"]');
+          return trigger?.getAttribute("title")?.includes(expected) ?? false;
+        },
+        `Voice settings — ${tier}`,
+        { timeout: 5_000 },
+      );
     }
 
     await dialog.locator('button[aria-label="Close voice settings"]').click();
@@ -730,6 +761,8 @@ test("Scenario 5: Diagnostic tracer records timestamped DOM/orb-state transition
   try {
     const { page, mic, routes, diag } = handle;
     await page.locator('button[aria-label="Start voice chat"]').click();
+    await waitForOrbMode(page, "listening");
+    await page.keyboard.press("Alt+Shift+KeyV");
     await waitForOrbMode(page, "standby");
     diag.mark("entered-standby");
 

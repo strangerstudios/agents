@@ -1167,6 +1167,11 @@ test("Advisor R1 M4: Dictate user_active deferral retries and flushes after spee
       await latestVoice.start();
     });
     await flushTicks(4);
+    // Enter Ambient Standby so unaddressed speech below is discarded without submitting.
+    await act(async () => {
+      latestVoice.sleepAmbient();
+    });
+    await flushTicks(2);
 
     // 1. User begins speaking (loud mic RMS triggers speechCandidate + heardSpeech past 260ms minSpeechMs)
     fakeMicByteValue = 220;

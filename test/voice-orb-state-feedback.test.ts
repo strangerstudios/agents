@@ -407,20 +407,20 @@ test("canWakeAmbientVoice keeps Wake reachable in Ambient standby while formatVo
     true,
   );
 
-  // Capturing speech in standby: updates status immediately without unmounting Wake
+  // Capturing speech in standby: updates status immediately without unmounting Wake (never says "Hearing you…" or "Standing by")
   const capturingLabel = formatVoiceStatusLabel({ ...baseLabel, heardSpeech: true, ambientCapturing: true });
-  assert.equal(capturingLabel, "Hearing you…");
-  assert.doesNotMatch(capturingLabel, /Standing by/i);
+  assert.equal(capturingLabel, 'Checking for "Flint"…');
+  assert.doesNotMatch(capturingLabel, /Standing by|Hearing you/i);
 
   // Transcribing / checking wake word in standby: stays active without saying Standing by
-  const checkingLabel = formatVoiceStatusLabel({ ...baseLabel, ambientCheckingWake: true });
-  assert.equal(checkingLabel, "Checking wake word…");
-  assert.doesNotMatch(checkingLabel, /Standing by/i);
+  const checkingLabel = formatVoiceStatusLabel({ ...baseLabel, ambientCheckingWake: true, wakeDisplayName: "Hey Flint" });
+  assert.equal(checkingLabel, 'Checking for "Hey Flint"…');
+  assert.doesNotMatch(checkingLabel, /Standing by|Hearing you/i);
 
   // Post-follow-up transcribingDraft in standby (m1): NEVER says Standing by
   const transcribingDraftLabel = formatVoiceStatusLabel({ ...baseLabel, transcribingDraft: true });
-  assert.equal(transcribingDraftLabel, "Checking wake word…");
-  assert.doesNotMatch(transcribingDraftLabel, /Standing by/i);
+  assert.equal(transcribingDraftLabel, 'Checking for "Flint"…');
+  assert.doesNotMatch(transcribingDraftLabel, /Standing by|Hearing you/i);
 
   // Muted, draftPaused, non-standby, or non-listening still hides Wake
   assert.equal(
@@ -503,13 +503,14 @@ test("VoiceOrbDock renders distinct orb mode, visual silhouette, status label, a
     assert.ok(container.querySelector('[data-orb-halo="standby-ripple"]'), "standby-hearing must show outer mic-ripple halo");
     assert.ok(container.querySelector('[data-orb-visual="standby-dots"]'));
     assert.equal(container.querySelector('[data-orb-visual="mic-bars"]'), null);
-    assert.ok(container.textContent?.includes("Hearing you…"));
-    assert.ok(container.textContent?.includes('Listening for "Flint"'));
+    assert.ok(container.textContent?.includes('Checking for "Flint"…'));
+    assert.ok(container.textContent?.includes("Tap Wake to talk directly"));
+    assert.equal(container.textContent?.includes("Hearing you"), false, "must NEVER say Hearing you in standby");
     assert.equal(container.textContent?.includes("Standing by"), false, "must NEVER say Standing by while capturing");
     const busyCaptureWakeBtn = container.querySelector('button[aria-label="Wake Flint"]') as HTMLButtonElement | null;
     assert.ok(busyCaptureWakeBtn, "Wake button must stay mounted to avoid layout jump / focus loss");
     assert.equal(busyCaptureWakeBtn.getAttribute("data-wake-busy"), "true");
-    assert.equal(busyCaptureWakeBtn.title, "Hearing you — click to wake immediately");
+    assert.equal(busyCaptureWakeBtn.title, 'Checking for "Flint" — click to wake immediately');
     await act(async () => { busyCaptureWakeBtn.click(); });
     assert.equal(wakeClicks, 1, "softened Wake button must remain clickable as escape hatch");
 
@@ -526,7 +527,8 @@ test("VoiceOrbDock renders distinct orb mode, visual silhouette, status label, a
     );
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby-hearing");
     assert.ok(container.querySelector('[data-orb-halo="standby-ripple"]'));
-    assert.ok(container.textContent?.includes("Checking wake word…"));
+    assert.ok(container.textContent?.includes('Checking for "Flint"…'));
+    assert.ok(container.textContent?.includes("Tap Wake to talk directly"));
     assert.equal(container.textContent?.includes("Standing by"), false, "must NEVER say Standing by while checking wake word");
     const busyCheckWakeBtn = container.querySelector('button[aria-label="Wake Flint"]') as HTMLButtonElement | null;
     assert.ok(busyCheckWakeBtn);
@@ -545,7 +547,8 @@ test("VoiceOrbDock renders distinct orb mode, visual silhouette, status label, a
       }),
     );
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby-hearing");
-    assert.ok(container.textContent?.includes("Checking wake word…"));
+    assert.ok(container.textContent?.includes('Checking for "Flint"…'));
+    assert.ok(container.textContent?.includes("Tap Wake to talk directly"));
     assert.equal(container.textContent?.includes("Standing by"), false, "must NEVER say Standing by while transcribingDraft is true");
     assert.equal(container.querySelector('button[aria-label="Wake Flint"]')?.getAttribute("data-wake-busy"), "true");
 
@@ -780,7 +783,7 @@ test("FloatingVoicePill mirrors 5-state data-orb-mode and softens Wake without u
     assert.ok(pillQuietWake);
     assert.equal(pillQuietWake.getAttribute("data-wake-busy"), null);
 
-    // Ambient Standby capturing -> switches to standby-hearing, Hearing you…, softens Wake without unmounting
+    // Ambient Standby capturing -> switches to standby-hearing, Checking for "Flint"…, softens Wake without unmounting
     let pillWakeClicks = 0;
     await renderPill(
       makeVoice({
@@ -793,16 +796,17 @@ test("FloatingVoicePill mirrors 5-state data-orb-mode and softens Wake without u
       }),
     );
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby-hearing");
-    assert.ok(container.textContent?.includes("Hearing you…"));
+    assert.ok(container.textContent?.includes('Checking for "Flint"…'));
+    assert.equal(container.textContent?.includes("Hearing you"), false);
     assert.equal(container.textContent?.includes('Say "Flint"'), false);
     const pillBusyCaptureWake = container.querySelector('button[aria-label="Wake Flint"]') as HTMLButtonElement | null;
     assert.ok(pillBusyCaptureWake, "FloatingVoicePill Wake must stay mounted while capturing");
     assert.equal(pillBusyCaptureWake.getAttribute("data-wake-busy"), "true");
-    assert.equal(pillBusyCaptureWake.title, "Hearing you — click to wake immediately");
+    assert.equal(pillBusyCaptureWake.title, 'Checking for "Flint" — click to wake immediately');
     await act(async () => { pillBusyCaptureWake.click(); });
     assert.equal(pillWakeClicks, 1);
 
-    // Ambient Standby checking wake word -> stays standby-hearing, Checking wake word…, softens Wake
+    // Ambient Standby checking wake word -> stays standby-hearing, Checking for "Flint"…, softens Wake
     await renderPill(
       makeVoice({
         state: "listening",
@@ -812,7 +816,7 @@ test("FloatingVoicePill mirrors 5-state data-orb-mode and softens Wake without u
       }),
     );
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby-hearing");
-    assert.ok(container.textContent?.includes("Checking wake word…"));
+    assert.ok(container.textContent?.includes('Checking for "Flint"…'));
     assert.equal(container.querySelector('button[aria-label="Wake Flint"]')?.getAttribute("data-wake-busy"), "true");
 
     // Thinking pill -> distinct spinning thinking indicator
@@ -928,6 +932,16 @@ test("E2E Ambient Dictate: speaking and pending wake-word transcription NEVER sh
     });
     await flushVoiceTicks(act, 4);
 
+    // 0. Clicking Voice in Ambient Dictate starts awake (Listening · Xs, no Wake button), then sleeps cleanly to Standby
+    assert.equal(latestVoice.ambientStandby, false);
+    assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "listening");
+    assert.equal(container.querySelector('button[aria-label="Wake Flint"]'), null);
+
+    await act(async () => {
+      latestVoice.sleepAmbient();
+    });
+    await flushVoiceTicks(act, 3);
+
     // 1. Quiet Ambient Standby
     assert.equal(latestVoice.ambientStandby, true);
     assert.equal(latestVoice.ambientCapturing, false);
@@ -944,8 +958,10 @@ test("E2E Ambient Dictate: speaking and pending wake-word transcription NEVER sh
     assert.equal(latestVoice.heardSpeech, true);
     assert.equal(latestVoice.ambientCapturing, true);
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby-hearing");
-    assert.ok(container.textContent?.includes("Hearing you…"));
-    assert.equal(container.textContent?.includes("Standing by"), false);
+    assert.ok(getVisibleDockText(container).includes('Checking for "Flint"…'));
+    assert.ok(getVisibleDockText(container).includes("Tap Wake to talk directly"));
+    assert.equal(getVisibleDockText(container).includes("Standing by"), false);
+    assert.equal(getVisibleDockText(container).includes("Hearing you"), false);
     assert.equal(container.querySelector('button[aria-label="Wake Flint"]')?.getAttribute("data-wake-busy"), "true");
 
     // 3. User stops speaking -> silence commits clip -> /api/transcribe is in flight -> STILL standby-hearing, NO Standing by, Wake softened
@@ -955,8 +971,9 @@ test("E2E Ambient Dictate: speaking and pending wake-word transcription NEVER sh
     assert.equal(latestVoice.heardSpeech, false);
     assert.equal(latestVoice.ambientCheckingWake, true, "ambientCheckingWake must stay true while standby STT is pending");
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby-hearing");
-    assert.ok(container.textContent?.includes("Checking wake word…"));
-    assert.equal(container.textContent?.includes("Standing by"), false);
+    assert.ok(getVisibleDockText(container).includes('Checking for "Flint"…'));
+    assert.ok(getVisibleDockText(container).includes("Tap Wake to talk directly"));
+    assert.equal(getVisibleDockText(container).includes("Standing by"), false);
     assert.equal(container.querySelector('button[aria-label="Wake Flint"]')?.getAttribute("data-wake-busy"), "true");
 
     // 4. Unaddressed chatter resolves -> cleanly returns to quiet Standby + prominent Wake button
@@ -1033,6 +1050,7 @@ test("E2E Ambient Live Standby: speaking and pending standby wake check NEVER sh
   activeRecorders.length = 0;
 
   let resolveTranscribe!: (text: string) => void;
+  let holdConnect = false;
   let resolveConnect!: () => void;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
@@ -1044,9 +1062,11 @@ test("E2E Ambient Live Standby: speaking and pending standby wake check NEVER sh
       return Response.json({ text });
     }
     if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
-      await new Promise<void>((r) => {
-        resolveConnect = r;
-      });
+      if (holdConnect) {
+        await new Promise<void>((r) => {
+          resolveConnect = r;
+        });
+      }
       return Response.json({
         sdp: "v=0\r\n",
         callId: "rtc_orb_live",
@@ -1095,6 +1115,18 @@ test("E2E Ambient Live Standby: speaking and pending standby wake check NEVER sh
     });
     await flushVoiceTicks(act, 4);
 
+    // 0. Clicking Voice in Ambient Live connects awake immediately, then sleeps cleanly to Standby
+    assert.equal(latestVoice.liveConnected, true);
+    assert.equal(latestVoice.ambientStandby, false);
+    assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "listening");
+    assert.equal(container.querySelector('button[aria-label="Wake Flint"]'), null);
+
+    holdConnect = true;
+    await act(async () => {
+      latestVoice.sleepAmbient();
+    });
+    await flushVoiceTicks(act, 4);
+
     // 1. Quiet Ambient Live Standby
     assert.equal(latestVoice.ambientStandby, true);
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby");
@@ -1106,7 +1138,8 @@ test("E2E Ambient Live Standby: speaking and pending standby wake check NEVER sh
     await flushVoiceTicks(act, 2);
     assert.equal(latestVoice.ambientCapturing, true);
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby-hearing");
-    assert.ok(container.textContent?.includes("Hearing you…"));
+    assert.ok(getVisibleDockText(container).includes('Checking for "Flint"…'));
+    assert.ok(getVisibleDockText(container).includes("Tap Wake to talk directly"));
     assert.equal(container.querySelector('button[aria-label="Wake Flint"]')?.getAttribute("data-wake-busy"), "true");
 
     // 3. Speech ends -> pending /api/transcribe -> ambientCheckingWake stays true, Wake stays softened
@@ -1115,8 +1148,8 @@ test("E2E Ambient Live Standby: speaking and pending standby wake check NEVER sh
     await flushVoiceTicks(act, 3);
     assert.equal(latestVoice.ambientCheckingWake, true);
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby-hearing");
-    assert.ok(container.textContent?.includes("Checking wake word…"));
-    assert.equal(container.textContent?.includes("Standing by"), false);
+    assert.ok(getVisibleDockText(container).includes('Checking for "Flint"…'));
+    assert.equal(getVisibleDockText(container).includes("Standing by"), false);
     assert.equal(container.querySelector('button[aria-label="Wake Flint"]')?.getAttribute("data-wake-busy"), "true");
 
     // 4. Wake word matched -> immediately transitions to Connecting Live… (thinking orb, NO flash to Standby/Wake!)
@@ -1180,6 +1213,13 @@ test("m2 regression: ambientCheckingWake clears on failed 5xx standby transcribe
   let holdPending = false;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
+      return Response.json({ sdp: "v=0\r\n", callId: "rtc_m2_live", model: "gpt-realtime-2.1-mini", voice: "marin" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "DELETE") {
+      return Response.json({ ok: true });
+    }
     if (url.endsWith("/api/transcribe")) {
       if (holdPending) {
         return await new Promise<Response>((_resolve, reject) => {
@@ -1208,10 +1248,25 @@ test("m2 regression: ambientCheckingWake clears on failed 5xx standby transcribe
       JSON.stringify({ mode: "dictate", ambientMode: true, cadence: "normal", earcons: false }),
     );
     await act(async () => {
-      root.render(React.createElement(HookDockHarness, { onVoice: (v) => { latestVoice = v; } }));
+      root.render(React.createElement(HookDockHarness, {
+        liveConnectWebRtc: async (opts) => {
+          const ans = await opts.sdpExchange("v=0\r\n", new AbortController().signal);
+          return {
+            send: () => true,
+            setTrack: async () => {},
+            close: () => {},
+            getState: () => "connected",
+            callId: ans.callId ?? null,
+            maxDurationMs: 900_000,
+          };
+        },
+        onVoice: (v) => { latestVoice = v; },
+      }));
     });
     await act(async () => { await latestVoice.start(); });
     await flushVoiceTicks(act, 4);
+    await act(async () => { latestVoice.sleepAmbient(); });
+    await flushVoiceTicks(act, 2);
 
     fakeMicByteValue = 220;
     await advanceClock(t, act, 360);
@@ -1241,6 +1296,8 @@ test("m2 regression: ambientCheckingWake clears on failed 5xx standby transcribe
     holdPending = false;
     failWith500 = true;
     await act(async () => { await latestVoice.start(); });
+    await flushVoiceTicks(act, 4);
+    await act(async () => { latestVoice.sleepAmbient(); });
     await flushVoiceTicks(act, 4);
 
     fakeMicByteValue = 220;
@@ -1348,7 +1405,7 @@ test("VoiceOrbDock deduplicates status headlines, wake prompts, countdowns, and 
     assert.equal(container.querySelector('span[aria-label*="seconds remaining"]'), null, "Duplicate countdown pill must be removed");
     assert.ok(container.querySelector('span[aria-label="2 updates queued"]'), "Distinct queued updates badge must stay visible");
 
-    // 3a. Ambient Standby Hearing (capturing): "Hearing you…" 1x, "Standing by" 0x, "Checking wake word" 0x, wake phrase 1x
+    // 3a. Ambient Standby Hearing (capturing): 'Checking for "Hey Flint"…' 1x, "Tap Wake to talk directly" 1x, "Standing by" 0x, "Hearing you" 0x, wake phrase 1x
     await renderDock(
       makeVoice({
         state: "listening",
@@ -1360,12 +1417,12 @@ test("VoiceOrbDock deduplicates status headlines, wake prompts, countdowns, and 
       }),
     );
     visible = getVisibleDockText(container);
-    assert.equal(countMatches(visible, /Hearing you/gi), 1, `Hearing you should appear once, got: ${visible}`);
-    assert.equal(countMatches(visible, /Standing by/gi), 0, `Must not show Standing by while hearing, got: ${visible}`);
-    assert.equal(countMatches(visible, /Checking wake word/gi), 0, `Must not duplicate Checking wake word while hearing, got: ${visible}`);
+    assert.equal(countMatches(visible, /Checking for "Hey Flint"…/g), 1, `Checking for wake phrase should appear once, got: ${visible}`);
+    assert.equal(countMatches(visible, /Tap Wake to talk directly/g), 1, `Expected Tap Wake subline once, got: ${visible}`);
+    assert.equal(countMatches(visible, /Standing by|Hearing you|Listening for/gi), 0, `Must not show Standing by / Hearing you / Listening for in standby-hearing, got: ${visible}`);
     assert.equal(countMatches(visible, /Hey Flint/g), 1, `Wake phrase should appear once, got: ${visible}`);
 
-    // 3b. Ambient Standby Checking wake word: "Checking wake word…" 1x, "Standing by" 0x, wake phrase 1x
+    // 3b. Ambient Standby Checking wake word: 'Checking for "Hey Flint"…' 1x, "Tap Wake to talk directly" 1x, "Standing by" 0x, wake phrase 1x
     await renderDock(
       makeVoice({
         state: "listening",
@@ -1376,8 +1433,9 @@ test("VoiceOrbDock deduplicates status headlines, wake prompts, countdowns, and 
       }),
     );
     visible = getVisibleDockText(container);
-    assert.equal(countMatches(visible, /Checking wake word/gi), 1, `Checking wake word should appear once, got: ${visible}`);
-    assert.equal(countMatches(visible, /Standing by/gi), 0, `Must not show Standing by while checking, got: ${visible}`);
+    assert.equal(countMatches(visible, /Checking for "Hey Flint"…/g), 1, `Checking for wake phrase should appear once, got: ${visible}`);
+    assert.equal(countMatches(visible, /Tap Wake to talk directly/g), 1, `Expected Tap Wake subline once, got: ${visible}`);
+    assert.equal(countMatches(visible, /Standing by|Hearing you|Listening for/gi), 0, `Must not show Standing by / Hearing you / Listening for while checking, got: ${visible}`);
     assert.equal(countMatches(visible, /Hey Flint/g), 1, `Wake phrase should appear once, got: ${visible}`);
 
     // 4. Ambient Live active: "Listening…" 1x, "Live" 1x (mode switcher only), 'Say "pause" to sleep' 1x, zero duplicate ambient pill
@@ -1502,6 +1560,57 @@ test("VoiceOrbDock deduplicates status headlines, wake prompts, countdowns, and 
     );
     visible = getVisibleDockText(container);
     assert.equal(countMatches(visible, /Connecting/gi), 1, `Connecting must not repeat in caption, got: ${visible}`);
+    // 8. Header declutter: no inline settings override chip, no legacy heardSpeech dot, Batch shown ONLY on streaming->batch fallback, active settings summary in Settings tooltip
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        heardSpeech: true,
+        ambientStandby: false,
+        activeDictateEngine: "batch",
+        voiceToast: "Speed 1.3×",
+        pendingUpdatesCount: 1,
+        customPresets: [{ id: "basalt", label: "Flint — Basalt", provider: "gemini", voice: "charon", dsp: {} }],
+        sessionVerbosityOverride: "quiet",
+        prefs: {
+          ...DEFAULT_VOICE_PREFS,
+          mode: "dictate",
+          dictateEngine: "batch",
+          ambientMode: true,
+          cadence: "normal",
+          voiceOverride: "preset:basalt",
+          speechRate: 1.3,
+          tonePreset: "conversational",
+        },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(container.querySelector('button[aria-label*="Voice output overrides"]'), null, "Inline settings override chip must be removed from header row");
+    assert.equal(visible.includes("Flint — Basalt"), false, "Active preset summary must not clutter dock header text");
+    assert.equal(visible.includes("Batch"), false, "Batch pill must be hidden during intentional Batch / Ambient use");
+    assert.ok(visible.includes("Speed 1.3×"), "Actionable voiceToast badge must stay visible");
+    assert.ok(container.querySelector('span[aria-label="1 update queued"]'), "Actionable queued badge must stay visible");
+    // Legacy 6px accent heardSpeech dot removed (only orb + mode switcher live dot exist, never an unlabelled 1.5x1.5 header dot)
+    assert.equal(container.querySelector('span.h-1\\.5.w-1\\.5:not([aria-hidden="true"])'), null, "Legacy heardSpeech dot must be removed");
+    const settingsBtnWithOverrides = container.querySelector('button[aria-label="Voice settings"]') as HTMLButtonElement | null;
+    assert.ok(settingsBtnWithOverrides);
+    assert.equal(
+      settingsBtnWithOverrides.title,
+      "Voice settings — Flint — Basalt · 1.3× · Conversational · Quiet",
+      "Settings gear tooltip must summarize active overrides",
+    );
+
+    // Streaming -> Batch unexpected fallback outside Ambient STILL surfaces Batch pill
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        ambientStandby: false,
+        activeDictateEngine: "batch",
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "dictate", dictateEngine: "streaming", ambientMode: false, cadence: "normal" },
+      }),
+    );
+    assert.ok(getVisibleDockText(container).includes("Batch"), "Batch pill must appear when Streaming falls back to Batch outside Ambient");
+    const settingsBtnDefault = container.querySelector('button[aria-label="Voice settings"]') as HTMLButtonElement | null;
+    assert.equal(settingsBtnDefault?.title, "Voice settings");
   } finally {
     await act(async () => { root.unmount(); });
     container.remove();

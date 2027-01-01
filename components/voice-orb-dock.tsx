@@ -540,6 +540,7 @@ export function formatVoiceStatusLabel({
   transcribingDraft = false,
   ambientFollowUpRemainingSec,
   agentName,
+  wakeDisplayName,
 }: {
   state: VoiceState;
   muted: boolean;
@@ -556,13 +557,18 @@ export function formatVoiceStatusLabel({
   transcribingDraft?: boolean;
   ambientFollowUpRemainingSec: number;
   agentName?: string;
+  wakeDisplayName?: string;
 }): string {
   if (state === "connecting") return mode === "live" ? "Connecting Live…" : "Connecting…";
   if (state === "blocked") return "Waiting for your choice";
   if (ambientGatingActive && !muted && state === "listening" && !draftPaused) {
     if (ambientStandby) {
-      if (ambientCapturing) return "Hearing you…";
-      if (ambientCheckingWake || transcribingDraft) return "Checking wake word…";
+      if (ambientCapturing || ambientCheckingWake || transcribingDraft) {
+        const wakeLabel =
+          wakeDisplayName ??
+          (isAmbientAgentNameSupported(agentName) ? getAmbientWakeDisplayName(agentName) : null);
+        return wakeLabel ? `Checking for "${wakeLabel}"…` : "Checking for wake word…";
+      }
       return "Standing by";
     }
     if (ambientFollowUpRemainingSec > 0) return `Listening · ${ambientFollowUpRemainingSec}s`;
@@ -882,6 +888,8 @@ function VoiceOrbDockActive({
   }
   if (effectiveVolume < 1.0) outputOverrideParts.push(`${Math.round(effectiveVolume * 100)}%`);
   const outputOverrideChipLabel = outputOverrideParts.join(" · ") || (effectiveStyleNote ? "Custom style" : "");
+  const settingsSummary = hasOutputOverrides && outputOverrideChipLabel ? outputOverrideChipLabel : "";
+  const settingsButtonTitle = settingsSummary ? `Voice settings — ${settingsSummary}` : "Voice settings";
   const liveVoiceNeedsReconnect =
     isLive &&
     Boolean(voice.liveConnected) &&
@@ -929,6 +937,7 @@ function VoiceOrbDockActive({
     transcribingDraft: voice.transcribingDraft,
     ambientFollowUpRemainingSec,
     agentName,
+    wakeDisplayName,
   });
   const orbMode = resolveVoiceOrbMode({
     state: voice.state,
@@ -962,7 +971,11 @@ function VoiceOrbDockActive({
   });
   const highlightSend =
     canLiveSendNow || voice.heardSpeech || hasDraft || hasInterim || voice.transcribingDraft || voice.draftPaused;
-  const showBatchBadge = !isLive && voice.activeDictateEngine === "batch";
+  const showBatchBadge =
+    !isLive &&
+    !ambientGatingActive &&
+    voice.prefs.dictateEngine === "streaming" &&
+    voice.activeDictateEngine === "batch";
   // Dictate only hears speech mid-turn through the Ambient wake watch or voice barge-in while speaking.
   const ambientWakeWatch = !isLive && ambientGatingActive && Boolean(voice.ambientWakeWatch);
   const midTurnCaption = isLive
@@ -995,7 +1008,7 @@ function VoiceOrbDockActive({
       : ambientGatingActive && !voice.muted && voice.state === "listening" && !voice.draftPaused
         ? ambientStandby
           ? ambientHearingOrChecking
-            ? `Listening for "${wakeDisplayName}"`
+            ? "Tap Wake to talk directly"
             : `Say "${wakeDisplayName}" or tap Wake`
           : isLive
             ? 'Say "pause" to sleep'
@@ -2071,22 +2084,6 @@ function VoiceOrbDockActive({
                   <span className="truncate text-xs font-semibold tracking-wide" style={{ color: "var(--fg-text)" }}>
                     {heading}
                   </span>
-                  {hasOutputOverrides && outputOverrideChipLabel && (
-                    <button
-                      aria-label={`Voice output overrides: ${outputOverrideChipLabel}. Open voice settings`}
-                      className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none transition hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
-                      onClick={() => setSettingsOpen(true)}
-                      style={{
-                        background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
-                        borderColor: "var(--fg-accent)",
-                        color: "var(--fg-accent)",
-                      }}
-                      title="Active voice output overrides — click to adjust"
-                      type="button"
-                    >
-                      {outputOverrideChipLabel}
-                    </button>
-                  )}
                   {voice.voiceToast && (
                     <span
                       className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold leading-none"
@@ -2108,16 +2105,10 @@ function VoiceOrbDockActive({
                         borderColor: "var(--fg-panel-border)",
                         color: "var(--fg-text-dim)",
                       }}
-                      title="Using batch transcription"
+                      title="Live captions unavailable — using batch transcription"
                     >
                       Batch
                     </span>
-                  )}
-                  {!isLive && voice.state === "listening" && !voice.muted && !voice.draftPaused && !ambientStandby && voice.heardSpeech && (
-                    <span
-                      className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
-                      style={{ background: "var(--fg-accent)" }}
-                    />
                   )}
                   {ambientStandby && isLive && (voice.ambientPendingUpdatesCount ?? 0) > 0 && (
                     <span
@@ -2227,7 +2218,7 @@ function VoiceOrbDockActive({
                     }
                     title={
                       ambientHearingOrChecking
-                        ? "Hearing you — click to wake immediately"
+                        ? `Checking for "${wakeDisplayName}" — click to wake immediately`
                         : `Wake ${wakeDisplayName} for 20s (Alt+Shift+V works when browser window is focused)`
                     }
                     type="button"
@@ -2290,7 +2281,7 @@ function VoiceOrbDockActive({
                       ? { background: "var(--fg-accent)", borderColor: "var(--fg-accent)", color: "var(--fg-accent-text)" }
                       : { background: "var(--fg-elevated)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
                   }
-                  title="Voice settings"
+                  title={settingsButtonTitle}
                   type="button"
                 >
                   {slidersIcon}
@@ -2466,11 +2457,9 @@ export function FloatingVoicePill({
   const statusText = isPaused
     ? "Voice paused"
     : ambientGatingActive && !voice.muted && voice.state === "listening" && !voice.draftPaused && ambientStandby
-      ? ambientCapturing
-        ? "Hearing you…"
-        : ambientCheckingWake
-          ? "Checking wake word…"
-          : `Say "${wakeDisplayName}"`
+      ? ambientHearingOrChecking
+        ? `Checking for "${wakeDisplayName}"…`
+        : `Say "${wakeDisplayName}"`
       : pillStatusLabel(voice.state, voice.muted, voice.draftPaused, agentName, Boolean(voice.liveSuspended && !ambientStandby));
   const hasDraftOrInterim = !isLive && Boolean(voice.draftText || voice.interimText || voice.transcribingDraft || voice.draftPaused);
   const canSendNow =
@@ -2575,7 +2564,7 @@ export function FloatingVoicePill({
             }
             title={
               ambientHearingOrChecking
-                ? "Hearing you — click to wake immediately"
+                ? `Checking for "${wakeDisplayName}" — click to wake immediately`
                 : `Wake ${wakeDisplayName}`
             }
             type="button"

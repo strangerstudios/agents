@@ -4755,3 +4755,137 @@ test("PR #546 Advisor R1: Manual mode clears playback echo & confirms pending de
     container.remove();
   }
 });
+
+test("useVoiceMode start() in Ambient mode starts awake in Dictate and Live, then auto-sleeps to standby when idle", async (t) => {
+  const resetClock = enableVoiceClock(t);
+  win.localStorage.clear();
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+
+  const submitted: string[] = [];
+  let liveConnects = 0;
+  let activeClient!: {
+    sent: Array<Record<string, unknown>>;
+    emitEvent: (ev: Record<string, unknown>) => void;
+    closed: boolean;
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/transcribe")) {
+      return Response.json({ text: "open the pull request list" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
+      return Response.json({ sdp: "v=0\r\n", callId: "rtc_hook_awake", model: "gpt-realtime-2.1-mini", voice: "marin" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "DELETE") {
+      return Response.json({ ok: true });
+    }
+    return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200 });
+  }) as typeof fetch;
+
+  const liveConnectWebRtc: Parameters<typeof useVoiceMode>[0]["liveConnectWebRtc"] = async (opts) => {
+    liveConnects += 1;
+    const ans = await opts.sdpExchange("v=0\r\n", new AbortController().signal);
+    const sent: Array<Record<string, unknown>> = [];
+    const client = { sent, closed: false, emitEvent: (ev: Record<string, unknown>) => opts.onEvent?.(ev) };
+    activeClient = client;
+    return {
+      send: (ev) => {
+        if (client.closed) return false;
+        sent.push(ev);
+        return true;
+      },
+      setTrack: async () => {},
+      close: () => { client.closed = true; },
+      getState: () => (client.closed ? "closed" : "connected"),
+      callId: ans.callId ?? null,
+      maxDurationMs: 900_000,
+    };
+  };
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  function AwakeHookHarness({ onVoice }: { onVoice: (v: ComposerVoice) => void }) {
+    const v = useVoiceMode({
+      enabled: true,
+      activeThreadId: "t_hook_awake",
+      agentName: "Flint",
+      assistantMessages: [],
+      transcriptReady: true,
+      isChatActive: false,
+      ambientFollowUpMs: 140,
+      liveAmbientIdleHangupMs: 160,
+      liveConnectWebRtc,
+      onSubmitMessage: (txt) => { submitted.push(txt); },
+      initialCustomPresets: [],
+    });
+    onVoice(v);
+    return null;
+  }
+
+  try {
+    // 1. Ambient Dictate start(): starts awake, accepts unaddressed speech, and auto-sleeps if idle.
+    win.localStorage.setItem(
+      "fg:voice:prefs:v1",
+      JSON.stringify({ mode: "dictate", ambientMode: true, cadence: "normal", earcons: false }),
+    );
+    await act(async () => { root.render(React.createElement(AwakeHookHarness, { onVoice: (v) => { latestVoice = v; } })); });
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.ambientStandby, false);
+    assert.ok(latestVoice.ambientFollowUpRemainingSec > 0);
+
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.deepEqual(submitted, ["open the pull request list"]);
+
+    await act(async () => { latestVoice.stop(); });
+    await flushTicks(2);
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.ambientStandby, false);
+    await advanceClock(t, act, 200);
+    await flushTicks(3);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // 2. Ambient Live start(): connects awake immediately, then sleeps cleanly on idle or "pause".
+    await act(async () => { latestVoice.stop(); });
+    await flushTicks(2);
+    await act(async () => { latestVoice.updatePrefs({ mode: "live" }); });
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(6);
+    assert.equal(liveConnects, 1);
+    assert.equal(latestVoice.liveConnected, true);
+    assert.equal(latestVoice.ambientStandby, false);
+
+    await advanceClock(t, act, 210);
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, false);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    await act(async () => { latestVoice.wakeAmbient(); });
+    await flushTicks(6);
+    assert.equal(latestVoice.liveConnected, true);
+    await act(async () => {
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "i_hook_pause",
+        transcript: "standby",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, false);
+    assert.equal(latestVoice.ambientStandby, true);
+  } finally {
+    win.localStorage.clear();
+    await act(async () => { latestVoice?.stop(); root.unmount(); });
+    container.remove();
+    resetClock();
+  }
+});

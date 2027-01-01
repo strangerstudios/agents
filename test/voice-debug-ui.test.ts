@@ -315,6 +315,11 @@ test("useVoiceMode emits Dictate/Standby no_wake_word verdict and increments sta
     await act(async () => { m.root.render(React.createElement(Harness, { onVoice: (v: ComposerVoice) => { latestVoice = v; } })); });
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
+    // Clicking Voice starts awake; sleep to Ambient Standby to verify standby wake-word gating & counters.
+    assert.equal(latestVoice.ambientStandby, false);
+    assert.equal(latestVoice.debugBus.getSnapshot().peerStatus, "off");
+    await act(async () => { latestVoice.sleepAmbient(); });
+    await flushTicks(2);
 
     assert.equal(latestVoice.debugBus.getSnapshot().peerStatus, "standby");
 

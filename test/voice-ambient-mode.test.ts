@@ -543,9 +543,17 @@ test("Ambient Dictate: drops unaddressed chatter silently, latches multi-chunk t
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
 
-    assert.equal(latestVoice.ambientStandby, true);
+    // Clicking Voice starts awake with the follow-up window open, then auto-sleeps to Standby if idle.
+    assert.equal(latestVoice.ambientStandby, false, "Ambient Dictate start() must start awake in the follow-up window");
+    assert.ok(latestVoice.ambientFollowUpRemainingSec > 0);
     assert.equal(latestVoice.activeDictateEngine, "batch", "Ambient Dictate must stay on batch /api/transcribe");
     assert.equal(realtimeConnectCalls, 0);
+
+    // Staying silent past ambientFollowUpMs (140ms) transitions cleanly into Ambient Standby.
+    await advanceClock(t, act, 220);
+    await flushTicks(3);
+    assert.equal(latestVoice.ambientStandby, true, "Ambient Dictate must auto-sleep to Standby after idle follow-up window");
+    assert.equal(latestVoice.ambientFollowUpRemainingSec, 0);
 
     // 1. Unaddressed chatter is dropped silently (no submit, no draft, no "Didn't catch that", no earcon)
     const earconsBeforeChatter = earconStartCount;
@@ -783,7 +791,7 @@ test("Live idle timer bug fix (Ambient OFF): speech_started, junk, and filler NE
 
 // ─── 5. Ambient Live Standby -> Wake-Reconnect (command + bare wake) + 75s Idle Sleep + 429 Recovery ───
 
-test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input_text + response.create, handles bare wake, sleeps after idle, and recovers from HTTP 429", async (t) => {
+test("Ambient Live: starts awake on start(), sleeps to zero-cost Standby on idle/pause, drops chatter, wakes with input_text + response.create, handles bare wake, and recovers from HTTP 429", async (t) => {
   const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
@@ -871,29 +879,36 @@ test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input
       }));
     });
 
-    // 1. start() enters Ambient Standby with ZERO Live WebRTC connects!
+    // 1. start() connects Live immediately (awake, not standby), then auto-sleeps to zero-cost Standby once idle!
     await act(async () => { await latestVoice.start(); });
-    await flushTicks(4);
-    assert.equal(connectCount, 0, "Ambient Live start must NOT open a Live WebRTC call");
-    assert.equal(latestVoice.liveConnected, false);
-    assert.equal(latestVoice.ambientStandby, true);
+    await flushTicks(6);
+    assert.equal(connectCount, 1, "Ambient Live start() must connect Live immediately (awake)");
+    assert.equal(latestVoice.liveConnected, true);
+    assert.equal(latestVoice.ambientStandby, false);
 
-    // 2. Unaddressed room chatter in Standby -> silently discarded, ZERO Live connects!
+    // Wait past liveAmbientIdleHangupMs (180ms) with no turns -> sleeps cleanly to zero-peer local Standby!
+    await advanceClock(t, act, 230);
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, false, "Ambient Live must sleep to Standby after idle timeout");
+    assert.equal(latestVoice.ambientStandby, true);
+    assert.ok(deleteCalls >= 1);
+
+    // 2. Unaddressed room chatter in Standby -> silently discarded, ZERO additional Live connects!
     transcribeQueue.push("healer watch the debuff");
     const rec1 = activeRecorders[activeRecorders.length - 1];
     assert.ok(rec1 && rec1.state === "recording");
     await act(async () => { rec1.stop(); });
     await flushTicks(6);
-    assert.equal(connectCount, 0, "unaddressed chatter must not connect Live");
+    assert.equal(connectCount, 1, "unaddressed chatter must not reconnect Live");
     assert.equal(latestVoice.error, null);
     assert.equal(latestVoice.ambientStandby, true);
 
-    // 3. Addressed wake command in Standby -> connects Live and injects conversation.item.create (input_text) + response.create!
+    // 3. Addressed wake command in Standby -> reconnects Live and injects conversation.item.create (input_text) + response.create!
     transcribeQueue.push("Flint, check the staging build");
     const rec2 = activeRecorders[activeRecorders.length - 1];
     await act(async () => { rec2.stop(); });
     await flushTicks(8);
-    assert.equal(connectCount, 1);
+    assert.equal(connectCount, 2);
     assert.equal(latestVoice.liveConnected, true);
     const createItem = activeClient.sent.find((e) => e.type === "conversation.item.create");
     assert.deepEqual(createItem, {
@@ -962,7 +977,7 @@ test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input
     assert.ok(rec3 && rec3.state === "recording");
     await act(async () => { rec3.stop(); });
     await flushTicks(8);
-    assert.equal(connectCount, 2);
+    assert.equal(connectCount, 3);
     assert.equal(latestVoice.liveConnected, true);
     assert.equal(latestVoice.ambientStandby, false);
     assert.equal(activeClient.sent.some((e) => e.type === "conversation.item.create"), false, "bare wake reconnect must not inject empty item");
@@ -1175,6 +1190,17 @@ test("Ambient precedence (muted, manual, pausedAway), custom wake word on short 
     await renderDock({ agentName: "Flint" });
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
+
+    // Clicking Voice starts awake with Listening · Xs countdown (no Wake button); Alt+Shift+V puts it into Standby!
+    assert.equal(latestVoice.ambientStandby, false);
+    assert.match(container.textContent ?? "", /Listening · \d+s/);
+    assert.equal(container.querySelector('button[aria-label="Wake Flint"]'), null);
+
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "V", code: "KeyV", altKey: true, shiftKey: true, bubbles: true }));
+    });
+    await flushTicks(2);
+    assert.equal(latestVoice.ambientStandby, true);
 
     // Dock renders calm Standby headline + wake hint + Wake button
     assert.ok(container.textContent?.includes("Standing by"));
@@ -1410,6 +1436,7 @@ test("Advisor R1 M2: Live standby does not split on chunkPauseMs and forwards sp
   // Clip 0 (pre-wake chatter "pull the boss left") starts BEFORE wake and resolves LATE after connect -> MUST BE DISCARDED!
   // Clip 1 ("Hey Flint") starts slow bare-wake Live connect; Clip 2 ("what's on my calendar?") arrives AFTER wake during connect -> forwarded via input_text + response.create!
   let resolvePreWakeChatter!: (s: string) => void;
+  let holdLiveConnect = false;
   let resolveLiveConnect!: () => void;
   let activeClient!: { sent: Array<Record<string, unknown>>; emitEvent: (ev: Record<string, unknown>) => void };
   const transcribeQueue: Array<() => Promise<string>> = [
@@ -1435,7 +1462,9 @@ test("Advisor R1 M2: Live standby does not split on chunkPauseMs and forwards sp
   }) as typeof fetch;
 
   const liveConnectWebRtc: Parameters<typeof useVoiceMode>[0]["liveConnectWebRtc"] = async (opts) => {
-    await new Promise<void>((r) => { resolveLiveConnect = r; });
+    if (holdLiveConnect) {
+      await new Promise<void>((r) => { resolveLiveConnect = r; });
+    }
     const ans = await opts.sdpExchange("v=0\r\n", new AbortController().signal);
     const sent: Array<Record<string, unknown>> = [];
     activeClient = { sent, emitEvent: (ev) => opts.onEvent?.(ev) };
@@ -1465,6 +1494,13 @@ test("Advisor R1 M2: Live standby does not split on chunkPauseMs and forwards sp
 
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, true);
+
+    // Sleep into Live Standby, then hold the bare-wake reconnect in flight to verify buffering & sequence gating.
+    holdLiveConnect = true;
+    await act(async () => { latestVoice.sleepAmbient(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.ambientStandby, true);
 
     // Clip 0 (pre-wake chatter) starts transcribing slowly BEFORE the wake!
     const rec0 = activeRecorders[activeRecorders.length - 1];
@@ -1590,6 +1626,9 @@ test("Advisor R1 M3, m2, m6: updates arriving during Live Standby are counted, c
     // Existing pre-start history should NOT count as a waiting update!
     await renderM3({ assistantMessages: [{ id: "old_1", text: "Earlier conversation." }] });
     await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, true);
+    await act(async () => { latestVoice.sleepAmbient(); });
     await flushTicks(4);
     assert.equal(latestVoice.ambientStandby, true);
     assert.equal(latestVoice.ambientPendingUpdatesCount, 0);
@@ -1742,6 +1781,13 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
+      return Response.json({ sdp: "v=0\r\n", callId: "rtc_prompt_init", model: "gpt-realtime-2.1-mini", voice: "marin" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "DELETE") {
+      return Response.json({ ok: true });
+    }
     if (url.endsWith("/api/transcribe")) {
       const form = init?.body as FormData;
       const sentPrompt = form?.get("prompt") ?? null;
@@ -1798,6 +1844,11 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
     });
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
+    assert.equal(liveConnectCount, 1, "start() connects Live awake initially");
+    liveConnectCount = 0;
+    await act(async () => { latestVoice.sleepAmbient(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.ambientStandby, true);
 
     const rec1 = activeRecorders[activeRecorders.length - 1];
     assert.ok(rec1, "expected standby MediaRecorder");
@@ -1864,6 +1915,8 @@ test("Ambient mode scopes non-matching wake prompt to standby checks, rejects pr
     await flushTicks(2);
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
+    await act(async () => { latestVoice.sleepAmbient(); });
+    await flushTicks(2);
     const idxDictateEcho = capturedPrompts.length;
     await act(async () => { latestVoice.sendNow(); });
     await flushTicks(6);
@@ -2009,6 +2062,8 @@ test("Ambient Dictate: wake word while thinking or speaking is captured and sent
     await renderState(false);
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
+    await act(async () => { latestVoice.sleepAmbient(); });
+    await flushTicks(2);
 
     // Kick off a turn with a normal wake-word utterance.
     transcribeQueue.push("Flint, check the server");
@@ -2124,7 +2179,6 @@ test("Ambient Dictate: wake word while thinking or speaking is captured and sent
     resetClock();
   }
 });
-
 test("isLikelyTtsEcho: rejects the agent's own speech, keeps user steers that only share a few words", () => {
   const spoken = ["Flint, the deploy finished and staging looks healthy."];
   assert.equal(voice.isLikelyTtsEcho("Flint, the deploy finished and staging looks healthy", spoken), true);
@@ -2215,6 +2269,8 @@ test("Ambient wake watch races: a used follow-up window needs the wake word agai
     await render(false);
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
+    await act(async () => { latestVoice.sleepAmbient(); });
+    await flushTicks(2);
     queue.push("Flint, check the server");
     await act(async () => { latestVoice.sendNow(); });
     await flushTicks(6);
@@ -2376,6 +2432,8 @@ test("Ambient wake watch on the AudioWorklet path: steers from the ring buffer, 
     await render(false);
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
+    await act(async () => { latestVoice.sleepAmbient(); });
+    await flushTicks(2);
     assert.equal(captures.size > 0, true, "worklet capture must be attached");
     const capture = [...captures][0];
 
@@ -2482,6 +2540,8 @@ test("Ambient wake watch: a steer still queued at the deadline is dropped with a
     await render(false);
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
+    await act(async () => { latestVoice.sleepAmbient(); });
+    await flushTicks(2);
     queue.push("Flint, check the server");
     await act(async () => { latestVoice.sendNow(); });
     await flushTicks(6);
@@ -2584,6 +2644,8 @@ test("Ambient wake watch on the AudioWorklet path: a steer's commit keeps the ne
     await render(false);
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
+    await act(async () => { latestVoice.sleepAmbient(); });
+    await flushTicks(2);
     queue.push("Flint, check the server");
     await speak(420);
     assert.deepEqual(submitted, ["check the server"]);
@@ -2820,6 +2882,13 @@ test("Ambient Dictate voice interrupt while speaking: bare stop, wake+stop, bare
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
+      return Response.json({ sdp: "v=0\r\n", callId: "rtc_prompt_init", model: "gpt-realtime-2.1-mini", voice: "marin" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "DELETE") {
+      return Response.json({ ok: true });
+    }
     if (url.endsWith("/api/transcribe")) {
       const form = init?.body as FormData;
       capturedPrompts.push(form?.get("prompt") ?? null);
@@ -2888,6 +2957,8 @@ test("Ambient Dictate voice interrupt while speaking: bare stop, wake+stop, bare
     await render({ isChatActive: false, assistantMessages: msgs });
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
+    await act(async () => { latestVoice.sleepAmbient(); });
+    await flushTicks(2);
 
     // 0. Bare "stop" while idle / standby (listening) is ignored (does NOT trigger speech_stopped or submit)
     transcribeQueue.push("stop");
@@ -3075,7 +3146,6 @@ test("Ambient Dictate voice interrupt while speaking: bare stop, wake+stop, bare
     resetClock();
   }
 });
-
 // ─── Advisor R1 regressions: split wake+pause while speaking (finished + streaming), between-chunk stop, and dropped steer speech preservation ───
 
 test("Ambient Dictate speaking interrupt regressions: split wake+pause preserves Clip 2 (finished & streaming), between-chunk stop still suppresses, and dropped steer does not cancel playback", async (t) => {
@@ -3279,7 +3349,6 @@ test("Ambient Dictate speaking interrupt regressions: split wake+pause preserves
     resetClock();
   }
 });
-
 // ─── Stop-word interruption reliability: vocatives, TTS bleed, crisp 180ms stop, 4s continuous-noise cap, queued TTS abort, Live stop, and non-ambient barge-in stop ───
 
 test("matchAmbientSpeechStop and matchAmbientSpeechStopWithTtsBleed handle vocatives, natural phrases, and TTS bleed without self-echo or chatter false triggers", () => {
@@ -3671,7 +3740,6 @@ test("Ambient Dictate stop-word hardening: crisp 180ms stop, 6s speaking cap & 5
     resetClock();
   }
 });
-
 test("Live Voice stop-word interruption: bare/addressed stop silences playback without response.create, clears ambient follow-up, ignores unaddressed chatter, and keeps non-speaking stop", async (t) => {
   const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
@@ -3988,6 +4056,294 @@ test("Non-Ambient Dictate post-barge-in stop command stays quiet instead of subm
   } finally {
     autoFinishPlayback = true;
     fakeMicByteValue = 128;
+    win.localStorage.clear();
+    await act(async () => { latestVoice?.stop(); root.unmount(); });
+    container.remove();
+    resetClock();
+  }
+});
+
+// ─── 13. Start-Awake on Voice Button Click (Decision #19): Dictate + Live, muted/blocked guards, mode switch, ambient toggle, 429 fallback ───
+
+test("Ambient Start-Awake: Dictate starts awake and accepts first utterance without wake word, auto-sleeps on silence, and respects muted/blocked/pausedAway guards", async (t) => {
+  const resetClock = enableVoiceClock(t);
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "dictate",
+    ambientMode: true,
+    cadence: "normal",
+    earcons: true,
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+  autoFinishPlayback = true;
+  activeRecorders.length = 0;
+
+  const submitted: string[] = [];
+  const transcribeQueue: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith("/api/transcribe")) {
+      return Response.json({ text: transcribeQueue.shift() ?? "" });
+    }
+    if (url.endsWith("/api/voice/speak")) {
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const originalGetUserMedia = win.navigator.mediaDevices.getUserMedia;
+  let holdMicPermission = false;
+  let releaseMicPermission!: () => void;
+  win.navigator.mediaDevices.getUserMedia = async () => {
+    if (holdMicPermission) {
+      await new Promise<void>((r) => { releaseMicPermission = r; });
+    }
+    return fakeStream as unknown as MediaStream;
+  };
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  const renderProps = async (opts: { threadId?: string; blocked?: VoiceBlockedState | null } = {}) => {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        threadId: opts.threadId ?? "t_start_awake_dict",
+        agentName: "Flint",
+        ambientFollowUpMs: 160,
+        blocked: opts.blocked ?? null,
+        onSubmitMessage: (txt) => { submitted.push(txt); },
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+  };
+
+  try {
+    // 1. Clicking Voice starts awake: first utterance WITHOUT "Hey Flint" submits immediately!
+    await renderProps();
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.ambientStandby, false, "Dictate start() must start awake");
+    assert.ok(latestVoice.ambientFollowUpRemainingSec > 0, "Dictate start() must open follow-up countdown");
+
+    transcribeQueue.push("check the staging queue");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.deepEqual(submitted, ["check the staging queue"]);
+    // Submitting the turn consumes the initial listening countdown so it doesn't fire sleep mid-thinking.
+    assert.equal(latestVoice.ambientFollowUpRemainingSec, 0);
+
+    // 2. Restarting and staying silent auto-sleeps cleanly to Standby once follow-up window expires.
+    await act(async () => { latestVoice.stop(); });
+    await flushTicks(2);
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.ambientStandby, false);
+    await advanceClock(t, act, 220);
+    await flushTicks(3);
+    assert.equal(latestVoice.ambientStandby, true, "silent idle after start() must auto-sleep to Standby");
+    assert.equal(latestVoice.ambientFollowUpRemainingSec, 0);
+
+    // 3. Muted while start() is awaiting mic permission -> respects muted without falsely opening follow-up countdown!
+    await act(async () => { latestVoice.stop(); });
+    await flushTicks(2);
+    holdMicPermission = true;
+    let startPromise!: Promise<void>;
+    await act(async () => { startPromise = latestVoice.start(); });
+    await flushTicks(2);
+    await act(async () => { latestVoice.toggleMute(); });
+    assert.equal(latestVoice.muted, true);
+    holdMicPermission = false;
+    await act(async () => {
+      releaseMicPermission();
+      await startPromise;
+    });
+    await flushTicks(4);
+    assert.equal(latestVoice.muted, true);
+    assert.equal(latestVoice.ambientFollowUpRemainingSec, 0, "muted start() must NOT open follow-up countdown");
+    assert.equal(fakeMicTrack.enabled, false, "muted start() must disable acquired audio tracks");
+
+    // 4. Starting while a blocked dialog is already up -> enters blocked without opening follow-up countdown!
+    await act(async () => { latestVoice.stop(); });
+    await flushTicks(2);
+    fakeMicTrack.enabled = true;
+    await renderProps({
+      blocked: { dialogUp: true, route: "answer", kind: "permission", question: "Allow Bash?" },
+    });
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.state, "blocked");
+    assert.equal(latestVoice.ambientFollowUpRemainingSec, 0, "blocked start() must NOT open follow-up countdown");
+  } finally {
+    win.navigator.mediaDevices.getUserMedia = originalGetUserMedia;
+    fakeMicTrack.enabled = true;
+    win.localStorage.clear();
+    await act(async () => { latestVoice?.stop(); root.unmount(); });
+    container.remove();
+    resetClock();
+  }
+});
+
+test("Ambient Start-Awake: Live connects awake on start(), respects muted/429 guards, preserves awake/standby across mode switches, and handles mid-session Ambient toggle", async (t) => {
+  const resetClock = enableVoiceClock(t);
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "live",
+    ambientMode: true,
+    cadence: "normal",
+    earcons: false,
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+  activeRecorders.length = 0;
+
+  let connectCount = 0;
+  let failNextConnect = false;
+  let activeClient!: {
+    sent: Array<Record<string, unknown>>;
+    emitEvent: (ev: Record<string, unknown>) => void;
+    closed: boolean;
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
+      if (failNextConnect) {
+        failNextConnect = false;
+        return Response.json({ error: "Rate limit reached (HTTP 429)" }, { status: 429 });
+      }
+      return Response.json({ sdp: "v=0\r\n", callId: `rtc_sa_${connectCount + 1}`, model: "gpt-realtime-2.1-mini", voice: "marin" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "DELETE") {
+      return Response.json({ ok: true });
+    }
+    if (url.endsWith("/api/voice/realtime/instructions")) {
+      return Response.json({ instructions: "Updated instructions" });
+    }
+    if (url.endsWith("/api/transcribe")) {
+      return Response.json({ text: "" });
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  }) as typeof fetch;
+
+  const liveConnectWebRtc: Parameters<typeof useVoiceMode>[0]["liveConnectWebRtc"] = async (opts) => {
+    connectCount += 1;
+    const ans = await opts.sdpExchange("v=0\r\n", new AbortController().signal);
+    const sent: Array<Record<string, unknown>> = [];
+    const client = { sent, closed: false, emitEvent: (ev: Record<string, unknown>) => opts.onEvent?.(ev) };
+    activeClient = client;
+    return {
+      send: (ev) => {
+        if (client.closed) return false;
+        sent.push(ev);
+        return true;
+      },
+      setTrack: async () => {},
+      close: () => { client.closed = true; },
+      getState: () => (client.closed ? "closed" : "connected"),
+      callId: ans.callId ?? null,
+      maxDurationMs: 900_000,
+    };
+  };
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        liveAmbientIdleHangupMs: 180,
+        liveIdleHangupMs: 900,
+        ambientFollowUpMs: 160,
+        liveConnectWebRtc,
+        onVoice: (v) => { latestVoice = v; },
+      }));
+    });
+
+    // 1. Live start() connects awake immediately and accepts first sentence WITHOUT wake word!
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(6);
+    assert.equal(connectCount, 1);
+    assert.equal(latestVoice.liveConnected, true);
+    assert.equal(latestVoice.ambientStandby, false);
+
+    await act(async () => {
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "i_first",
+        transcript: "What is the current build status?",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    assert.equal(activeClient.sent.filter((e) => e.type === "response.create").length, 1);
+
+    // 2. Switching Live (awake) -> Dictate while Ambient is ON keeps user awake with 20s follow-up window!
+    await act(async () => { latestVoice.updatePrefs({ mode: "dictate" }); });
+    await flushTicks(6);
+    assert.equal(latestVoice.liveConnected, false);
+    assert.equal(latestVoice.ambientStandby, false, "awake Live -> Dictate must open follow-up window");
+    assert.ok(latestVoice.ambientFollowUpRemainingSec > 0);
+
+    // 3. Switching Dictate (awake) -> Live while Ambient is ON connects Live awake!
+    await act(async () => { latestVoice.updatePrefs({ mode: "live" }); });
+    await flushTicks(6);
+    assert.equal(connectCount, 2);
+    assert.equal(latestVoice.liveConnected, true);
+    assert.equal(latestVoice.ambientStandby, false);
+
+    // 4. Voice pause command sleeps Live -> switching Live (standby) -> Dictate stays in Standby!
+    await act(async () => {
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "i_pause",
+        transcript: "pause",
+        logprobs: [{ logprob: -0.04 }],
+      });
+    });
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, false);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    await act(async () => { latestVoice.updatePrefs({ mode: "dictate" }); });
+    await flushTicks(4);
+    assert.equal(latestVoice.ambientStandby, true, "standby Live -> Dictate must stay in Standby");
+
+    // 5. Switching Dictate (standby) -> Live stays in zero-peer Live Standby (0 new WebRTC connects)!
+    const connectsBeforeStandbySwitch = connectCount;
+    await act(async () => { latestVoice.updatePrefs({ mode: "live" }); });
+    await flushTicks(4);
+    assert.equal(connectCount, connectsBeforeStandbySwitch, "standby Dictate -> Live must NOT open WebRTC");
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // 6. Toggling Ambient OFF -> connects Live; toggling Ambient ON mid-call keeps Live awake & arms 2m ambient idle timer!
+    await act(async () => { latestVoice.updatePrefs({ ambientMode: false }); });
+    await flushTicks(6);
+    assert.equal(latestVoice.liveConnected, true);
+    await act(async () => { latestVoice.updatePrefs({ ambientMode: true }); });
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, true, "toggling Ambient ON mid-call must keep Live connected");
+    assert.equal(latestVoice.ambientStandby, false);
+    await advanceClock(t, act, 230);
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, false, "2m ambient idle timer must sleep Live after toggling Ambient ON mid-call");
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // 7. Initial HTTP 429 on Live start() falls back cleanly to Ambient Standby with error preserved!
+    await act(async () => { latestVoice.stop(); });
+    await flushTicks(2);
+    failNextConnect = true;
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(6);
+    assert.equal(latestVoice.liveConnected, false);
+    assert.equal(latestVoice.ambientStandby, true, "initial Live 429 must fall back cleanly into Standby");
+    assert.match(String(latestVoice.error), /429/);
+  } finally {
     win.localStorage.clear();
     await act(async () => { latestVoice?.stop(); root.unmount(); });
     container.remove();
