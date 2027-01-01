@@ -44,6 +44,7 @@ export async function evaluateMentionReplyGate({
   maxOutputTokens,
   providerOptions,
   timeout,
+  onUsage = null,
   logger = console,
   generate = generateText,
 }) {
@@ -61,7 +62,7 @@ export async function evaluateMentionReplyGate({
   ];
 
   try {
-    const { text } = await generate({
+    const { text, usage } = await generate({
       model,
       messages: extended,
       temperature,
@@ -69,6 +70,9 @@ export async function evaluateMentionReplyGate({
       providerOptions,
       ...(timeout ? { timeout } : {}),
     });
+    if (usage) {
+      try { onUsage?.(usage); } catch { /* accounting is best-effort */ }
+    }
     const trimmed = (text || "").trim();
     if (/^SKIP\b/i.test(trimmed)) {
       logger.log?.(`[mention-gate] thread=${threadId} action=skip`);

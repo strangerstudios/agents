@@ -354,9 +354,20 @@ export async function runReviewPass({
   memories = [],
   draft = "",
   turnContext = null,
-  generate = generateText,
+  onUsage = null,
+  generate: runGenerate = generateText,
   getModel = (modelId) => getLanguageModel(modelId),
 }) {
+  // Wraps the injected generate(), so model calls made by plugin passes count too.
+  const generate = async (args) => {
+    const result = await runGenerate(args);
+    try {
+      onUsage?.(result);
+    } catch {
+      // accounting is best-effort: it never changes a verdict
+    }
+    return result;
+  };
   if (pass.kind === "plugin") {
     try {
       const verdict = await withTimeout(

@@ -297,6 +297,16 @@ Rules for the revision:
 Reply with the revised message only — do not mention the review.`;
 }
 
+// The caller's usage accounting is best-effort: it never changes a verdict.
+function reportUsage(onUsage, usage) {
+  if (!onUsage || !usage) return;
+  try {
+    onUsage(usage);
+  } catch {
+    // accounting must not break verification
+  }
+}
+
 export async function verifyDraft({
   config,
   assistantName,
@@ -309,6 +319,7 @@ export async function verifyDraft({
   visibleImageCount = 0,
   trustedContext,
   availableTools = "",
+  onUsage = null,
   generate = generateText,
   getModel = (modelId) => getLanguageModel(modelId),
 }) {
@@ -329,13 +340,14 @@ export async function verifyDraft({
 
   try {
     const model = getModel(config.modelId);
-    const { text } = await withTimeout(generate({
+    const { text, usage } = await withTimeout(generate({
       model,
       system,
       prompt: user,
       temperature: 0,
       maxOutputTokens: VERDICT_MAX_OUTPUT_TOKENS,
     }), config.timeoutMs || 20000, `verifier timed out after ${config.timeoutMs || 20000}ms`);
+    reportUsage(onUsage, usage);
     return parseVerifierVerdict(text);
   } catch (error) {
     // The verifier never blocks a reply — degrade to a clean verdict and let

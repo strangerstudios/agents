@@ -64,6 +64,7 @@ export async function evaluateRelevanceGate({
   maxOutputTokens,
   providerOptions,
   timeout,
+  onUsage = null,
   logger = console,
   generate = generateText,
 }) {
@@ -88,7 +89,7 @@ export async function evaluateRelevanceGate({
   ];
 
   try {
-    const { text } = await generate({
+    const { text, usage } = await generate({
       model,
       messages: extended,
       temperature,
@@ -96,6 +97,9 @@ export async function evaluateRelevanceGate({
       providerOptions,
       ...(timeout ? { timeout } : {}),
     });
+    if (usage) {
+      try { onUsage?.(usage); } catch { /* accounting is best-effort */ }
+    }
     const trimmed = (text || "").trim();
 
     if (!trimmed || /^POST_ORIGINAL\b/.test(trimmed)) {

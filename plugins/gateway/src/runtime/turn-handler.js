@@ -20,6 +20,7 @@ import {
 } from "./review-passes.js";
 import { relevanceGateEnabled, evaluateRelevanceGate } from "./relevance-gate.js";
 import { isNoReplyToken, evaluateMentionReplyGate } from "./mention-reply-gate.js";
+import { applyFollowUpUsage, createFollowUpUsage } from "./follow-up-usage.js";
 import { resolveLanguageConfig } from "./language.js";
 import { normalizeEmojiShortcodes } from "./emoji-shortcodes.js";
 import {
@@ -1977,8 +1978,10 @@ export async function handleTurn({ deployment, context, text, userText = text, i
   const uploadMarkers = collectUploadMarkers(result);
   const toolsUsed = collectToolsUsed(result);
   const cache = extractCacheMetadata(result);
-  const usage = extractUsageMetadata(result);
-  if (usage) usage.context = contextManifest;
+  let usage = extractUsageMetadata(result);
+  // Model calls after the main loop (recovery, gates, verifier, review passes,
+  // regens) are billed too; they are folded into `usage` before it is returned.
+  const followUps = createFollowUpUsage();
   const usedTools = toolsUsed.length > 0;
   const toolTraceConfig = resolveToolTraceConfig(deployment?.history);
   // Capture the primary turn's steps now; merge any regen tool activity later.
@@ -1996,6 +1999,7 @@ export async function handleTurn({ deployment, context, text, userText = text, i
       timeout: remainingTurnTimeoutMs(turnTimeoutOptions),
       abortSignal,
     })), { ...turnTimeoutOptions, stage: "empty_response_recovery" });
+    followUps.add("empty_response_recovery", recovery);
     responseText = scrubModelArtifacts(recovery.text || "");
     if (!responseText) {
       logContextEvent("empty_response_recovery_failed", {
@@ -2027,6 +2031,7 @@ export async function handleTurn({ deployment, context, text, userText = text, i
         maxOutputTokens: Math.min(maxOutputTokens ?? 1200, 1200),
         providerOptions: providerOptionsForModel(modelDefinition, effectivePolicy),
         timeout: remainingTurnTimeoutMs(turnTimeoutOptions),
+        onUsage: followUps.collector("mention_gate"),
       });
       if (verdict.action === "skip") {
         responseText = "";
@@ -2083,6 +2088,7 @@ export async function handleTurn({ deployment, context, text, userText = text, i
       draft: responseText,
       visibleImageCount: countModelVisibleImages({ history: effectiveHistory, images: attachedImages, modelDefinition }),
       trustedContext: `${buildTemporalContextBlock({ context, config: deployment })}\n${buildRecentCalendarLine({ context, config: deployment })}`,
+      onUsage: followUps.collector("verifier"),
     });
     verification = {
       claims_checked: verdict.claims_checked,
@@ -2116,6 +2122,7 @@ export async function handleTurn({ deployment, context, text, userText = text, i
           providerOptions: providerOptionsForModel(modelDefinition, effectivePolicy),
           timeout: remainingTurnTimeoutMs(turnTimeoutOptions),
         }));
+        followUps.add("verification_regen", regen);
         const revisedText = scrubModelArtifacts(regen.text || "");
         if (revisedText) {
           // Keep file-attachment markers alive across the regen (the regen
@@ -2207,6 +2214,7 @@ export async function handleTurn({ deployment, context, text, userText = text, i
         memories,
         draft: responseText,
         turnContext: context,
+        onUsage: followUps.collector(`review_pass:${pass.id}`),
       });
       const record = {
         id: pass.id,
@@ -2232,6 +2240,7 @@ export async function handleTurn({ deployment, context, text, userText = text, i
               providerOptions: providerOptionsForModel(modelDefinition, effectivePolicy),
               timeout: remainingTurnTimeoutMs(turnTimeoutOptions),
             }));
+            followUps.add(`review_pass_regen:${pass.id}`, regen);
             let revisedText = scrubModelArtifacts(regen.text || "");
             if (revisedText) {
               if (typeof pass.applyRevision === "function") {
@@ -2278,6 +2287,7 @@ export async function handleTurn({ deployment, context, text, userText = text, i
           maxOutputTokens,
           providerOptions: providerOptionsForModel(modelDefinition, effectivePolicy),
           timeout: remainingTurnTimeoutMs(turnTimeoutOptions),
+          onUsage: followUps.collector("relevance_gate"),
         });
         gate = { action: verdict.action, new_message_count: newMessages.length, revised: false };
         if (verdict.action === "skip") {
@@ -2317,6 +2327,9 @@ export async function handleTurn({ deployment, context, text, userText = text, i
       }
     }
   }
+
+  usage = applyFollowUpUsage(usage, followUps);
+  if (usage) usage.context = contextManifest;
 
   return {
     text: responseText,
