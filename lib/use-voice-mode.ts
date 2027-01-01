@@ -32,10 +32,13 @@ import {
   AMBIENT_SPEAKING_WATCH_MAX_TURN_MS,
   AMBIENT_SPEAKING_WATCH_MIN_SPEECH_MS,
   AMBIENT_SPEAKING_WATCH_PRE_ROLL_MS,
+  appendSpokenPullOffer,
   buildDraftText,
   clampVoiceOutputVolume,
   clampVoiceSpeechRate,
+  collectTurnAssistantBubbles,
   computeReplyGuardDelayMs,
+  condenseSummary,
   createBargeInVadState,
   createListeningBaseline,
   createNudgeReplyTracker,
@@ -45,7 +48,9 @@ import {
   createVoiceDraftState,
   DEFAULT_BARGE_IN_VAD_CONFIG,
   DEFAULT_VOICE_PREFS,
+  extractExplicitSpokenSummary,
   extractPlainChatAssistantMessages,
+  extractSpeakableChunks,
   hasWakePhraseInTexts,
   isLikelyTtsEcho,
   formatBlockedCaption,
@@ -55,6 +60,7 @@ import {
   matchAmbientSpeechStop,
   matchAmbientSpeechStopWithTtsBleed,
   matchVoiceOutputCommand,
+  matchVoicePullCommand,
   matchWakeWord,
   normalizeScreenShareFps,
   normalizeTtsVoiceOverride,
@@ -78,9 +84,11 @@ import {
   stepBargeInVad,
   stepReplyTracker,
   stepVad,
+  stripMarkdownForSpeech,
   THINKING_ACK_DELAY_MS,
   TTS_ECHO_WINDOW_MS,
   VOICE_PREFS_STORAGE_KEY,
+  VOICE_SHORT_REPLY_MAX_CHARS,
   type GestureHoldState,
   type VoiceAssistantMessage,
   type VoiceBlockedState,
@@ -92,6 +100,7 @@ import {
   type VoiceOutputCommandPatch,
   type VoicePrefs,
   type VoiceReplyTracker,
+  type VoiceUpdatePriority,
   type VoiceVerbosity,
   type VoiceVerbosityPref,
 } from "@/lib/voice";
@@ -155,6 +164,16 @@ export type ComposerVoice = {
   /** True when the active chat thread is an orchestrator thread. */
   isOrchestratorThread?: boolean;
   setSessionVerbosity?: (verbosity: VoiceVerbosityPref) => void;
+  /** True when `chat.voice` is enabled so per-message Read Aloud buttons can play via `/api/voice/speak`. */
+  canReadAloud?: boolean;
+  /** ID of the assistant message currently being read aloud verbatim (null when idle). */
+  readingMessageId?: string | null;
+  /** ID of the most recently summarized long Dictate reply (target for "read the whole thing"). */
+  lastSummarizedMessageId?: string | null;
+  /** Toggle verbatim TTS read-aloud of a specific assistant message (stops if already playing that message). */
+  readMessageAloud?: (messageId: string, rawText: string) => void;
+  /** Stop active per-message verbatim read-aloud immediately. */
+  stopReadAloud?: () => void;
   voiceToast?: string | null;
   error: string | null;
   voiceThreadId: string | null;
@@ -283,6 +302,7 @@ export function useVoiceMode({
   liveAttentionOrchestratorCooldownMs,
   dictateQuietSettleMs,
   dictateHeadsUpCooldownMs,
+  summarizeTimeoutMs,
   ambientFollowUpMs,
   ttsEchoWindowMs,
   wakeSteerQueueMaxMs,
@@ -336,6 +356,8 @@ export function useVoiceMode({
   /** Optional Dictate quiet-settle / orchestrator cooldown overrides (for tests). */
   dictateQuietSettleMs?: number;
   dictateHeadsUpCooldownMs?: number;
+  /** Optional client timeout override for POST /api/voice/summarize (for tests). */
+  summarizeTimeoutMs?: number;
   /** Optional Ambient follow-up window override (for tests). */
   ambientFollowUpMs?: number;
   /** Optional window for treating recently finished TTS as mic echo (for tests). */
@@ -347,8 +369,10 @@ export function useVoiceMode({
 }): ComposerVoice {
   const { isEnabled } = useFeatures();
   const supported = useSyncExternalStore(noopSubscribe, browserSupportsVoice, () => false);
-  const featureSupported = supported && isEnabled("chat.voice");
+  const voiceFeatureEnabled = isEnabled("chat.voice");
+  const featureSupported = supported && voiceFeatureEnabled;
   const available = enabled && featureSupported;
+  const canReadAloud = voiceFeatureEnabled;
 
   const assistantMessages = useMemo(
     () => providedAssistantMessages ?? extractPlainChatAssistantMessages(
@@ -394,6 +418,15 @@ export function useVoiceMode({
   const deferredWakeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastDictateSpeechStoppedAtRef = useRef<number | null>(null);
   const lastDictateHeadsUpAtRef = useRef<number | null>(null);
+  const [readingMessageId, setReadingMessageId] = useState<string | null>(null);
+  const readAloudMessageIdRef = useRef<string | null>(null);
+  const [lastSummarizedMessageId, setLastSummarizedMessageId] = useState<string | null>(null);
+  const lastSummarizedMessageIdRef = useRef<string | null>(null);
+  const summarizedTextByIdRef = useRef<Map<string, string>>(new Map());
+  const lastRundownMessagesRef = useRef<VoiceAssistantMessage[]>([]);
+  const summarizeAbortRef = useRef<AbortController | null>(null);
+  const summarizingRef = useRef(false);
+  const dictateWakeMetaRef = useRef<{ reason: "working_wake" | "tail_bubble"; highestPriority?: VoiceUpdatePriority } | null>(null);
   const [voiceToast, setVoiceToast] = useState<string | null>(null);
   const voiceToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [customPresets, setCustomPresets] = useState<ClientVoicePreset[]>(() => initialCustomPresets ?? []);
@@ -986,6 +1019,7 @@ export function useVoiceMode({
     tonePreset: prefs.tonePreset,
     verbosity: effectiveVerbosity,
     isOrchestratorThread,
+    lastSummarizedMessageId,
     customStyleNote: prefs.customStyleNote,
     outputVolume: prefs.outputVolume,
     earconsEnabled: prefs.earcons,
@@ -1232,6 +1266,16 @@ export function useVoiceMode({
   const clearSpeechQueue = useCallback(() => {
     clearReplyGuardTimer();
     cancelThinkingAck({ stopAudio: true });
+    if (summarizeAbortRef.current) {
+      summarizeAbortRef.current.abort();
+      summarizeAbortRef.current = null;
+    }
+    summarizingRef.current = false;
+    dictateWakeMetaRef.current = null;
+    if (readAloudMessageIdRef.current !== null) {
+      readAloudMessageIdRef.current = null;
+      setReadingMessageId(null);
+    }
     ttsGenRef.current += 1;
     ttsFailedGenRef.current = null;
     for (const item of ttsQueueRef.current) {
@@ -2397,7 +2441,8 @@ export function useVoiceMode({
     decoded: { buffer: AudioBuffer | null; blob: Blob },
     gen: number,
   ): Promise<void> => {
-    if (gen !== ttsGenRef.current || !activeSessionRef.current) return;
+    const canPlay = () => activeSessionRef.current || readAloudMessageIdRef.current !== null;
+    if (gen !== ttsGenRef.current || !canPlay()) return;
     const ctx = audioCtxRef.current;
     const outAnalyser = outputAnalyserRef.current;
     const speechRate = clampVoiceSpeechRate(prefsRef.current.speechRate);
@@ -2427,7 +2472,7 @@ export function useVoiceMode({
       } finally {
         if (timeoutId !== null) clearTimeout(timeoutId);
       }
-      if (gen !== ttsGenRef.current || !activeSessionRef.current) return;
+      if (gen !== ttsGenRef.current || !canPlay()) return;
       activePreset = getActiveCustomPreset();
     }
     const activeDsp = activePreset && hasActiveDsp(activePreset.dsp) ? activePreset.dsp! : null;
@@ -2444,7 +2489,7 @@ export function useVoiceMode({
         decoded,
         dsp: activeDsp,
         userSpeechRate: speechRate,
-        isCanceled: () => gen !== ttsGenRef.current || !activeSessionRef.current,
+        isCanceled: () => gen !== ttsGenRef.current || !canPlay(),
       });
       if (dspPlayed) return;
       // Graceful fallback to unprocessed playback if DSP chain initialization failed.
@@ -2455,7 +2500,7 @@ export function useVoiceMode({
       if (ctx.state === "suspended") {
         await ctx.resume().catch(() => {});
       }
-      if (gen !== ttsGenRef.current || !activeSessionRef.current) return;
+      if (gen !== ttsGenRef.current || !canPlay()) return;
       if (outputGainRef.current) {
         outputGainRef.current.gain.value = outputVolume;
       }
@@ -2519,7 +2564,7 @@ export function useVoiceMode({
     if (
       !htmlSucceeded &&
       gen === ttsGenRef.current &&
-      activeSessionRef.current &&
+      canPlay() &&
       decoded.buffer &&
       ctx &&
       ctx.state !== "closed" &&
@@ -2530,7 +2575,8 @@ export function useVoiceMode({
   }, [debugBus, getActiveCustomPreset]);
 
   const pumpTtsQueue = useCallback(() => {
-    if (!activeSessionRef.current) return;
+    const canPlay = () => activeSessionRef.current || readAloudMessageIdRef.current !== null;
+    if (!canPlay()) return;
 
     if (!shouldQueueTtsForGen(ttsGenRef.current, ttsFailedGenRef.current)) {
       for (const rest of ttsQueueRef.current) rest.controller.abort();
@@ -2551,12 +2597,17 @@ export function useVoiceMode({
     if (ttsPlayingRef.current || thinkingAckPlayingRef.current) return;
     const next = ttsQueueRef.current[0];
     if (!next) {
+      if (readAloudMessageIdRef.current !== null) {
+        readAloudMessageIdRef.current = null;
+        setReadingMessageId(null);
+      }
+      if (!activeSessionRef.current) return;
       if (blockedRef.current?.dialogUp) {
         setVoiceState("blocked");
         setCaption(formatBlockedCaption(blockedRef.current));
         return;
       }
-      if (awaitingReplyRef.current && streamDoneRef.current) {
+      if (awaitingReplyRef.current && streamDoneRef.current && !summarizingRef.current) {
         if (activeSessionRef.current) {
           finishAwaitingReplyAndListen();
         }
@@ -2568,7 +2619,7 @@ export function useVoiceMode({
     const gen = next.gen;
     void (async () => {
       try {
-        while (activeSessionRef.current && gen === ttsGenRef.current) {
+        while (canPlay() && gen === ttsGenRef.current) {
           const item = ttsQueueRef.current[0];
           if (!item || item.gen !== gen) break;
 
@@ -2586,14 +2637,16 @@ export function useVoiceMode({
           }
 
           const audio = await item.audioPromise;
-          if (!activeSessionRef.current || gen !== ttsGenRef.current) break;
+          if (!canPlay() || gen !== ttsGenRef.current) break;
 
           // Pop head item right before playback so barge-in sees remaining queued items.
           if (ttsQueueRef.current[0] === item) ttsQueueRef.current.shift();
 
           if (audio) {
-            setVoiceState("speaking");
-            setCaption(item.text);
+            if (activeSessionRef.current) {
+              setVoiceState("speaking");
+              setCaption(item.text);
+            }
             startRecentTts(item.text);
             try {
               await playResolvedAudio(audio, gen);
@@ -2611,20 +2664,31 @@ export function useVoiceMode({
       } finally {
         if (gen === ttsGenRef.current) {
           ttsPlayingRef.current = false;
-          if (activeSessionRef.current && ttsQueueRef.current.length > 0 && shouldQueueTtsForGen(gen, ttsFailedGenRef.current)) {
+          if (canPlay() && ttsQueueRef.current.length > 0 && shouldQueueTtsForGen(gen, ttsFailedGenRef.current)) {
             pumpTtsQueue();
-          } else if (activeSessionRef.current && blockedRef.current?.dialogUp) {
-            setVoiceState("blocked");
-            setCaption(formatBlockedCaption(blockedRef.current));
-          } else if (activeSessionRef.current && awaitingReplyRef.current && streamDoneRef.current) {
-            finishAwaitingReplyAndListen();
-          } else if (activeSessionRef.current && awaitingReplyRef.current && stateRef.current === "speaking") {
-            // Interim bubble finished speaking while the harness is still running tools — return to thinking until the next update arrives.
-            setVoiceState("thinking");
-            setCaption("");
-          } else if (activeSessionRef.current && !awaitingReplyRef.current && stateRef.current === "speaking") {
-            setCaption("");
-            beginListeningRef.current();
+          } else {
+            const wasReadAloud = readAloudMessageIdRef.current !== null;
+            if (wasReadAloud) {
+              readAloudMessageIdRef.current = null;
+              setReadingMessageId(null);
+            }
+            if (!activeSessionRef.current) {
+              // Standalone Read Aloud completed while Voice Mode is idle.
+            } else if (blockedRef.current?.dialogUp) {
+              setVoiceState("blocked");
+              setCaption(formatBlockedCaption(blockedRef.current));
+            } else if (awaitingReplyRef.current && streamDoneRef.current && !summarizingRef.current) {
+              finishAwaitingReplyAndListen();
+            } else if (awaitingReplyRef.current && stateRef.current === "speaking") {
+              // Interim bubble finished speaking while the harness is still running tools — return to thinking until the next update arrives.
+              setVoiceState("thinking");
+              setCaption("");
+            } else if (!awaitingReplyRef.current && (stateRef.current === "speaking" || wasReadAloud)) {
+              setCaption("");
+              if (prefsRef.current.mode === "dictate" && !pausedAwayRef.current) {
+                beginListeningRef.current();
+              }
+            }
           }
         }
       }
@@ -2635,7 +2699,8 @@ export function useVoiceMode({
   pumpTtsQueueRef.current = pumpTtsQueue;
 
   const enqueueSpeechChunks = useCallback((chunks: string[]) => {
-    if (!activeSessionRef.current || pausedAwayRef.current || chunks.length === 0) return;
+    const isStandaloneReadAloud = !activeSessionRef.current && readAloudMessageIdRef.current !== null;
+    if ((!activeSessionRef.current && !isStandaloneReadAloud) || (activeSessionRef.current && pausedAwayRef.current) || chunks.length === 0) return;
     const gen = ttsGenRef.current;
     if (!shouldQueueTtsForGen(gen, ttsFailedGenRef.current)) return;
     // Real reply chunks arrived: cancel pending ack timer and abort any in-flight ack fetch (let an already-playing short ack finish cleanly).
@@ -2651,6 +2716,58 @@ export function useVoiceMode({
     }
     pumpTtsQueue();
   }, [cancelThinkingAck, pumpTtsQueue]);
+
+  const stopReadAloud = useCallback(() => {
+    if (readAloudMessageIdRef.current === null) return;
+    const shouldResumeDictate =
+      activeSessionRef.current &&
+      prefsRef.current.mode === "dictate" &&
+      !pausedAwayRef.current &&
+      !awaitingReplyRef.current;
+    clearSpeechQueue();
+    if (shouldResumeDictate) {
+      setCaption("");
+      beginListeningRef.current();
+    }
+  }, [clearSpeechQueue]);
+
+  const readMessageAloud = useCallback((messageId: string, rawText: string) => {
+    if (readAloudMessageIdRef.current === messageId) {
+      stopReadAloud();
+      return;
+    }
+    const { chunks } = extractSpeakableChunks(rawText, 0, { flush: true });
+    if (chunks.length === 0) {
+      showVoiceToast("Nothing speakable in that message");
+      return;
+    }
+    if (activeSessionRef.current && prefsRef.current.mode === "live") {
+      liveVoiceRef.current.bargeIn();
+    }
+    if (activeSessionRef.current && prefsRef.current.mode === "dictate") {
+      stopRecorder("discard");
+    }
+    clearSpeechQueue();
+    if ((!audioCtxRef.current || audioCtxRef.current.state === "closed") && typeof AudioContext !== "undefined") {
+      try {
+        const ctx = new AudioContext();
+        audioCtxRef.current = ctx;
+        setupOutputBus(ctx, true);
+      } catch {
+        // Fall back cleanly to HTMLAudioElement playback inside playResolvedAudio.
+      }
+    }
+    readAloudMessageIdRef.current = messageId;
+    setReadingMessageId(messageId);
+    enqueueSpeechChunks(chunks);
+  }, [clearSpeechQueue, enqueueSpeechChunks, setupOutputBus, showVoiceToast, stopReadAloud, stopRecorder]);
+
+  // Stop standalone Read Aloud cleanly when switching threads.
+  useEffect(() => {
+    if (!activeSessionRef.current && readAloudMessageIdRef.current !== null) {
+      clearSpeechQueue();
+    }
+  }, [activeThreadId, clearSpeechQueue]);
 
   const flushAmbientDictateSlots = useCallback(() => {
     const rawMap = ambientRawSlotTextsRef.current;
@@ -3202,6 +3319,79 @@ export function useVoiceMode({
         }
       }
 
+      // Pull-on-demand verbal commands ("read the whole thing", "give me the rundown") play clean stripped text directly without an extra LLM call.
+      const pullCmd = matchVoicePullCommand(text);
+      if (pullCmd.matched) {
+        dictateSpeechStoppedPerfRef.current = null;
+        lastDictateSpeechStoppedAtRef.current = null;
+        resetDraft();
+        if (commitTokenRef.current === commitToken) {
+          committingDraftRef.current = false;
+        }
+        const msgs = assistantMessagesRef.current;
+        if (pullCmd.kind === "rundown") {
+          let rundownMsgs: VoiceAssistantMessage[] = [];
+          if (deferredDictateIdsRef.current.length > 0) {
+            const deferredSet = new Set(deferredDictateIdsRef.current);
+            rundownMsgs = msgs.filter((m) => deferredSet.has(m.id) && stripMarkdownForSpeech(m.text).length > 0);
+            if (deferredWakeTimerRef.current !== null) {
+              clearTimeout(deferredWakeTimerRef.current);
+              deferredWakeTimerRef.current = null;
+            }
+            deferredDictateIdsRef.current = [];
+            setDictatePendingUpdatesCount(0);
+            listeningBaselineRef.current = createListeningBaseline(msgs);
+            if (rundownMsgs.length > 0) {
+              lastRundownMessagesRef.current = rundownMsgs.map((m) => ({ ...m }));
+            }
+          } else if (lastRundownMessagesRef.current.length > 0) {
+            rundownMsgs = lastRundownMessagesRef.current;
+          }
+          if (rundownMsgs.length > 0) {
+            const combined =
+              rundownMsgs.length === 1
+                ? rundownMsgs[0].text
+                : rundownMsgs.map((m, i) => `Update ${i + 1}. ${m.text}`).join("\n\n");
+            playEarcon("ready");
+            showVoiceToast("Reading rundown");
+            readMessageAloud(rundownMsgs[rundownMsgs.length - 1].id, combined);
+            return;
+          }
+        }
+        const targetId = lastSummarizedMessageIdRef.current;
+        let targetMsg: { id: string; text: string } | null = null;
+        if (targetId) {
+          const fromList = msgs.find((m) => m.id === targetId && stripMarkdownForSpeech(m.text).length > 0);
+          if (fromList) {
+            targetMsg = { id: fromList.id, text: fromList.text };
+          } else {
+            const cached = summarizedTextByIdRef.current.get(targetId);
+            if (cached && stripMarkdownForSpeech(cached).length > 0) {
+              targetMsg = { id: targetId, text: cached };
+            }
+          }
+        }
+        if (!targetMsg) {
+          for (let i = msgs.length - 1; i >= 0; i--) {
+            if (stripMarkdownForSpeech(msgs[i].text).length > 0) {
+              targetMsg = { id: msgs[i].id, text: msgs[i].text };
+              break;
+            }
+          }
+        }
+        if (targetMsg) {
+          playEarcon("ready");
+          showVoiceToast(pullCmd.kind === "rundown" ? "Reading rundown" : "Reading full reply");
+          readMessageAloud(targetMsg.id, targetMsg.text);
+          return;
+        }
+        showVoiceToast(pullCmd.kind === "rundown" ? "No queued updates to read" : "Nothing to read aloud yet");
+        if (midTurn) return;
+        setCaption("");
+        beginListeningRef.current({ preRollMs: DEFAULT_PRE_ROLL_MS });
+        return;
+      }
+
       // M2: Deterministic pre-submit verbal voice-output command interceptor ("speak slower", "go quiet", "be more concise", etc.).
       const outputCmd = matchVoiceOutputCommand(text, {
         ...prefsRef.current,
@@ -3316,6 +3506,7 @@ export function useVoiceMode({
     isAmbientDictateActive,
     isAmbientFollowUpActive,
     playEarcon,
+    readMessageAloud,
     resetDraft,
     setVoiceState,
     showVoiceToast,
@@ -3957,6 +4148,10 @@ export function useVoiceMode({
         // Discard any idle silent recorder (keeping muted state intact) and arm from the pre-wake baseline.
         stopRecorder("discard");
         clearSpeechQueue();
+        dictateWakeMetaRef.current = {
+          reason: wake.reason,
+          highestPriority: wake.highestPriority,
+        };
         turnWasUserInitiatedRef.current = false;
         replyTrackerRef.current = createReplyTrackerFromBaseline(wake.trackerBaseline, {
           sawTurnStart: isChatActive || wake.reason === "tail_bubble",
@@ -4015,27 +4210,172 @@ export function useVoiceMode({
       replyTrackerRef.current = createReplyTracker(assistantMessages, { sawTurnStart: isChatActive });
     }
 
-    const step = stepReplyTracker(replyTrackerRef.current, assistantMessages, {
-      isChatActive,
-      isTurnPending: isTurnPending || submitInFlightRef.current,
-      isBlocked: false,
-    });
-    replyTrackerRef.current = step.next;
-    if (step.sawNewOutput) {
-      sawPostArmOutputRef.current = true;
-      cancelThinkingAck({ stopAudio: false });
-    }
+    const activeVerbosity = effectiveVerbosityRef.current;
 
-    if (step.chunks.length > 0 && shouldQueueTtsForGen(ttsGenRef.current, ttsFailedGenRef.current)) {
-      enqueueSpeechChunks(step.chunks);
-    }
+    if (activeVerbosity === "full") {
+      const step = stepReplyTracker(replyTrackerRef.current, assistantMessages, {
+        isChatActive,
+        isTurnPending: isTurnPending || submitInFlightRef.current,
+        isBlocked: false,
+      });
+      replyTrackerRef.current = step.next;
+      if (step.sawNewOutput) {
+        sawPostArmOutputRef.current = true;
+        cancelThinkingAck({ stopAudio: false });
+      }
 
-    syncReplyGuard();
+      if (step.chunks.length > 0 && shouldQueueTtsForGen(ttsGenRef.current, ttsFailedGenRef.current)) {
+        enqueueSpeechChunks(step.chunks);
+      }
 
-    streamDoneRef.current = step.finished;
-    if (step.finished) {
-      if (!ttsPlayingRef.current && !thinkingAckPlayingRef.current && ttsQueueRef.current.length === 0) {
-        finishAwaitingReplyAndListen();
+      syncReplyGuard();
+
+      streamDoneRef.current = step.finished;
+      if (step.finished) {
+        if (!ttsPlayingRef.current && !thinkingAckPlayingRef.current && ttsQueueRef.current.length === 0) {
+          finishAwaitingReplyAndListen();
+        }
+      }
+    } else {
+      // Dual-channel Dictate split (summary / quiet): screen streams verbatim untouched; voice speaks
+      // short replies (<= 280 stripped chars) verbatim or summarizes long / coalesced replies with a pull offer.
+      const turnBubbles = collectTurnAssistantBubbles(replyTrackerRef.current, assistantMessages);
+      const sawNewOutput = turnBubbles.length > 0;
+      const sawTurnStart = replyTrackerRef.current.sawTurnStart || isChatActive || sawNewOutput;
+      const finished = sawTurnStart && !isChatActive && !(isTurnPending || submitInFlightRef.current);
+      if (sawTurnStart !== replyTrackerRef.current.sawTurnStart) {
+        replyTrackerRef.current = { ...replyTrackerRef.current, sawTurnStart };
+      }
+      if (sawNewOutput) {
+        sawPostArmOutputRef.current = true;
+        cancelThinkingAck({ stopAudio: false });
+      }
+
+      syncReplyGuard();
+
+      if (finished && !streamDoneRef.current) {
+        streamDoneRef.current = true;
+        const settled = stepReplyTracker(replyTrackerRef.current, assistantMessages, {
+          isChatActive: false,
+          isTurnPending: false,
+          isBlocked: false,
+        });
+        replyTrackerRef.current = settled.next;
+
+        const speakableBubbles = turnBubbles.filter((b) => stripMarkdownForSpeech(b.text).length > 0);
+        const wakeMeta = dictateWakeMetaRef.current;
+        dictateWakeMetaRef.current = null;
+
+        if (speakableBubbles.length === 0) {
+          if (!ttsPlayingRef.current && !thinkingAckPlayingRef.current && ttsQueueRef.current.length === 0) {
+            finishAwaitingReplyAndListen();
+          }
+        } else {
+          const combinedRaw = speakableBubbles.map((b) => b.text).join("\n\n");
+          const combinedStripped = stripMarkdownForSpeech(combinedRaw);
+          const isUnsolicited = !turnWasUserInitiatedRef.current;
+          const isQuietP1HeadsUp =
+            activeVerbosity === "quiet" && isUnsolicited && wakeMeta?.highestPriority === 1;
+          const isCoalescedOrchBatch =
+            isUnsolicited &&
+            isOrchestratorThreadRef.current &&
+            (speakableBubbles.length > 1 || isQuietP1HeadsUp);
+          const latestBubble = speakableBubbles[speakableBubbles.length - 1];
+
+          const recordSummarizedTarget = () => {
+            lastSummarizedMessageIdRef.current = latestBubble.id;
+            setLastSummarizedMessageId(latestBubble.id);
+            const map = summarizedTextByIdRef.current;
+            for (const b of speakableBubbles) {
+              map.set(b.id, b.text);
+            }
+            while (map.size > 20) {
+              const oldest = map.keys().next().value;
+              if (oldest === undefined) break;
+              map.delete(oldest);
+            }
+            if (speakableBubbles.length > 1 || isCoalescedOrchBatch) {
+              lastRundownMessagesRef.current = speakableBubbles.map((b) => ({ ...b }));
+            }
+          };
+
+          const explicitSpoken = extractExplicitSpokenSummary(combinedRaw);
+          if (explicitSpoken) {
+            recordSummarizedTarget();
+            const needsOffer =
+              combinedStripped.length > explicitSpoken.length + 24 || speakableBubbles.length > 1;
+            const spokenLine = needsOffer
+              ? appendSpokenPullOffer(explicitSpoken, { coalesced: isCoalescedOrchBatch })
+              : explicitSpoken;
+            if (shouldQueueTtsForGen(ttsGenRef.current, ttsFailedGenRef.current)) {
+              enqueueSpeechChunks([spokenLine]);
+            }
+          } else if (
+            speakableBubbles.length === 1 &&
+            combinedStripped.length <= (isQuietP1HeadsUp ? 160 : VOICE_SHORT_REPLY_MAX_CHARS)
+          ) {
+            const directChunks = extractSpeakableChunks(combinedRaw, 0, { flush: true }).chunks;
+            if (directChunks.length > 0 && shouldQueueTtsForGen(ttsGenRef.current, ttsFailedGenRef.current)) {
+              enqueueSpeechChunks(directChunks);
+            } else if (!ttsPlayingRef.current && !thinkingAckPlayingRef.current && ttsQueueRef.current.length === 0) {
+              finishAwaitingReplyAndListen();
+            }
+          } else {
+            recordSummarizedTarget();
+            const gen = ttsGenRef.current;
+            summarizingRef.current = true;
+            const ctrl = new AbortController();
+            summarizeAbortRef.current = ctrl;
+            const clientTimeoutMs = Math.max(50, summarizeTimeoutMs ?? 1_500);
+            const timeoutHandle = setTimeout(() => {
+              ctrl.abort();
+            }, clientTimeoutMs);
+            void (async () => {
+              let summaryText = "";
+              try {
+                const res = await fetch("/api/voice/summarize", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    text: combinedRaw,
+                    verbosity: activeVerbosity,
+                    isOrchestratorThread: isOrchestratorThreadRef.current,
+                    coalescedCount: speakableBubbles.length,
+                  }),
+                  signal: ctrl.signal,
+                });
+                if (res.ok) {
+                  const data = (await res.json().catch(() => null)) as { summary?: unknown } | null;
+                  if (typeof data?.summary === "string" && data.summary.trim()) {
+                    summaryText = data.summary.trim();
+                  }
+                }
+              } catch {
+                // Fall back deterministically below on timeout, abort, or network failure.
+              } finally {
+                clearTimeout(timeoutHandle);
+                if (summarizeAbortRef.current === ctrl) {
+                  summarizeAbortRef.current = null;
+                }
+              }
+
+              if (!activeSessionRef.current || pausedAwayRef.current || ttsGenRef.current !== gen) {
+                return;
+              }
+              summarizingRef.current = false;
+
+              if (!summaryText) {
+                summaryText = condenseSummary(combinedRaw, { verbosity: activeVerbosity });
+              }
+              const spokenLine = appendSpokenPullOffer(summaryText, { coalesced: isCoalescedOrchBatch });
+              if (spokenLine && shouldQueueTtsForGen(gen, ttsFailedGenRef.current)) {
+                enqueueSpeechChunks([spokenLine]);
+              } else if (!ttsPlayingRef.current && !thinkingAckPlayingRef.current && ttsQueueRef.current.length === 0) {
+                finishAwaitingReplyAndListen();
+              }
+            })();
+          }
+        }
       }
     }
   }, [
@@ -4049,6 +4389,7 @@ export function useVoiceMode({
     deferredWakeFlushNonce,
     dictateQuietSettleMs,
     dictateHeadsUpCooldownMs,
+    summarizeTimeoutMs,
     transcriptReady,
     blocked,
     armForReply,
@@ -4138,6 +4479,14 @@ export function useVoiceMode({
       } else {
         return;
       }
+    }
+    if (readAloudMessageIdRef.current !== null) {
+      clearSpeechQueue();
+    }
+    if (!activeSessionRef.current && audioCtxRef.current) {
+      teardownOutputChain();
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
     }
     const gen = ++sessionGenRef.current;
     const stale = () => gen !== sessionGenRef.current;
@@ -4319,7 +4668,7 @@ export function useVoiceMode({
     syncActiveEngineUi();
     setCaption("");
     beginListening({ playEarcon: true });
-  }, [available, beginAmbientLiveStandby, beginListening, isAmbientLiveActive, loadVoiceConfig, resetDraft, setHeardSpeechState, setVoiceState, setupOutputBus, stop, syncActiveEngineUi]);
+  }, [available, beginAmbientLiveStandby, beginListening, clearSpeechQueue, isAmbientLiveActive, loadVoiceConfig, resetDraft, setHeardSpeechState, setVoiceState, setupOutputBus, stop, syncActiveEngineUi, teardownOutputChain]);
 
   const toggleMute = useCallback(() => {
     if (!activeSessionRef.current) return;
@@ -5366,6 +5715,11 @@ export function useVoiceMode({
     sessionVerbosityOverride,
     isOrchestratorThread,
     setSessionVerbosity,
+    canReadAloud,
+    readingMessageId,
+    lastSummarizedMessageId,
+    readMessageAloud,
+    stopReadAloud,
     voiceToast,
     error,
     voiceThreadId,

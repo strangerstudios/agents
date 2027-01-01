@@ -6548,6 +6548,9 @@ export function BrewChatWorkspace() {
                     }}
                     onEditCancel={() => { setEditingMessageId(null); setEditingText(""); }}
                     attachments={attachments}
+                    canReadAloud={voice.canReadAloud}
+                    isReadingAloud={voice.readingMessageId === message.id}
+                    onToggleReadAloud={voice.canReadAloud ? (text) => voice.readMessageAloud?.(message.id, text) : undefined}
                     onArtifactClick={(path, toolCallId) => {
                       // Disk-workspace thread: open in Files (when available) or legacy Artifacts pane.
                       if (activeWorkspaceThreadId) {
@@ -7155,7 +7158,7 @@ function cleanAttachmentText(text: string): string {
   return text.replace(/\n*📎 Attached files:\n(- .+\n?)+/g, "").trim();
 }
 
-function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editText, onEditChange, onEditSubmit, onEditCancel, attachments, onArtifactClick, debugMeta, showDebug, timestamp, agentName, chatConfig, activityEvents, turnStartedAt, userLabel }: {
+function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editText, onEditChange, onEditSubmit, onEditCancel, attachments, onArtifactClick, debugMeta, showDebug, timestamp, agentName, chatConfig, activityEvents, turnStartedAt, userLabel, canReadAloud, isReadingAloud, onToggleReadAloud }: {
   message: UIMessage;
   /** Who wrote the prompts when it isn't the viewer (someone else's chat, read-only). */
   userLabel?: string;
@@ -7176,6 +7179,9 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
   chatConfig?: ChatConfig;
   activityEvents?: ActivityEvent[];
   turnStartedAt?: number | null;
+  canReadAloud?: boolean;
+  isReadingAloud?: boolean;
+  onToggleReadAloud?: (text: string) => void;
 }) {
   const branding = useBranding();
   const isUser = message.role === "user";
@@ -7410,11 +7416,50 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
         </div>
       )}
       {!isUser && (
-        <div className={`mt-1.5 flex items-center gap-1 transition-opacity ${showDebug ? "opacity-100" : "opacity-0 group-hover/msg:opacity-100"}`}>
-          {hasText && !isStreaming && (
+        <div className={`mt-1.5 flex items-center gap-1 transition-opacity ${showDebug || isReadingAloud ? "opacity-100" : "opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100"}`}>
+          {(hasText || hasPassResult) && !isStreaming && (
             <>
-              <button className="rounded p-1 hover:opacity-70" onClick={handleCopy} style={{ color: "var(--fg-text-muted)" }} title={copied ? "Copied!" : "Copy"} type="button">{copied ? Icons.check : Icons.copy}</button>
-              {onRetry && <button className="rounded p-1 hover:opacity-70" onClick={onRetry} style={{ color: "var(--fg-text-muted)" }} title="Retry" type="button">{Icons.retry}</button>}
+              <button className="rounded p-1 hover:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)]" onClick={handleCopy} style={{ color: "var(--fg-text-muted)" }} title={copied ? "Copied!" : "Copy"} type="button">{copied ? Icons.check : Icons.copy}</button>
+              {canReadAloud && onToggleReadAloud && (
+                <button
+                  aria-label={isReadingAloud ? "Stop reading aloud" : "Read aloud"}
+                  aria-pressed={Boolean(isReadingAloud)}
+                  className={
+                    isReadingAloud
+                      ? "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium transition hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)]"
+                      : "rounded p-1 transition hover:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)]"
+                  }
+                  data-read-aloud={message.id}
+                  data-read-aloud-active={isReadingAloud ? "true" : undefined}
+                  onClick={() => {
+                    const readableText = passResult
+                      ? passResult.text
+                      : textParts.map((tp) => (tp.part as { text: string }).text).join("\n").trim();
+                    if (readableText) onToggleReadAloud(readableText);
+                  }}
+                  style={
+                    isReadingAloud
+                      ? {
+                          borderColor: "var(--fg-accent-subtle-border)",
+                          background: "var(--fg-accent-subtle)",
+                          color: "var(--fg-accent-subtle-text)",
+                        }
+                      : { color: "var(--fg-text-muted)" }
+                  }
+                  title={isReadingAloud ? "Stop reading aloud" : "Read aloud"}
+                  type="button"
+                >
+                  {isReadingAloud ? (
+                    <>
+                      {Icons.stop}
+                      <span>Stop</span>
+                    </>
+                  ) : (
+                    Icons.speaker
+                  )}
+                </button>
+              )}
+              {onRetry && <button className="rounded p-1 hover:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)]" onClick={onRetry} style={{ color: "var(--fg-text-muted)" }} title="Retry" type="button">{Icons.retry}</button>}
             </>
           )}
           {showDebug ? (

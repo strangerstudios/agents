@@ -47,6 +47,7 @@ export const LIVE_VOICE_TOOLS = new Set<string>([
   "check_work_status",
   "list_decisions",
   "adjust_voice_settings",
+  "read_message_aloud",
   "peek_worker",
 ]);
 

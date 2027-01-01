@@ -16,6 +16,7 @@ import {
   type ResolvedWorkspaceFileLink,
 } from "@/lib/workspace-file-links";
 import { DecisionInlineChip, DecisionResolveInlineChip } from "./orchestrator/decision-chip";
+import { stripSpokenCommentMarkers } from "@/lib/voice";
 
 /** True inside a decision-card agent chat (orchestrator.session_decisions), so its decision fences render as chips. */
 export const DecisionCardsChatContext = createContext(false);
@@ -316,6 +317,7 @@ function MarkdownContentImpl({ content }: MarkdownContentProps) {
   const wsFileLinks = useContext(WorkspaceFileLinksContext);
   // Decision fences render as chips everywhere under the orchestrator flag, and in decision-card chats under the session flag.
   const orchestratorOn = features.isEnabled("orchestrator") || (cardsChat && features.isEnabled(SESSION_DECISIONS_FEATURE));
+  const cleanContent = stripSpokenCommentMarkers(content);
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
@@ -375,7 +377,7 @@ function MarkdownContentImpl({ content }: MarkdownContentProps) {
         hr: () => <hr className="my-4" style={{ borderColor: "var(--fg-elevated-border)" }} />,
       }}
     >
-      {content}
+      {cleanContent}
     </ReactMarkdown>
   );
 }

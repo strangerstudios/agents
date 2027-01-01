@@ -60,7 +60,8 @@ export function stripMarkdownForSpeech(raw: string): string {
   // Drop bare http(s), file, mailto, conversation, sidecar, and ws(s) URLs.
   text = text.replace(/<?(?:https?:\/\/|file:\/\/|mailto:|conversation:\/\/|sidecar:\/\/|wss?:\/\/)[^\s>)]+>?/gi, " ");
 
-  // Remove inline HTML tags.
+  // Remove HTML comments (including optional `<!-- spoken: ... -->` markers) and inline HTML tags.
+  text = text.replace(/<!--[\s\S]*?-->/g, " ");
   text = text.replace(/<\/?[a-zA-Z][^>]*>/g, " ");
 
   // Replace multi-row markdown tables (>= 2 data rows) cleanly instead of comma-soup.
@@ -159,6 +160,13 @@ function findSafeStreamingEnd(raw: string, flush: boolean): number {
     if (lastIdx < safeEnd) safeEnd = lastIdx;
   }
 
+  // Pause before an unclosed HTML comment (`<!-- ...`) so comments are never split mid-chunk.
+  const headForComment = raw.slice(0, safeEnd);
+  const openCommentIdx = headForComment.lastIndexOf("<!--");
+  if (openCommentIdx !== -1 && headForComment.indexOf("-->", openCommentIdx + 4) === -1) {
+    if (openCommentIdx < safeEnd) safeEnd = openCommentIdx;
+  }
+
   // Pause before an unclosed markdown link `[label](url...` so partial URLs aren't spoken.
   const head = raw.slice(0, safeEnd);
   const openLinkIdx = head.lastIndexOf("](");
@@ -244,17 +252,32 @@ export function extractSpeakableChunks(
   const chunks: string[] = [];
   let consumed = 0;
 
-  // Walk character-by-character outside fenced code blocks inside `pending`.
+  // Walk character-by-character outside fenced code blocks and HTML comments inside `pending`.
   let inFence = false;
+  let inHtmlComment = false;
   let i = 0;
   while (i < pending.length) {
-    if (pending.startsWith("```", i) || pending.startsWith("~~~", i)) {
+    if (!inHtmlComment && (pending.startsWith("```", i) || pending.startsWith("~~~", i))) {
       inFence = !inFence;
       i += 3;
       continue;
     }
     if (inFence) {
       i += 1;
+      continue;
+    }
+    if (!inHtmlComment && pending.startsWith("<!--", i)) {
+      inHtmlComment = true;
+      i += 4;
+      continue;
+    }
+    if (inHtmlComment) {
+      if (pending.startsWith("-->", i)) {
+        inHtmlComment = false;
+        i += 3;
+      } else {
+        i += 1;
+      }
       continue;
     }
 
@@ -312,6 +335,285 @@ export function extractSpeakableChunks(
   }
 
   return { chunks, nextOffset: start + consumed };
+}
+
+/** Max stripped length (chars) spoken verbatim in Dictate summary/quiet modes with zero summarize latency. */
+export const VOICE_SHORT_REPLY_MAX_CHARS = 280;
+/** Max spoken summary length (chars) returned by `/api/voice/summarize` and `condenseSummary`. */
+export const VOICE_SUMMARY_MAX_CHARS = 260;
+export const VOICE_PULL_OFFER_FULL = "Full details are on screen — want me to read the whole thing?";
+export const VOICE_PULL_OFFER_RUNDOWN = "Want the rundown?";
+
+const CODE_SEGMENT_RE = /(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g;
+const SPOKEN_COMMENT_RE = /<!--\s*spoken\s*:\s*([\s\S]*?)-->/gi;
+const BLOCKER_SIGNAL_RE =
+  /\b(?:blocked|blocker|failed|failure|error|broken|cannot|can't|needs?\s+(?:your\s+)?(?:decision|approval|input|choice)|waiting\s+on)\b/i;
+const OUTCOME_OR_BLOCKER_RE =
+  /\b(?:blocked|blocker|failed|failure|error|broken|cannot|can't|needs?\s+(?:your\s+)?(?:decision|approval|input|choice)|waiting\s+on|ready\s+for\s+review|opened\s+pr|merged|shipped|deployed|fixed|passed|completed|done|all\s+tests?\s+pass)\b/i;
+const PREAMBLE_SENTENCE_RE =
+  /^(?:here(?:'s| is| are)|sure\b|okay\b|ok\b|alright\b|let me\b|i checked\b|i looked\b|below is\b|summary\s*:|update\s*:)/i;
+const SUMMARY_LEAD_LABEL_RE = /^(?:summary|tldr|tl;dr|spoken(?:\s+summary)?|heads[- ]up)\s*:\s*/i;
+
+/** Split clean prose into spoken sentences without cutting abbreviations or decimals. */
+function splitSpokenSentences(clean: string): string[] {
+  const text = clean.trim();
+  if (!text) return [];
+  const sentences: string[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch !== "." && ch !== "!" && ch !== "?") continue;
+    if (ch === "." && isNonSentencePeriod(text, i)) continue;
+    let end = i + 1;
+    while (end < text.length && /["')\]*]/.test(text[end])) end++;
+    if (end >= text.length || /\s/.test(text[end])) {
+      const slice = text.slice(start, end).trim();
+      if (slice) sentences.push(slice);
+      while (end < text.length && /\s/.test(text[end])) end++;
+      start = end;
+      i = end - 1;
+    }
+  }
+  if (start < text.length) {
+    const tail = text.slice(start).trim();
+    if (tail) sentences.push(tail);
+  }
+  return sentences;
+}
+
+/** Clamp plain spoken text cleanly to `maxSentences` (default 2) and `maxChars` (default 260). */
+export function clampSpokenSummary(
+  raw: string,
+  opts: { maxChars?: number; maxSentences?: number } = {},
+): string {
+  const maxChars = Math.max(40, Math.min(VOICE_SUMMARY_MAX_CHARS, opts.maxChars ?? VOICE_SUMMARY_MAX_CHARS));
+  const maxSentences = Math.max(1, Math.min(3, opts.maxSentences ?? 2));
+  const clean = stripMarkdownForSpeech(raw)
+    .replace(/^["'`\u201c\u201d]+|["'`\u201c\u201d]+$/g, "")
+    .replace(SUMMARY_LEAD_LABEL_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return "";
+
+  const sentences = splitSpokenSentences(clean);
+  if (sentences.length === 0) return "";
+
+  const picked: string[] = [];
+  let totalLen = 0;
+  for (const s of sentences) {
+    if (picked.length >= maxSentences) break;
+    const sep = picked.length > 0 ? 1 : 0;
+    if (picked.length > 0 && totalLen + sep + s.length > maxChars) break;
+    picked.push(s);
+    totalLen += sep + s.length;
+  }
+
+  const out = picked.join(" ").trim();
+  if (out.length <= maxChars) {
+    return /[.!?…]$/.test(out) ? out : `${out}.`;
+  }
+
+  const budget = maxChars - 1;
+  const slice = out.slice(0, budget);
+  const wordBreak = Math.max(
+    slice.lastIndexOf(". "),
+    slice.lastIndexOf("! "),
+    slice.lastIndexOf("? "),
+    slice.lastIndexOf("; "),
+    slice.lastIndexOf(", "),
+    slice.lastIndexOf(" "),
+  );
+  const clipped = (wordBreak >= Math.floor(budget * 0.45) ? slice.slice(0, wordBreak) : slice)
+    .replace(/[,;:\s]+$/, "")
+    .trimEnd();
+  return /[.!?]$/.test(clipped) ? clipped : `${clipped}…`;
+}
+
+/**
+ * Extract an optional explicit `<!-- spoken: ... -->` summary outside fenced/inline code blocks.
+ * Returns null when no explicit spoken comment is present or its cleaned text is empty.
+ */
+export function extractExplicitSpokenSummary(raw: string): string | null {
+  if (!raw || !raw.includes("<!--")) return null;
+  const parts = raw.split(CODE_SEGMENT_RE);
+  for (let i = 0; i < parts.length; i += 2) {
+    const chunk = parts[i];
+    SPOKEN_COMMENT_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = SPOKEN_COMMENT_RE.exec(chunk)) !== null) {
+      const cleaned = clampSpokenSummary(m[1], { maxChars: VOICE_SUMMARY_MAX_CHARS, maxSentences: 2 });
+      if (cleaned) return cleaned;
+    }
+  }
+  return null;
+}
+
+/**
+ * Strip `<!-- spoken: ... -->` HTML comments outside fenced/inline code blocks so raw markers
+ * never leak into rendered markdown display while leaving code examples untouched.
+ */
+export function stripSpokenCommentMarkers(raw: string): string {
+  if (!raw || !raw.includes("<!--")) return raw;
+  const parts = raw.split(CODE_SEGMENT_RE);
+  let changed = false;
+  for (let i = 0; i < parts.length; i += 2) {
+    const replaced = parts[i].replace(/^[ \t]*<!--\s*spoken\s*:[\s\S]*?-->[ \t]*(?:\r?\n)?/gim, () => {
+      changed = true;
+      return "";
+    }).replace(SPOKEN_COMMENT_RE, () => {
+      changed = true;
+      return "";
+    });
+    parts[i] = replaced;
+  }
+  if (!changed) return raw;
+  return parts.join("").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * Deterministic spoken summary fallback: strips code blocks, tables, URLs, and markdown,
+ * front-loads the clearest outcome or blocker sentence, and caps to 1–2 spoken sentences (<= 260 chars).
+ */
+export function condenseSummary(
+  raw: string,
+  opts: { maxChars?: number; maxSentences?: number; verbosity?: VoiceVerbosity } = {},
+): string {
+  if (!raw || !raw.trim()) return "";
+
+  const hasCodeBlock = /```[\s\S]*?```|~~~[\s\S]*?~~~/.test(raw);
+  const hasTable = MULTI_ROW_TABLE_RE.test(raw);
+  MULTI_ROW_TABLE_RE.lastIndex = 0;
+
+  // Strip code blocks and tables cleanly, preserving paragraph boundaries as sentence breaks.
+  const withoutCodeAndTables = raw
+    .replace(/```[\s\S]*?```/g, "\n\n")
+    .replace(/~~~[\s\S]*?~~~/g, "\n\n")
+    .replace(/```[\s\S]*$/g, "\n\n")
+    .replace(/~~~[\s\S]*$/g, "\n\n")
+    .replace(MULTI_ROW_TABLE_RE, "\n\n");
+  MULTI_ROW_TABLE_RE.lastIndex = 0;
+
+  // Strip trailing sentence punctuation cleanly from bare URLs so dropping a URL preserves sentence boundaries.
+  const urlBoundarySafe = withoutCodeAndTables.replace(
+    /(https?:\/\/[^\s>)]+?)([.!?])(?=\s|$)/gi,
+    " $2",
+  );
+
+  // Split by blank-line paragraphs so a colon preamble ("Here is the report:") stays separate from the next paragraph.
+  const paragraphs = urlBoundarySafe
+    .split(/\r?\n\s*\r?\n+/)
+    .map((para) =>
+      stripMarkdownForSpeech(para)
+        .replace(/\b(?:Code|Table) shown on screen\.\s*/gi, "")
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
+    .filter(Boolean);
+
+  if (paragraphs.length === 0) {
+    if (hasCodeBlock && hasTable) return "Code and a table are shown on screen.";
+    if (hasCodeBlock) return "Code details are shown on screen.";
+    if (hasTable) return "Table details are shown on screen.";
+    return "Details are shown on screen.";
+  }
+
+  const maxChars = Math.max(40, Math.min(VOICE_SUMMARY_MAX_CHARS, opts.maxChars ?? VOICE_SUMMARY_MAX_CHARS));
+  const defaultMaxSentences = opts.verbosity === "quiet" ? 1 : 2;
+  const maxSentences = Math.max(1, Math.min(2, opts.maxSentences ?? defaultMaxSentences));
+
+  const sentences: string[] = [];
+  for (const para of paragraphs) {
+    const normalized = /[.!?]$/.test(para) ? para : `${para.replace(/[:;]+$/, "")}.`;
+    sentences.push(...splitSpokenSentences(normalized));
+  }
+  if (sentences.length === 0) return "Details are shown on screen.";
+
+  // Front-load the clearest blocker/failure/decision (or outcome) sentence when the lead is a generic preamble or heading.
+  const ordered = [...sentences];
+  const firstIsPreamble =
+    PREAMBLE_SENTENCE_RE.test(ordered[0]) ||
+    (ordered[0].length < 48 && !OUTCOME_OR_BLOCKER_RE.test(ordered[0]));
+  if (ordered.length > 1 && firstIsPreamble) {
+    const blockerIdx = ordered.findIndex((s, idx) => idx > 0 && BLOCKER_SIGNAL_RE.test(s));
+    const signalIdx =
+      blockerIdx > 0 ? blockerIdx : ordered.findIndex((s, idx) => idx > 0 && OUTCOME_OR_BLOCKER_RE.test(s));
+    if (signalIdx > 0) {
+      const [promoted] = ordered.splice(signalIdx, 1);
+      ordered.unshift(promoted);
+    }
+  }
+
+  return clampSpokenSummary(ordered.slice(0, maxSentences).join(" "), { maxChars, maxSentences });
+}
+
+/** Append a brief pull offer after a spoken summary unless the summary already includes one. */
+export function appendSpokenPullOffer(
+  summary: string,
+  opts: { coalesced?: boolean } = {},
+): string {
+  const clean = summary.trim();
+  if (!clean) return "";
+  if (/(?:want me to read|hear the whole|read the whole|want the rundown)\b/i.test(clean)) {
+    return clean;
+  }
+  const withPunct = /[.!?…]$/.test(clean) ? clean : `${clean}.`;
+  const offer = opts.coalesced ? VOICE_PULL_OFFER_RUNDOWN : VOICE_PULL_OFFER_FULL;
+  return `${withPunct} ${offer}`;
+}
+
+export type VoicePullCommandKind = "read_full" | "rundown";
+
+export type VoicePullCommandMatch =
+  | { matched: false }
+  | { matched: true; kind: VoicePullCommandKind };
+
+const PULL_LEADING_AFFIRM_RE =
+  /^(?:(?:yes|yeah|yep|yup|sure|ok|okay|alright|hey|please|can\s+you|could\s+you|would\s+you)(?:[\s,!?:;]+|$))+/i;
+const PULL_TRAILING_POLITE_RE = /[\s,.;:!?]*(?:please)?[\s,.;:!?]*$/i;
+
+const READ_FULL_COMMAND_RE =
+  /^(?:read\s+(?:me\s+)?(?:the\s+)?(?:whole|full|entire)\s+(?:thing|message|reply|response|answer|update)|read\s+(?:all\s+of\s+it|the\s+rest|that(?:\s+(?:back|aloud|out\s+loud))?|it(?:\s+(?:all|aloud|out\s+loud))?)|(?:hear|speak|say)\s+(?:the\s+)?(?:whole|full|entire)\s+(?:thing|message|reply|response)|read\s+aloud|read\s+out\s+loud)$/i;
+
+const RUNDOWN_COMMAND_RE =
+  /^(?:(?:give\s+me\s+|let(?:'s|\s+us)\s+hear\s+|what(?:'s|s|\s+is)\s+)?(?:the\s+)?(?:full\s+)?rundown|catch\s+me\s+up(?:\s+on\s+(?:the\s+)?(?:updates?|workers?|everything))?|what(?:'s|\s+is|\s+are)\s+(?:the\s+)?(?:queued\s+|pending\s+)?updates?|read\s+(?:me\s+)?(?:the\s+)?(?:queued\s+|pending\s+)?updates?)$/i;
+
+/**
+ * Deterministic pull-on-demand command matcher ("read the whole thing", "give me the rundown").
+ * Never matches bare affirmations ("yes", "sure") or prompts with trailing follow-up instructions.
+ */
+export function matchVoicePullCommand(text: string): VoicePullCommandMatch {
+  const raw = String(text || "")
+    .replace(/[\u2018\u2019]/g, "'")
+    .trim();
+  if (!raw) return { matched: false };
+
+  const stripped = raw
+    .replace(PULL_LEADING_AFFIRM_RE, "")
+    .replace(PULL_TRAILING_POLITE_RE, "")
+    .trim();
+  if (!stripped) return { matched: false };
+
+  if (READ_FULL_COMMAND_RE.test(stripped)) {
+    return { matched: true, kind: "read_full" };
+  }
+  if (RUNDOWN_COMMAND_RE.test(stripped)) {
+    return { matched: true, kind: "rundown" };
+  }
+  return { matched: false };
+}
+
+export const LIVE_TONE_PRESET_RULES: Record<VoiceTonePreset, string> = {
+  default: "",
+  concise: "Delivery tone: extra concise — keep spoken replies to one crisp sentence unless asked for more.",
+  direct: "Delivery tone: direct — be blunt, matter-of-fact, and cut all filler or pleasantries.",
+  conversational: "Delivery tone: conversational — speak warmly and naturally like chatting with a teammate.",
+  detailed: "Delivery tone: detailed — give fuller, well-paced spoken explanations covering key details.",
+};
+
+/** Return the Live delivery-tone instruction line for `tonePreset` (empty string for `"default"`). */
+export function formatLiveTonePresetRule(tonePreset?: VoiceTonePreset): string {
+  const normalized = tonePreset ? normalizeVoiceTonePreset(tonePreset) : "default";
+  return LIVE_TONE_PRESET_RULES[normalized] ?? "";
 }
 
 /** Join all `type === "text"` parts of a UIMessage into a single markdown string. */
@@ -2734,6 +3036,40 @@ export function planUnsolicitedWake(opts: {
   }
 
   return { action: "none", nextSuppressed: false, nextBaseline: reconciled };
+}
+
+/**
+ * Collect the new assistant bubbles produced in the current turn after the tracker's baseline
+ * (handling ID rewrites and Load-earlier prepends identically to `stepReplyTracker`).
+ */
+export function collectTurnAssistantBubbles(
+  tracker: VoiceReplyTracker,
+  assistantMessages: ReadonlyArray<VoiceAssistantMessage>,
+): VoiceAssistantMessage[] {
+  const baselineIds = new Set(tracker.baselineIds);
+  const lastBaselineIdx = reconcileBaselineIndex(assistantMessages, baselineIds, tracker.baselineTexts);
+  let startIdx = lastBaselineIdx + 1;
+  if (lastBaselineIdx === -1 && tracker.nudgeTailId) {
+    const nudgeIdx = assistantMessages.findIndex((m) => m.id === tracker.nudgeTailId);
+    if (nudgeIdx >= 0) startIdx = Math.max(startIdx, nudgeIdx);
+  }
+  const eligible = assistantMessages.slice(startIdx);
+  if (!tracker.nudgeTailId) {
+    return eligible.filter((m) => m.text.trim().length > 0);
+  }
+  const out: VoiceAssistantMessage[] = [];
+  for (const m of eligible) {
+    if (m.id === tracker.nudgeTailId) {
+      const startOff = tracker.spokenOffsets.get(m.id) ?? 0;
+      const tail = m.text.slice(startOff);
+      if (tail.trim().length > 0) {
+        out.push({ ...m, text: tail });
+      }
+    } else if (m.text.trim().length > 0) {
+      out.push(m);
+    }
+  }
+  return out;
 }
 
 /**

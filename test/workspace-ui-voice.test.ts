@@ -16,14 +16,14 @@ test("voice-realtime: exposes show_in_workspace tool and instructions ONLY when 
   const withoutWs = rt.buildLiveSessionTools({ hasOrchestratorTools: false, hasWorkspaceFiles: false });
   assert.deepEqual(
     withoutWs.map((t) => t.name),
-    ["send_to_brain", "stop_work", "adjust_voice_settings"],
+    ["send_to_brain", "stop_work", "adjust_voice_settings", "read_message_aloud"],
   );
   assert.equal(rt.buildLiveSessionInstructions({ agentName: "Flint", hasWorkspaceFiles: false }).includes("show_in_workspace"), false);
 
   const withWs = rt.buildLiveSessionTools({ hasOrchestratorTools: true, hasWorkspaceFiles: true });
   assert.deepEqual(
     withWs.map((t) => t.name),
-    ["send_to_brain", "stop_work", "adjust_voice_settings", "show_in_workspace", "check_work_status", "list_decisions", "resolve_decision"],
+    ["send_to_brain", "stop_work", "adjust_voice_settings", "read_message_aloud", "show_in_workspace", "check_work_status", "list_decisions", "resolve_decision"],
   );
   const schema = withWs.find((t) => t.name === "show_in_workspace") as {
     parameters: { properties: { action: { enum: string[] }; path: { maxLength: number }; view: { enum: string[] } } };

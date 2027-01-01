@@ -627,7 +627,12 @@ test("POST /api/voice/realtime/session mode=live builds GA Realtime payload, ign
     assert.match(instructions, /Staging is green and ready\./);
 
     const plainTools = (plainSess.tools as Array<{ name: string }>).map((t) => t.name);
-    assert.deepEqual(plainTools, ["send_to_brain", "stop_work", "adjust_voice_settings"]);
+    assert.deepEqual(plainTools, [
+      "send_to_brain",
+      "stop_work",
+      "adjust_voice_settings",
+      "read_message_aloud",
+    ]);
 
     // 2. Orchestrator/decision-card thread -> includes check_work_status, list_decisions, resolve_decision
     const rOrch = await rt.handleVoiceRealtimeSessionPost(
@@ -650,6 +655,7 @@ test("POST /api/voice/realtime/session mode=live builds GA Realtime payload, ign
       "send_to_brain",
       "stop_work",
       "adjust_voice_settings",
+      "read_message_aloud",
       "check_work_status",
       "list_decisions",
       "resolve_decision",
