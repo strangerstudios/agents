@@ -189,7 +189,7 @@ function AppMessageRow({ message, text, reply }: { message: AppMessage; text: st
  * The chat header owns the chat/terminal toggle (`showTerminal`) and shows
  * what `onInfo` reports.
  */
-export function SessionView({ autoFocus = false, screenRecorder = null, threadId, harnessId, status, shells = 0, liveTick, livePreview = null, showTerminal, onInfo, pendingStart, onPendingStartResolved, onToolActivity, onNewChat, onOpenTerminal, archived, onToggleArchive, onResumePicker, onOpenThread, notice, prefillDraft, onPrefillConsumed, readOnlyBar, cacheScopeKey, voice, pausedVoiceBanner, agentName, onVoiceStateChange, onVoiceActionsChange }: {
+export function SessionView({ autoFocus = false, screenRecorder = null, threadId, harnessId, status, shells = 0, liveTick, livePreview = null, showTerminal, showCost = false, onInfo, pendingStart, onPendingStartResolved, onToolActivity, onNewChat, onOpenTerminal, archived, onToggleArchive, onResumePicker, onOpenThread, notice, prefillDraft, onPrefillConsumed, readOnlyBar, cacheScopeKey, voice, pausedVoiceBanner, agentName, onVoiceStateChange, onVoiceActionsChange }: {
   /** Focus the composer on mount (the pane just followed a /clear here). */
   autoFocus?: boolean;
   /** The app's one screen recorder (it outlives chat switches); null when recording isn't available. Stop attaches to the chat on screen. */
@@ -204,6 +204,8 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
   /** The inbox row's working line ("verb · elapsed"), pushed over SSE every poll; shown without a fetch. */
   livePreview?: string | null;
   showTerminal: boolean;
+  /** Whether to show USD cost in assistant turn metadata (admin-only, never read-only). */
+  showCost?: boolean;
   onOpenTerminal?: () => void;
   onInfo?: (info: SessionInfo | null) => void;
   /** The first message, shown as sent until the harness's transcript has it. */
@@ -1362,6 +1364,7 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
                         copyText={it.text}
                         messageId={it.id}
                         metadata={turnMeta}
+                        showCost={Boolean(showCost && !readOnly)}
                       />
                     )}
                   </article>

@@ -6277,6 +6277,7 @@ export function BrewChatWorkspace() {
               notice={projectSuggestionBanner}
               onOpenThread={(tid) => { void adoptThread(tid).then((ok) => { if (ok) handleSelectThread(tid); }); }}
               readOnlyBar={activeThreadReadOnly ? readOnlyBar : undefined}
+              showCost={Boolean(isAdminUser && !activeThreadReadOnly)}
               showTerminal={!activeThreadReadOnly && !!sessionTerminal[activeThreadId]}
               status={activeSessionStatus}
               shells={activeInboxState?.shells ?? 0}
@@ -6657,6 +6658,7 @@ export function BrewChatWorkspace() {
                       }
                     }}
                     debugMeta={msgDebugMap[message.id] ?? (message.role === "assistant" && idx === messages.length - 1 ? streamDebug : undefined)}
+                    showCost={Boolean(isAdminUser && !activeThreadReadOnly)}
                     showDebug={adminMode}
                     timestamp={msgTimestampMap[message.id]}
                     agentName={activeAgent?.name || null}
@@ -7230,7 +7232,7 @@ function cleanAttachmentText(text: string): string {
   return text.replace(/\n*📎 Attached files:\n(- .+\n?)+/g, "").trim();
 }
 
-function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editText, onEditChange, onEditSubmit, onEditCancel, attachments, onArtifactClick, debugMeta, showDebug, timestamp, agentName, chatConfig, activityEvents, turnStartedAt, userLabel }: {
+function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editText, onEditChange, onEditSubmit, onEditCancel, attachments, onArtifactClick, debugMeta, showCost = false, showDebug, timestamp, agentName, chatConfig, activityEvents, turnStartedAt, userLabel }: {
   message: UIMessage;
   /** Who wrote the prompts when it isn't the viewer (someone else's chat, read-only). */
   userLabel?: string;
@@ -7239,6 +7241,7 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
   onEdit?: () => void;
   onArtifactClick?: (path: string, toolCallId: string) => void;
   debugMeta?: MessageDebugMeta | null;
+  showCost?: boolean;
   showDebug?: boolean;
   isEditing?: boolean;
   editText?: string;
@@ -7318,7 +7321,7 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
   }, [isEditing]);
 
   function handleCopy() {
-    const allText = passResult ? passResult.text : textParts.map((tp) => (tp.part as { text: string }).text).join("\n").trim();
+    const allText = textParts.map((tp) => (tp.part as { text: string }).text).join("\n").trim();
     if (!allText) return;
     navigator.clipboard.writeText(allText).then(() => {
       setCopied(true);
@@ -7356,7 +7359,7 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
     : null;
   const debugReasoningLabel = formatTurnReasoning(debugMeta?.reasoningLevel);
   const debugDurationLabel = formatTurnDuration(debugMeta?.durationMs);
-  const debugCostLabel = formatTurnCost(debugMeta?.costUsd);
+  const debugCostLabel = showCost ? formatTurnCost(debugMeta?.costUsd) : null;
 
   return (
     <article className={`group/msg rounded-2xl border px-4 py-3 ${isUser ? "ml-auto max-w-3xl" : "max-w-3xl"}`} style={style}>
@@ -7566,6 +7569,7 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
           }
           messageId={message.id}
           metadata={assistantTurnMeta}
+          showCost={showCost}
         />
       )}
       {!isUser && isStreaming && showDebug && debugMeta?.model && (

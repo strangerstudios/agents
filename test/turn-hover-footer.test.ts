@@ -97,6 +97,8 @@ test("formatTurnModel shortens provider prefixes, OpenRouter tags, and release d
   assert.equal(formatTurnModel("claude-sonnet-4-6-20260115"), "claude-sonnet-4-6");
   assert.equal(formatTurnModel("google/gemini-3.1-pro-preview"), "gemini-3.1-pro-preview");
   assert.equal(formatTurnModel("auto"), null);
+  assert.equal(formatTurnModel("<synthetic>"), null);
+  assert.equal(formatTurnModel(" <SYNTHETIC> "), null);
   assert.equal(formatTurnModel("  "), null);
   assert.equal(formatTurnModel(null), null);
 });
@@ -148,16 +150,29 @@ test("formatTurnCost formats sub-cent, cent, dollar, and omits zero/missing", ()
   assert.equal(formatTurnCost(undefined), null);
 });
 
-test("formatTurnMetadataSummary assembles ordered parts and gracefully omits missing or redundant fields", () => {
+test("formatTurnMetadataSummary gates cost behind showCost and gracefully omits missing or redundant fields", () => {
+  const fullMeta = {
+    model: "anthropic/claude-opus-5-5",
+    reasoningLevel: "high",
+    durationMs: 4200,
+    inputTokens: 1200,
+    outputTokens: 600,
+    costUsd: 0.014,
+  };
+
+  // Default and explicit showCost: false hide dollar cost for non-admin members.
   assert.equal(
-    formatTurnMetadataSummary({
-      model: "anthropic/claude-opus-5-5",
-      reasoningLevel: "high",
-      durationMs: 4200,
-      inputTokens: 1200,
-      outputTokens: 600,
-      costUsd: 0.014,
-    }),
+    formatTurnMetadataSummary(fullMeta),
+    "claude-opus-5-5 · high · 4.2s · 1.8k tok",
+  );
+  assert.equal(
+    formatTurnMetadataSummary(fullMeta, { showCost: false }),
+    "claude-opus-5-5 · high · 4.2s · 1.8k tok",
+  );
+
+  // Admin view (showCost: true) includes formatted USD cost.
+  assert.equal(
+    formatTurnMetadataSummary(fullMeta, { showCost: true }),
     "claude-opus-5-5 · high · 4.2s · 1.8k tok · $0.014",
   );
 
@@ -180,7 +195,7 @@ test("formatTurnMetadataSummary assembles ordered parts and gracefully omits mis
       inputTokens: 0,
       outputTokens: 0,
       costUsd: 0,
-    }),
+    }, { showCost: true }),
     "",
   );
 });
@@ -359,7 +374,7 @@ test("harness transcript parsers surface real per-turn metadata and omit meta wh
   }
 });
 
-test("TurnHoverFooter renders Copy + metadata, strips spoken markers on copy, and handles feedback + fallback", async () => {
+test("TurnHoverFooter gates cost behind showCost, strips spoken markers on copy, announces status, and handles unmount safely", async () => {
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const root = createRoot(container);
@@ -368,20 +383,23 @@ test("TurnHoverFooter renders Copy + metadata, strips spoken markers on copy, an
   clipboardShouldReject = false;
   execCommandCopyCount = 0;
 
+  const sampleMeta = {
+    model: "anthropic/claude-opus-5-5",
+    reasoningLevel: "high",
+    durationMs: 4200,
+    inputTokens: 1200,
+    outputTokens: 600,
+    costUsd: 0.014,
+  };
+
   try {
+    // Default showCost (false) omits dollar cost while keeping Copy + model/reasoning/duration/tokens.
     await act(async () => {
       root.render(
         React.createElement(TurnHoverFooter, {
           messageId: "m-1",
           copyText: "<!-- spoken: Short voice summary. -->\nFull **markdown** reply.",
-          metadata: {
-            model: "anthropic/claude-opus-5-5",
-            reasoningLevel: "high",
-            durationMs: 4200,
-            inputTokens: 1200,
-            outputTokens: 600,
-            costUsd: 0.014,
-          },
+          metadata: sampleMeta,
         }),
       );
     });
@@ -394,6 +412,23 @@ test("TurnHoverFooter renders Copy + metadata, strips spoken markers on copy, an
     assert.match(footer.className, /\[@media\(hover:none\)\]:opacity-100/);
     assert.equal(container.querySelector("[data-read-aloud]"), null);
 
+    const memberMetaEl = container.querySelector('[data-turn-meta="m-1"]') as HTMLElement | null;
+    assert.ok(memberMetaEl, "metadata strip should render for non-admin");
+    assert.equal(memberMetaEl.textContent, "claude-opus-5-5·high·4.2s·1.8k tok");
+    assert.equal(memberMetaEl.textContent?.includes("$"), false, "non-admin view must not display dollar cost");
+
+    // Admin view (showCost: true) displays formatted USD cost.
+    await act(async () => {
+      root.render(
+        React.createElement(TurnHoverFooter, {
+          messageId: "m-1",
+          copyText: "<!-- spoken: Short voice summary. -->\nFull **markdown** reply.",
+          metadata: sampleMeta,
+          showCost: true,
+        }),
+      );
+    });
+
     const metaEl = container.querySelector('[data-turn-meta="m-1"]') as HTMLElement | null;
     assert.ok(metaEl, "metadata strip should render");
     assert.equal(metaEl.textContent, "claude-opus-5-5·high·4.2s·1.8k tok·$0.014");
@@ -404,6 +439,10 @@ test("TurnHoverFooter renders Copy + metadata, strips spoken markers on copy, an
     assert.equal(copyBtn.getAttribute("aria-label"), "Copy reply");
     assert.equal(copyBtn.textContent, "Copy");
 
+    const liveRegion = container.querySelector('[role="status"][aria-live="polite"]') as HTMLElement | null;
+    assert.ok(liveRegion, "polite status live region should render");
+    assert.equal(liveRegion.textContent, "");
+
     await act(async () => {
       copyBtn.click();
       await Promise.resolve();
@@ -412,6 +451,7 @@ test("TurnHoverFooter renders Copy + metadata, strips spoken markers on copy, an
     assert.equal(clipboardText, "Full **markdown** reply.");
     assert.equal(copyBtn.getAttribute("aria-label"), "Copied reply");
     assert.equal(copyBtn.textContent, "Copied");
+    assert.equal(liveRegion.textContent, "Reply copied to clipboard");
     assert.match(footer.className, /opacity-100/);
 
     // Verify textarea fallback when navigator.clipboard rejects.
@@ -458,6 +498,53 @@ test("TurnHoverFooter renders Copy + metadata, strips spoken markers on copy, an
   }
 });
 
+test("TurnHoverFooter ignores late clipboard resolution after unmount", async () => {
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container);
+
+  let resolveCopy: () => void = () => {};
+  const originalClipboard = win.navigator.clipboard;
+  Object.defineProperty(win.navigator, "clipboard", {
+    value: {
+      writeText: () =>
+        new Promise<void>((resolve) => {
+          resolveCopy = resolve;
+        }),
+    },
+    configurable: true,
+  });
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(TurnHoverFooter, {
+          messageId: "m-unmount",
+          copyText: "Unmount test reply",
+        }),
+      );
+    });
+    const copyBtn = container.querySelector('[data-turn-copy="m-unmount"]') as HTMLButtonElement | null;
+    assert.ok(copyBtn);
+    copyBtn.click();
+
+    await act(async () => {
+      root.unmount();
+    });
+
+    // Resolving after unmount must not throw or schedule unmounted state updates.
+    resolveCopy();
+    await Promise.resolve();
+    await Promise.resolve();
+  } finally {
+    Object.defineProperty(win.navigator, "clipboard", {
+      value: originalClipboard,
+      configurable: true,
+    });
+    container.remove();
+  }
+});
+
 test("Read Aloud per-message UI button is removed from chat and session views while TurnHoverFooter is wired", () => {
   const brewChat = readFileSync(
     join(process.cwd(), "components", "brew-chat-workspace.tsx"),
@@ -475,10 +562,12 @@ test("Read Aloud per-message UI button is removed from chat and session views wh
   assert.equal(brewChat.includes("data-read-aloud"), false, "brew-chat-workspace must not render per-message Read Aloud button");
   assert.equal(brewChat.includes("onToggleReadAloud"), false, "MessageBubble must not wire onToggleReadAloud");
   assert.equal(brewChat.includes("<TurnHoverFooter"), true, "brew-chat-workspace must render TurnHoverFooter");
+  assert.equal(brewChat.includes("showCost={Boolean(isAdminUser && !activeThreadReadOnly)}"), true, "brew-chat-workspace must gate cost display on admin + non-read-only");
 
   assert.equal(sessionView.includes("data-read-aloud"), false, "session-view must not render per-message Read Aloud button");
   assert.equal(sessionView.includes("showReadAloud"), false, "session-view must not compute showReadAloud");
   assert.equal(sessionView.includes("<TurnHoverFooter"), true, "session-view must render TurnHoverFooter");
+  assert.equal(sessionView.includes("showCost={Boolean(showCost && !readOnly)}"), true, "session-view must gate cost display on showCost + non-read-only");
 
   // Verbal pull-on-demand voice plumbing remains intact.
   assert.equal(voiceMode.includes("readMessageAloud"), true, "verbal readMessageAloud plumbing must remain intact");

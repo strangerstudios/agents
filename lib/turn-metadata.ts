@@ -14,7 +14,8 @@ export type TurnMetadata = {
 export function formatTurnModel(model?: string | null): string | null {
   if (typeof model !== "string") return null;
   const trimmed = model.trim();
-  if (!trimmed || trimmed.toLowerCase() === "auto") return null;
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === "auto" || lower === "<synthetic>") return null;
   const withoutProvider = trimmed.includes("/") ? trimmed.slice(trimmed.lastIndexOf("/") + 1) : trimmed;
   const withoutTag = withoutProvider.replace(/:(free|nitro|floor|online|exacto)$/i, "");
   const withoutDate = withoutTag.replace(/-20\d{6}$/, "");
@@ -104,8 +105,16 @@ export function formatTurnCost(costUsd?: number | null): string | null {
   return `$${costUsd.toFixed(2)}`;
 }
 
+export type FormatTurnMetadataOptions = {
+  /** Whether to include USD dollar cost (admin-only; defaults to false). */
+  showCost?: boolean;
+};
+
 /** Return ordered non-empty metadata pills for an assistant turn footer. */
-export function formatTurnMetadataParts(meta?: TurnMetadata | null): string[] {
+export function formatTurnMetadataParts(
+  meta?: TurnMetadata | null,
+  options?: FormatTurnMetadataOptions,
+): string[] {
   if (!meta) return [];
   const parts: string[] = [];
   const model = formatTurnModel(meta.model);
@@ -122,15 +131,20 @@ export function formatTurnMetadataParts(meta?: TurnMetadata | null): string[] {
   const tokens = formatTurnTokens(meta);
   if (tokens) parts.push(tokens);
 
-  const cost = formatTurnCost(meta.costUsd);
-  if (cost) parts.push(cost);
+  if (options?.showCost) {
+    const cost = formatTurnCost(meta.costUsd);
+    if (cost) parts.push(cost);
+  }
 
   return parts;
 }
 
 /** Dot-separated summary of available turn metadata, or empty string if none. */
-export function formatTurnMetadataSummary(meta?: TurnMetadata | null): string {
-  return formatTurnMetadataParts(meta).join(" · ");
+export function formatTurnMetadataSummary(
+  meta?: TurnMetadata | null,
+  options?: FormatTurnMetadataOptions,
+): string {
+  return formatTurnMetadataParts(meta, options).join(" · ");
 }
 
 function readSingleProviderCost(providerMetadata: unknown): number | null {

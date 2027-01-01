@@ -15,6 +15,8 @@ export type TurnHoverFooterProps = {
   copyText?: string | null;
   /** Optional real turn metadata rendered in a quiet dot-separated strip beside Copy. */
   metadata?: TurnMetadata | null;
+  /** Whether to display USD dollar cost in turn metadata (admin-only; defaults to false). */
+  showCost?: boolean;
   /** Keep the footer visible without hover (e.g., admin debug mode). */
   alwaysVisible?: boolean;
   /** Optional extra action buttons placed beside Copy (e.g., Retry in built-in chat). */
@@ -30,16 +32,20 @@ const COPIED_RESET_MS = 1500;
 export function TurnHoverFooter({
   copyText,
   metadata,
+  showCost = false,
   alwaysVisible = false,
   actions,
   debugContent,
   messageId,
 }: TurnHoverFooterProps) {
   const [copied, setCopied] = useState(false);
+  const mountedRef = useRef(true);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
     };
   }, []);
@@ -48,7 +54,10 @@ export function TurnHoverFooter({
     () => (copyText ? cleanReplyTextForCopy(copyText) : ""),
     [copyText],
   );
-  const metadataParts = useMemo(() => formatTurnMetadataParts(metadata), [metadata]);
+  const metadataParts = useMemo(
+    () => formatTurnMetadataParts(metadata, { showCost }),
+    [metadata, showCost],
+  );
   const tokenDetail = useMemo(() => formatTurnTokenDetail(metadata), [metadata]);
 
   const hasCopy = cleanedCopyText.length > 0;
@@ -61,10 +70,11 @@ export function TurnHoverFooter({
   function handleCopy() {
     if (!cleanedCopyText) return;
     void copyTextToClipboard(cleanedCopyText).then((ok) => {
-      if (!ok) return;
+      if (!ok || !mountedRef.current) return;
       setCopied(true);
       if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
       resetTimerRef.current = setTimeout(() => {
+        if (!mountedRef.current) return;
         setCopied(false);
         resetTimerRef.current = null;
       }, COPIED_RESET_MS);
@@ -94,6 +104,11 @@ export function TurnHoverFooter({
             {copied ? Icons.check : Icons.copy}
             <span>{copied ? "Copied" : "Copy"}</span>
           </button>
+        )}
+        {hasCopy && (
+          <span aria-live="polite" className="sr-only" role="status">
+            {copied ? "Reply copied to clipboard" : ""}
+          </span>
         )}
         {actions}
       </div>
