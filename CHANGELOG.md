@@ -2,6 +2,11 @@
 
 All notable changes to Stranger Agents are documented in this file.
 
+## [0.3.2] - 2027-01-01
+
+### Security
+- Slack DM routing now unconditionally verifies bot or delegated user-identity membership on all `message.im` / `D...` DM events and reactions, failing closed when membership cannot be confirmed — even when zero `user_identities` are configured or all identity tokens failed at startup. Adds throttled error-code logging, a 60-second fail-closed backoff for persistent auth/scope errors, and concurrent in-flight check coalescing. (#81, reported by Mirco Babini)
+
 ## [0.3.1] - 2026-12-30
 
 ### Fixed
