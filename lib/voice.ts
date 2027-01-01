@@ -1281,7 +1281,7 @@ function matchesStandaloneTtsClause(text: string, recentTtsTexts: readonly strin
   return false;
 }
 
-function hasContiguousTtsRun(
+function startsWithContiguousTtsRun(
   bleedTokens: readonly string[],
   recentTtsTexts: readonly string[],
   minRun = 3,
@@ -1290,14 +1290,12 @@ function hasContiguousTtsRun(
   for (const tts of recentTtsTexts) {
     const ttsTokens = ttsEchoTokens(tts);
     if (ttsTokens.length < minRun) continue;
-    for (let i = 0; i <= bleedTokens.length - minRun; i++) {
-      for (let j = 0; j <= ttsTokens.length - minRun; j++) {
-        let k = 0;
-        while (k < minRun && bleedTokens[i + k] === ttsTokens[j + k]) {
-          k += 1;
-        }
-        if (k === minRun) return true;
+    for (let j = 0; j <= ttsTokens.length - minRun; j++) {
+      let k = 0;
+      while (k < minRun && bleedTokens[k] === ttsTokens[j + k]) {
+        k += 1;
       }
+      if (k === minRun) return true;
     }
   }
   return false;
@@ -1360,7 +1358,7 @@ function isLikelyBleedFragment(bleedPart: string, spokenTokens: ReadonlySet<stri
 export function matchAmbientSpeechStopWithTtsBleed(
   text: string,
   recentTtsTexts: readonly string[],
-  opts?: { wakePhrase?: string | null },
+  opts?: { wakePhrase?: string | null; allowLeadingStopBleed?: boolean },
 ): boolean {
   const direct = matchAmbientSpeechStopDetail(text, opts);
   if (direct.matched) {
@@ -1397,17 +1395,19 @@ export function matchAmbientSpeechStopWithTtsBleed(
     if (isLikelyBleedFragment(bleedPart, spokenTokens)) return true;
   }
 
-  // Check leading stop command followed by a sentence break and a contiguous 3+ token TTS bleed run
-  // (e.g., "Stop. The tests passed across all three modules."), never swallowing commands like "Flint, stop the build".
-  for (let k = maxStopWords; k >= 1; k--) {
-    const stopPart = words.slice(0, k).join(" ");
-    const bleedPart = words.slice(k).join(" ");
-    if (!/[.!?]["')\]]*$/.test(stopPart)) continue;
-    if (!matchAmbientSpeechStop(stopPart, opts)) continue;
-    const bleedTokens = ttsEchoTokens(bleedPart);
-    if (!hasContiguousTtsRun(bleedTokens, recentTtsTexts, 3)) continue;
-    if (!isStopPhraseAbsentFromTts(stopPart, spokenTokens, spokenJoined)) continue;
-    if (isLikelyBleedFragment(bleedPart, spokenTokens)) return true;
+  // Check leading stop command followed by a sentence break and an opening 3+ token contiguous TTS bleed run
+  // (e.g., "Stop. The tests passed across all three modules."), never swallowing corrections like "Stop. Don't use the staging server.".
+  if (opts?.allowLeadingStopBleed !== false) {
+    for (let k = maxStopWords; k >= 1; k--) {
+      const stopPart = words.slice(0, k).join(" ");
+      const bleedPart = words.slice(k).join(" ");
+      if (!/[.!?]["')\]]*$/.test(stopPart)) continue;
+      if (!matchAmbientSpeechStop(stopPart, opts)) continue;
+      const bleedTokens = ttsEchoTokens(bleedPart);
+      if (!startsWithContiguousTtsRun(bleedTokens, recentTtsTexts, 3)) continue;
+      if (!isStopPhraseAbsentFromTts(stopPart, spokenTokens, spokenJoined)) continue;
+      if (isLikelyBleedFragment(bleedPart, spokenTokens)) return true;
+    }
   }
 
   return false;

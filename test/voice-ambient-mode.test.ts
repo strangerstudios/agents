@@ -3337,8 +3337,11 @@ test("matchAmbientSpeechStop and matchAmbientSpeechStopWithTtsBleed handle vocat
     );
   }
 
-  // M1: Leading "stop..." commands without a sentence break or without a contiguous 3+ token TTS run MUST NOT be swallowed!
-  const cmdTts = ["I started the build for the docs site and checked the staging server deploy."];
+  // M1 + R2: Leading "stop..." commands and "Stop. <correction>" utterances reusing 3+ later TTS words MUST NOT be swallowed!
+  const cmdTts = [
+    "I'll use the staging server for the deploy.",
+    "I started the build for the docs site and checked the staging server deploy.",
+  ];
   for (const realCommand of [
     "Flint, stop the build",
     "stop the deploy",
@@ -3347,6 +3350,9 @@ test("matchAmbientSpeechStop and matchAmbientSpeechStopWithTtsBleed handle vocat
     "Hey Flint, stop the build for the docs site",
     "Stop, the tests passed across all three modules",
     "Stop. Staging tests build.",
+    "Stop. Use the production server for the deploy.",
+    "Stop. Don't use the staging server.",
+    "Stop. Kill the build for the docs site.",
   ]) {
     assert.equal(
       voice.matchAmbientSpeechStopWithTtsBleed(realCommand, [...cmdTts, ...tts], { wakePhrase: "Flint" }),
@@ -3354,6 +3360,15 @@ test("matchAmbientSpeechStop and matchAmbientSpeechStopWithTtsBleed handle vocat
       `real command must NOT be swallowed as leading stop+bleed: ${realCommand}`,
     );
   }
+  // Non-ambient post-barge-in disables leading-stop bleed completely (bargeIn already cleared TTS)
+  assert.equal(
+    voice.matchAmbientSpeechStopWithTtsBleed("Stop. The tests passed across all three modules.", tts, {
+      wakePhrase: "Flint",
+      allowLeadingStopBleed: false,
+    }),
+    false,
+    "allowLeadingStopBleed=false must reject leading stop + trailing text",
+  );
 
   // Minor 1: Standalone stop sentence in recent TTS must NOT self-interrupt without a wake word,
   // while the same stop phrase WITH a wake word MUST still stop playback!
@@ -3614,6 +3629,19 @@ test("Ambient Dictate stop-word hardening: crisp 180ms stop, 6s speaking cap & 5
     await flushTicks(6);
     assert.equal(pbVocative.stopped, true, "'Stop, Flint' while speaking must cancel TTS");
     assert.equal(submitted.length, submittedBeforeVocative, "'Stop, Flint' must not submit to chat");
+    assert.equal(latestVoice.state, "listening");
+
+    // 3b. R2 positive check: Leading "Stop. <opening 3+ contiguous TTS bleed>" STILL stops playback in Ambient mode!
+    const pbLeadBleed = await startSpeaking("Hey Flint, check test modules", "c3b", "The tests passed across all three modules in staging.", msgs);
+    const submittedBeforeLeadBleed = submitted.length;
+    transcribeQueue.push("Stop. The tests passed across all three modules.");
+    fakeMicByteValue = 215;
+    await advanceClock(t, act, 240);
+    fakeMicByteValue = 128;
+    await advanceClock(t, act, 750);
+    await flushTicks(6);
+    assert.equal(pbLeadBleed.stopped, true, "Ambient leading 'Stop. <contiguous TTS bleed>' must still stop playback");
+    assert.equal(submitted.length, submittedBeforeLeadBleed, "leading stop+bleed must not submit to chat");
     assert.equal(latestVoice.state, "listening");
 
     // 4. Saying "stop" while /api/voice/speak is still fetching (queued TTS, state === "thinking", !isChatActive)
@@ -3931,13 +3959,16 @@ test("Non-Ambient Dictate post-barge-in stop command stays quiet instead of subm
     await flushTicks(6);
     assert.deepEqual(submitted, ["summarize the PR", "stop"], "idle 'stop' in non-ambient Dictate must still submit");
 
-    // 3. Barge-in with a real follow-up command STILL submits that command — including commands starting with "stop"
-    // that share words with recent TTS (M1)!
+    // 3. Barge-in with a real follow-up command STILL submits that command — including commands/corrections
+    // starting with "stop" or "Stop." that share words with recent TTS (M1 + R2)!
     for (const [id, ttsText, cmd] of [
       ["na2", "Another long explanation of the deploy.", "actually check staging instead"],
       ["na3", "Starting the staging server deploy now.", "stop the deploy"],
       ["na4", "Starting the staging server deploy now.", "Wait, stop the deploy"],
       ["na5", "I can use the staging server for the build.", "Stop, use the staging server"],
+      ["na6", "I'll use the staging server for the deploy.", "Stop. Use the production server for the deploy."],
+      ["na7", "I'll use the staging server for the deploy.", "Stop. Don't use the staging server."],
+      ["na8", "I started the build for the docs site.", "Stop. Kill the build for the docs site."],
     ] as const) {
       await render({ isChatActive: true, assistantMessages: msgs });
       await render({ isChatActive: false, assistantMessages: [...msgs, { id, text: ttsText }] });

@@ -3033,7 +3033,10 @@ export function useVoiceMode({
           .filter((e) => e.endedAt === null || e.endedAt >= echoSince)
           .map((e) => e.text);
         const isPostBargeStop =
-          matchAmbientSpeechStopWithTtsBleed(text, recentTts, { wakePhrase }) ||
+          matchAmbientSpeechStopWithTtsBleed(text, recentTts, {
+            wakePhrase,
+            allowLeadingStopBleed: false,
+          }) ||
           Boolean(
             wakeMatch?.matched &&
               !wakeMatch.bareWake &&
