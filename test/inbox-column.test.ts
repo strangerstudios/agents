@@ -211,7 +211,7 @@ test("Star remains available in the row menu and invokes onStar", async () => {
   }
 });
 
-test("stale Recent rows carry data-stale only when neither active nor focused, and match opt-in blur selector only when enabled", async () => {
+test("stale Recent rows carry data-stale only when neither active nor focused, and match opt-in dim and grayscale-avatar selectors only when enabled", async () => {
   const { applyBlurOlderRecent, BLUR_OLDER_RECENT_ATTR } = await import("../lib/display-settings" + ".ts");
   const now = Date.now();
   const staleTime = new Date(now - 3 * 60 * 60 * 1000).toISOString();
@@ -239,18 +239,34 @@ test("stale Recent rows carry data-stale only when neither active nor focused, a
     assert.equal(row("t-starred")?.hasAttribute("data-stale"), false, "starred row stays crisp without data-stale");
     assert.equal(row("t-fresh")?.hasAttribute("data-stale"), false, "fresh row (<2h) stays crisp without data-stale");
 
-    // When setting is OFF (default), root attribute is absent and no row matches the opt-in blur selector.
+    // Every inbox row renders a semantic data-inbox-avatar wrapper inside its button.
+    for (const item of items) {
+      assert.ok(
+        row(item.id)?.querySelector(":scope > button [data-inbox-avatar]"),
+        `row ${item.id} should render a [data-inbox-avatar] wrapper inside its button`,
+      );
+    }
+
+    // When setting is OFF (default), root attribute is absent and no row or avatar matches the opt-in selectors.
     assert.equal(document.documentElement.getAttribute(BLUR_OLDER_RECENT_ATTR), null);
     assert.equal(
       document.querySelectorAll('[data-blur-older-recent="true"] [data-inbox-row][data-stale] > button').length,
       0,
     );
+    assert.equal(
+      document.querySelectorAll('[data-blur-older-recent="true"] [data-inbox-row][data-stale] > button [data-inbox-avatar]').length,
+      0,
+    );
 
-    // When setting is ON, only the unstarred, inactive, unfocused >2h Recent row matches the opt-in blur selector.
+    // When setting is ON, only the unstarred, inactive, unfocused >2h Recent row and its avatar match the opt-in selectors.
     applyBlurOlderRecent(true);
-    const blurred = [...document.querySelectorAll<HTMLButtonElement>('[data-blur-older-recent="true"] [data-inbox-row][data-stale] > button')];
-    assert.equal(blurred.length, 1);
-    assert.equal(blurred[0].closest("[data-inbox-row]")?.getAttribute("data-inbox-row"), "t-stale");
+    const dimmedRows = [...document.querySelectorAll<HTMLButtonElement>('[data-blur-older-recent="true"] [data-inbox-row][data-stale] > button')];
+    assert.equal(dimmedRows.length, 1);
+    assert.equal(dimmedRows[0].closest("[data-inbox-row]")?.getAttribute("data-inbox-row"), "t-stale");
+
+    const grayscaleAvatars = [...document.querySelectorAll<HTMLElement>('[data-blur-older-recent="true"] [data-inbox-row][data-stale] > button [data-inbox-avatar]')];
+    assert.equal(grayscaleAvatars.length, 1);
+    assert.equal(grayscaleAvatars[0].closest("[data-inbox-row]")?.getAttribute("data-inbox-row"), "t-stale");
   } finally {
     applyBlurOlderRecent(false);
     await cleanup();

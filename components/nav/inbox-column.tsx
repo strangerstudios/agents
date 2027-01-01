@@ -112,7 +112,7 @@ function InboxRow({ item, agent, active, focused, stale, meta, projects, actions
         onDoubleClick={actions.onTogglePin}
         type="button"
       >
-        <span className="mt-0.5 flex h-9 w-9 shrink-0 md:h-7 md:w-7">
+        <span className="mt-0.5 flex h-9 w-9 shrink-0 md:h-7 md:w-7" data-inbox-avatar="">
           <AgentAvatar activityAt={item.activityAt} agent={agent} chatId={item.id} fallbackIcon={Icons.chats} harness={item.harness} state={avatarState} />
         </span>
         <span className="min-w-0 flex-1">

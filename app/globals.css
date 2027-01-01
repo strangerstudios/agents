@@ -717,8 +717,8 @@ body {
   --fg-chat-font-size: 14px;
   --fg-editor-font: system-ui, sans-serif;
   --fg-editor-font-size: 14px;
-  --fg-inbox-stale-blur: 1.5px;
-  --fg-inbox-stale-opacity: 0.65;
+  --fg-inbox-stale-opacity: 0.35;
+  --fg-inbox-stale-avatar-grayscale: 100%;
 }
 
 * {
@@ -754,16 +754,22 @@ label,
   }
 }
 
-/* Opt-in Display setting: blur and dim stale Recent row content until hovered or focused */
+/* Opt-in Display setting: dim stale Recent rows and desaturate avatars until hovered or focused */
 [data-blur-older-recent="true"] [data-inbox-row][data-stale] > button {
-  filter: blur(var(--fg-inbox-stale-blur, 1.5px));
-  opacity: var(--fg-inbox-stale-opacity, 0.65);
-  transition: filter 150ms ease, opacity 150ms ease;
+  opacity: var(--fg-inbox-stale-opacity, 0.35);
+  transition: opacity 150ms ease;
+}
+[data-blur-older-recent="true"] [data-inbox-row][data-stale] > button [data-inbox-avatar] {
+  filter: grayscale(var(--fg-inbox-stale-avatar-grayscale, 100%));
+  transition: filter 150ms ease;
 }
 [data-blur-older-recent="true"] [data-inbox-row][data-stale]:hover > button,
 [data-blur-older-recent="true"] [data-inbox-row][data-stale]:focus-within > button {
-  filter: none;
   opacity: 1;
+}
+[data-blur-older-recent="true"] [data-inbox-row][data-stale]:hover > button [data-inbox-avatar],
+[data-blur-older-recent="true"] [data-inbox-row][data-stale]:focus-within > button [data-inbox-avatar] {
+  filter: none;
 }
 
 /* Placeholder color via CSS variable */
@@ -947,7 +953,8 @@ textarea::placeholder {
   .fg-voice-dot-pulse {
     animation: none;
   }
-  [data-blur-older-recent="true"] [data-inbox-row][data-stale] > button {
+  [data-blur-older-recent="true"] [data-inbox-row][data-stale] > button,
+  [data-blur-older-recent="true"] [data-inbox-row][data-stale] > button [data-inbox-avatar] {
     transition: none;
   }
 }

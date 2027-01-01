@@ -95,7 +95,7 @@ async function mountDisplayTab() {
   };
 }
 
-test("blur older recent chats defaults to off and scopes persistence per user", () => {
+test("dim older recent chats defaults to off and scopes persistence per user", () => {
   assert.equal(readBlurOlderRecent(), false);
   assert.equal(document.documentElement.getAttribute(BLUR_OLDER_RECENT_ATTR), null);
 
@@ -117,15 +117,20 @@ test("blur older recent chats defaults to off and scopes persistence per user", 
   assert.equal(document.documentElement.getAttribute(BLUR_OLDER_RECENT_ATTR), "true");
 });
 
-test("Display tab toggle defaults off, applies root attribute live, and persists across reloads", async () => {
+test("Display tab toggle defaults off, shows updated dim/grayscale copy, applies root attribute live, and persists across reloads", async () => {
   const first = await mountDisplayTab();
   try {
     const toggle = first.container.querySelector<HTMLButtonElement>(
-      'button[role="switch"][aria-label="Blur older recent chats"]',
+      'button[role="switch"][aria-label="Dim older recent chats"]',
     );
-    assert.ok(toggle, "Blur older recent chats switch should render in Display tab");
+    assert.ok(toggle, "Dim older recent chats switch should render in Display tab");
     assert.equal(toggle.getAttribute("aria-checked"), "false");
     assert.equal(document.documentElement.getAttribute(BLUR_OLDER_RECENT_ATTR), null);
+
+    const cardText = toggle.closest(".rounded-xl")?.textContent ?? "";
+    assert.match(cardText, /Dim older recent chats/);
+    assert.match(cardText, /Fade recent chats untouched for over 2 hours with grayscale avatars; hover or focus restores full contrast\./);
+    assert.doesNotMatch(cardText, /\bblur\b/i);
 
     // Toggle ON: activates root attribute and persists immediately.
     await act(async () => {
@@ -143,7 +148,7 @@ test("Display tab toggle defaults off, applies root attribute live, and persists
   const second = await mountDisplayTab();
   try {
     const toggle = second.container.querySelector<HTMLButtonElement>(
-      'button[role="switch"][aria-label="Blur older recent chats"]',
+      'button[role="switch"][aria-label="Dim older recent chats"]',
     );
     assert.ok(toggle, "switch should render after reload");
     assert.equal(toggle.getAttribute("aria-checked"), "true");
@@ -161,7 +166,7 @@ test("Display tab toggle defaults off, applies root attribute live, and persists
   }
 });
 
-test("globals.css gates stale-row blur and dimming behind data-blur-older-recent and honors reduced motion", () => {
+test("globals.css gates stale-row 35% opacity and 100% grayscale avatars behind data-blur-older-recent with no blur and honors reduced motion", () => {
   const css = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
 
   // No unconditional stale dimming when the opt-in attribute is absent.
@@ -170,32 +175,49 @@ test("globals.css gates stale-row blur and dimming behind data-blur-older-recent
     /(^|\n)\s*\[data-inbox-row\]\[data-stale\]\s*\{/,
     "globals.css must not unconditionally style [data-inbox-row][data-stale] without data-blur-older-recent",
   );
-  assert.doesNotMatch(css, /--fg-inbox-stale-opacity\s*:\s*0\.8\b/);
+  // No blur custom property or blur() filter anywhere in stale-row styles.
+  assert.doesNotMatch(css, /--fg-inbox-stale-blur\b/);
+  assert.doesNotMatch(css, /filter:\s*blur\(/);
+  assert.match(css, /--fg-inbox-stale-opacity:\s*0\.35;/);
+  assert.match(css, /--fg-inbox-stale-avatar-grayscale:\s*100%;/);
 
-  // Opt-in rule blurs and dims row content with smooth transition.
-  const optInBlock = css.match(
+  // Opt-in row rule dims content to 35% opacity with 150ms ease transition and zero filter on the button/row wrapper.
+  const optInRowBlock = css.match(
     /\[data-blur-older-recent="true"\]\s+\[data-inbox-row\]\[data-stale\]\s*>\s*button\s*\{([^}]+)\}/,
   );
-  assert.ok(optInBlock, "opt-in stale row rule must target [data-blur-older-recent=\"true\"] [data-inbox-row][data-stale] > button");
-  assert.match(optInBlock[1], /filter:\s*blur\(/);
-  assert.match(optInBlock[1], /opacity:\s*var\(--fg-inbox-stale-opacity,\s*0\.65\)/);
-  assert.match(optInBlock[1], /transition:\s*filter\s+150ms\s+ease,\s*opacity\s+150ms\s+ease/);
+  assert.ok(optInRowBlock, 'opt-in stale row rule must target [data-blur-older-recent="true"] [data-inbox-row][data-stale] > button');
+  assert.match(optInRowBlock[1], /opacity:\s*var\(--fg-inbox-stale-opacity,\s*0\.35\)/);
+  assert.match(optInRowBlock[1], /transition:\s*opacity\s+150ms\s+ease/);
+  assert.doesNotMatch(optInRowBlock[1], /filter:/);
 
-  // Hover and focus-within restore crisp, full-contrast text.
-  const resetBlock = css.match(
+  // Opt-in avatar rule applies 100% grayscale with 150ms ease transition.
+  const optInAvatarBlock = css.match(
+    /\[data-blur-older-recent="true"\]\s+\[data-inbox-row\]\[data-stale\]\s*>\s*button\s+\[data-inbox-avatar\]\s*\{([^}]+)\}/,
+  );
+  assert.ok(optInAvatarBlock, 'opt-in stale avatar rule must target [data-blur-older-recent="true"] [data-inbox-row][data-stale] > button [data-inbox-avatar]');
+  assert.match(optInAvatarBlock[1], /filter:\s*grayscale\(var\(--fg-inbox-stale-avatar-grayscale,\s*100%\)\)/);
+  assert.match(optInAvatarBlock[1], /transition:\s*filter\s+150ms\s+ease/);
+
+  // Hover and focus-within restore full opacity on the row and clear grayscale on the avatar.
+  const resetRowBlock = css.match(
     /\[data-blur-older-recent="true"\]\s+\[data-inbox-row\]\[data-stale\]:hover\s*>\s*button,\s*\[data-blur-older-recent="true"\]\s+\[data-inbox-row\]\[data-stale\]:focus-within\s*>\s*button\s*\{([^}]+)\}/,
   );
-  assert.ok(resetBlock, "hover and focus-within reset rule must exist");
-  assert.match(resetBlock[1], /filter:\s*none/);
-  assert.match(resetBlock[1], /opacity:\s*1/);
+  assert.ok(resetRowBlock, "hover and focus-within opacity reset rule must exist");
+  assert.match(resetRowBlock[1], /opacity:\s*1/);
 
-  // Reduced motion drops the transition delay while keeping blur/clear functional.
+  const resetAvatarBlock = css.match(
+    /\[data-blur-older-recent="true"\]\s+\[data-inbox-row\]\[data-stale\]:hover\s*>\s*button\s+\[data-inbox-avatar\],\s*\[data-blur-older-recent="true"\]\s+\[data-inbox-row\]\[data-stale\]:focus-within\s*>\s*button\s+\[data-inbox-avatar\]\s*\{([^}]+)\}/,
+  );
+  assert.ok(resetAvatarBlock, "hover and focus-within avatar grayscale reset rule must exist");
+  assert.match(resetAvatarBlock[1], /filter:\s*none/);
+
+  // Reduced motion drops transition delays on both row opacity and avatar grayscale.
   const reducedMotionBlock = css.match(
     /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/,
   );
   assert.ok(reducedMotionBlock, "prefers-reduced-motion block must exist");
   assert.match(
     reducedMotionBlock[1],
-    /\[data-blur-older-recent="true"\]\s+\[data-inbox-row\]\[data-stale\]\s*>\s*button\s*\{\s*transition:\s*none;\s*\}/,
+    /\[data-blur-older-recent="true"\]\s+\[data-inbox-row\]\[data-stale\]\s*>\s*button,\s*\[data-blur-older-recent="true"\]\s+\[data-inbox-row\]\[data-stale\]\s*>\s*button\s+\[data-inbox-avatar\]\s*\{\s*transition:\s*none;\s*\}/,
   );
 });

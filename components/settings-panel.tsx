@@ -873,20 +873,20 @@ function DisplayTab({ scheme, onSchemeChange, activityLevel, onActivityLevelChan
         </div>
       </div>
 
-      {/* Blur older recent chats toggle */}
+      {/* Dim older recent chats toggle */}
       <div
         className="rounded-xl border p-4"
         style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-elevated)" }}
       >
         <div className="flex items-center justify-between gap-4">
           <div>
-            <div className="text-sm font-medium" style={{ color: "var(--fg-text)" }}>Blur older recent chats</div>
+            <div className="text-sm font-medium" style={{ color: "var(--fg-text)" }}>Dim older recent chats</div>
             <div className="mt-1 text-xs leading-5" style={{ color: "var(--fg-text-muted)" }}>
-              Subtly blur and dim Recent chats older than 2 hours until hovered or focused.
+              Fade recent chats untouched for over 2 hours with grayscale avatars; hover or focus restores full contrast.
             </div>
           </div>
           <Toggle
-            ariaLabel="Blur older recent chats"
+            ariaLabel="Dim older recent chats"
             enabled={blurOlderRecent}
             onToggle={handleBlurOlderRecentToggle}
           />
