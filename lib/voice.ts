@@ -685,12 +685,15 @@ export const VOICE_ORCHESTRATOR_HEADSUP_COOLDOWN_MS = 60_000;
 
 const NEGATED_FAILURE_RE =
   /\b(?:0|zero|no)\s+(?:failed|failures?|errors?|blockers?)\b|\b(?:not\s+blocked|unblocked)\b/gi;
+const URL_STRIP_RE = /https?:\/\/\S+/gi;
 const DECISION_UPDATE_RE =
-  /(?:new\s+decision\s+card|decision\s+#\d+|waiting\s+on\s+(?:your\s+)?(?:decision|approval|call|input)|needs?\s+your\s+(?:decision|call|approval|input)|filed\s+(?:a\s+)?(?:decision|action)\s+card)/i;
+  /(?:new\s+decision\s+card|decision\s+card|decision\s+#\d+|waiting\s+(?:on|for)\s+(?:your|you)\b|needs?\s+(?:your\s+(?:decision|call|approval|input|review|help|ok|okay)|you\s+to\b)|filed\s+(?:a\s+)?(?:decision|action)\s+card|\bapprove\b)/i;
+const USER_ASK_RE =
+  /(?:\?|\blet\s+me\s+know\b|\bgo[- ]ahead\b|\bshould\s+i\b|\bdo\s+you\s+want\b|\bwould\s+you\s+like\b|\bquick\s+question\b|\bwaiting\s+(?:on|for)\s+(?:you|your)\b|\bneeds?\s+you\s+to\b|\b(?:can|could)\s+you\b|\bplease\s+(?:approve|confirm|pick|choose|log\s*in|sign\s*in|check|review)\b)/i;
 const BLOCKED_UPDATE_RE =
-  /(?:workers?\s+blocked|\bblocked\b(?:\s+on|\s*:|\s*[—-]|\s+at|\s+waiting|\b)|\bstalled\b|\bneeds?\s+(?:a\s+look|attention|intervention|help)\b)/i;
+  /(?:workers?\s+blocked|\bblocked\b(?:\s+on|\s*:|\s*[—-]|\s+at|\s+waiting|\b)|\bstuck\b|\bpermission(?:\s+prompt|\s+dialog|\s+error|\s+denied)?\b|\bstalled\b|\bneeds?\s+(?:a\s+look|attention|intervention|help)\b)/i;
 const FAILED_UPDATE_RE =
-  /(?:\b(?:failed|crashed|errored|timed\s+out|aborted|broken)\b|\b(?:build|tests?|ci|deploy)\s+failed\b|\berror\s*:\s*)/i;
+  /(?:\b(?:failed|crashed|errored|timed\s+out|aborted|broken)\b|\b(?:build|tests?|ci|deploy)\s+failed\b|\berror\s*:\s*|\b(?:site|app|api|server|service|prod|production)\s+is\s+down\b|\b(?:is|went|are)\s+down\b|\boutage\b)/i;
 const ROUTINE_CHATTER_RE =
   /(?:\bstill\s+(?:working|building|running|testing|capturing|checking|waiting|in\s+progress)\b|\bin\s+progress\b|\bcapturing\s+screenshots?\b|\bbuilding\s+now\b|\brunning\s+tests?\b|\bstarting\s+worker\b|\bspawned\s+(?:\d+\s+)?workers?\b|\bdispatched\s+(?:\d+\s+)?workers?\b|\bworkers?\s+(?:are\s+)?(?:still\s+)?running\b|\bworking\s+on\s+it\b|\bchecking\s+on\b|\bno\s+action\s+needed\b|\bnothing\s+(?:new\s+)?to\s+report\b|\ball\s+quiet\b|\bstanding\s+by\b)/i;
 const WORKER_COMPLETED_RE =
@@ -700,9 +703,9 @@ const QUIET_HEARTBEAT_RE =
 
 /**
  * Classify an incoming workspace or orchestrator update into attention priorities:
- * - Priority 0: direct replies, new Decision cards, blocked/failed workers (always surface at next quiet gap).
+ * - Priority 0: direct replies, new Decision cards, questions/asks for the user, outages, and blocked/failed workers (always surface at next quiet gap).
  * - Priority 1: worker completed / PR merged / general unsolicited reply (heads-up in summary, coalesced/chime in quiet).
- * - Priority 2: routine intermediate worker chatter ("still building", "capturing screenshots") and heartbeats (screen-only in quiet & summary, spoken only in full).
+ * - Priority 2: routine intermediate worker chatter ("still building", "capturing screenshots") and heartbeats without any ask or blocker (screen-only in quiet & summary, spoken only in full).
  */
 export function classifyVoiceUpdate(opts: {
   text: string;
@@ -722,15 +725,17 @@ export function classifyVoiceUpdate(opts: {
   const trigger = String(opts.triggerText || "").trim();
   const scrubbedText = rawText.replace(NEGATED_FAILURE_RE, " ");
   const scrubbedTrigger = trigger.replace(NEGATED_FAILURE_RE, " ");
+  const textWithoutUrls = scrubbedText.replace(URL_STRIP_RE, " ");
 
-  // Routine quiet heartbeats stay screen-only unless they flag a blocker or issue.
+  // Routine quiet heartbeats stay screen-only unless they flag a blocker, outage, or ask.
   if (
     QUIET_HEARTBEAT_RE.test(rawText) ||
-    (/^\[Heartbeat\]/i.test(trigger) && !/\b(?:flagged|needs a look|blocked|failed|stalled)\b/i.test(`${scrubbedTrigger} ${scrubbedText}`))
+    (/^\[Heartbeat\]/i.test(trigger) && !/\b(?:flagged|needs a look|blocked|failed|stalled|stuck|down|outage)\b/i.test(`${scrubbedTrigger} ${scrubbedText}`))
   ) {
     return { priority: 2, category: "heartbeat", reason: "routine heartbeat" };
   }
 
+  // Check decisions, user asks, blockers, failures, and outages strictly BEFORE routine chatter.
   if (DECISION_UPDATE_RE.test(scrubbedText) || DECISION_UPDATE_RE.test(scrubbedTrigger)) {
     return { priority: 0, category: "decision", reason: "decision needs input" };
   }
@@ -743,7 +748,11 @@ export function classifyVoiceUpdate(opts: {
   }
 
   if (FAILED_UPDATE_RE.test(scrubbedText)) {
-    return { priority: 0, category: "worker_failed", reason: "worker or check failed" };
+    return { priority: 0, category: "worker_failed", reason: "worker, check, or service failure" };
+  }
+
+  if (USER_ASK_RE.test(textWithoutUrls)) {
+    return { priority: 0, category: "decision", reason: "asks user for input or go-ahead" };
   }
 
   const hasCompletedSignal = WORKER_COMPLETED_RE.test(rawText);

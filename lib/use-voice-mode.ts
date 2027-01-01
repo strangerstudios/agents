@@ -475,6 +475,12 @@ export function useVoiceMode({
     setState(next);
   }, []);
 
+  const scheduleDeferredWakeReeval = useCallback(() => {
+    if (deferredDictateIdsRef.current.length > 0) {
+      setDeferredWakeFlushNonce((n) => n + 1);
+    }
+  }, []);
+
   const heardSpeechRef = useRef(false);
   const setHeardSpeechState = useCallback((next: boolean) => {
     const prev = heardSpeechRef.current;
@@ -487,9 +493,10 @@ export function useVoiceMode({
       !submitInFlightRef.current
     ) {
       lastDictateSpeechStoppedAtRef.current = Date.now();
+      scheduleDeferredWakeReeval();
     }
     setHeardSpeech(next);
-  }, []);
+  }, [scheduleDeferredWakeReeval]);
 
   const mutedRef = useRef(false);
   const activeSessionRef = useRef(false);
@@ -1186,7 +1193,8 @@ export function useVoiceMode({
     lastVoicedAtRef.current = null;
     speechCandidateRef.current = false;
     setHeardSpeechState(false);
-  }, [closeStreamingGate, setHeardSpeechState]);
+    scheduleDeferredWakeReeval();
+  }, [closeStreamingGate, scheduleDeferredWakeReeval, setHeardSpeechState]);
 
   const stopActivePlayback = useCallback(() => {
     endRecentTts();
@@ -3382,6 +3390,10 @@ export function useVoiceMode({
     if (opts.playEarcon) {
       playEarcon("ready");
     }
+    // Returning to idle listening (e.g. after discarded chatter or cancelled draft) re-evaluates any deferred updates.
+    if (!opts.armUtteranceImmediately) {
+      scheduleDeferredWakeReeval();
+    }
 
     // Primary path: continuous AudioWorklet 1.5s PCM pre-roll ring buffer (zero cold-start / rollover / blackout loss).
     const attachedWorklet = workletCaptureRef.current;
@@ -3451,7 +3463,11 @@ export function useVoiceMode({
         const res = stepVad(localVadState, rms, nowTick, vadConfig);
         localVadState = res.next;
         lastVoicedAtRef.current = res.next.lastSpeechAt;
+        const wasSpeechCandidate = speechCandidateRef.current;
         speechCandidateRef.current = res.next.speechStartedAt !== null;
+        if (wasSpeechCandidate && !speechCandidateRef.current && !res.next.speechDetected) {
+          scheduleDeferredWakeReeval();
+        }
         if (res.next.speechStartedAt !== null && utteranceSpeechStartedAtRef.current === null) {
           utteranceSpeechStartedAtRef.current = res.next.speechStartedAt;
         } else if (res.next.speechStartedAt === null && !res.next.speechDetected) {
@@ -3649,7 +3665,11 @@ export function useVoiceMode({
         });
         const res = stepVad(localVadState, rms, Date.now(), vadConfig);
         localVadState = res.next;
+        const wasSpeechCandidate = speechCandidateRef.current;
         speechCandidateRef.current = res.next.speechStartedAt !== null;
+        if (wasSpeechCandidate && !speechCandidateRef.current && !res.next.speechDetected) {
+          scheduleDeferredWakeReeval();
+        }
         if (res.next.speechStartedAt !== null && utteranceSpeechStartedAtRef.current === null) {
           utteranceSpeechStartedAtRef.current = res.next.speechStartedAt;
         } else if (res.next.speechStartedAt === null && !res.next.speechDetected) {
@@ -3690,6 +3710,7 @@ export function useVoiceMode({
     ensureStreamingConnected,
     openStreamingGate,
     playEarcon,
+    scheduleDeferredWakeReeval,
     setHeardSpeechState,
     setVoiceState,
     stopRecorder,
@@ -3955,7 +3976,9 @@ export function useVoiceMode({
           prevDeferredCount === 0 &&
           nextDeferred.length > 0 &&
           !pausedAwayRef.current &&
-          !mutedRef.current
+          !mutedRef.current &&
+          !heardSpeechRef.current &&
+          !speechCandidateRef.current
         ) {
           playEarcon("update");
         }

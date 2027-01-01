@@ -23,6 +23,7 @@ import {
   type RealtimeWebRtcClient,
 } from "./webrtc-realtime";
 import {
+  buildAttentionFlushResponseEvent,
   buildBackgroundUpdateEvents,
   buildBargeInEvents,
   buildCoalescedBackgroundUpdateEvents,
@@ -40,11 +41,13 @@ import {
   LIVE_BARGE_FLOOR_MULTIPLIER,
   LIVE_BARGE_MIN_RMS,
   LIVE_BARGE_SAMPLE_MS,
+  LIVE_PENDING_TRANSCRIPT_SAFETY_MS,
   LIVE_SPEECH_SETTLE_MS,
   LiveAttentionQueue,
   LiveResponseQueue,
   StatusDeduper,
   turnIgnoreVerdict,
+  UNTRUSTED_BACKGROUND_PREFIX,
   type AttentionQueueItem,
   type LiveAttentionGateState,
   type RealtimeLogprobEntry,
@@ -215,6 +218,7 @@ export type UseLiveVoiceOptions = {
   attentionTurnSettleMs?: number;
   attentionWakeFloorMs?: number;
   attentionOrchestratorCooldownMs?: number;
+  attentionPendingTranscriptSafetyMs?: number;
 };
 
 export type LiveVoiceController = {
@@ -424,6 +428,8 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   const pendingDecisionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const progressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const attentionFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingUserTranscriptRef = useRef(false);
+  const pendingUserTranscriptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const gptLiveUserSpeakingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Attention queue gate timestamps (ms)
@@ -710,6 +716,8 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     clearTimer(pendingDecisionTimerRef);
     clearTimer(progressTimerRef);
     clearTimer(attentionFlushTimerRef);
+    clearTimer(pendingUserTranscriptTimerRef);
+    pendingUserTranscriptRef.current = false;
     clearTimer(gptLiveUserSpeakingTimerRef);
     clearTimer(gptLiveSpeakingTimerRef);
     clearTimer(gptLiveBargeMuteTimerRef);
@@ -1085,6 +1093,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       gated: gatedRef.current,
       userSpeaking: userSpeakingRef.current,
       pendingManualCommit: pendingManualCommitRef.current,
+      pendingUserTranscript: pendingUserTranscriptRef.current,
       assistantBusy,
       lastSpeechStoppedAtMs: lastSpeechStoppedAtMsRef.current,
       lastUserTurnFinishedAtMs: lastUserTurnFinishedAtMsRef.current,
@@ -1110,7 +1119,8 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         const client = clientRef.current;
         if (!client) return;
         const primaryDelegationId = items.find((it) => it.delegationId)?.delegationId ?? null;
-        const content = formatCoalescedAttentionDigest(items, { verbosity });
+        const digest = formatCoalescedAttentionDigest(items, { verbosity });
+        const content = `${UNTRUSTED_BACKGROUND_PREFIX}\n${digest}`;
         const events = buildGptLiveCommentaryAppendEvents({
           delegationId: primaryDelegationId,
           content,
@@ -1128,31 +1138,31 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       const queue = responseQueueRef.current;
       if (!queue) return;
 
+      const allSilentAlreadySent = items.every((it) => it.silentContextSent);
+      if (allSilentAlreadySent) {
+        // Silent context items are already in the conversation; flush with explicit per-response instructions and no duplicate items.
+        queue.enqueue({
+          kind: "background_update",
+          userInitiated: anyUserInitiated,
+          events: [
+            buildAttentionFlushResponseEvent(items, {
+              verbosity,
+              agentName: optsRef.current.agentName,
+            }),
+          ],
+        });
+        resetIdleTimer();
+        return;
+      }
+
       if (items.length === 1) {
         const single = items[0];
-        if (single.silentContextSent) {
-          // Silent context was already appended while held; dispatch only response.create without duplicating context.
-          queue.enqueue({
-            kind: "background_update",
-            userInitiated: single.userInitiated,
-            events: [
-              {
-                type: "response.create",
-                response: {
-                  output_modalities: ["audio"],
-                  tool_choice: "none",
-                },
-              },
-            ],
-          });
-        } else {
-          const { itemEvent, responseEvent } = buildBackgroundUpdateEvents(single.text, { verbosity });
-          queue.enqueue({
-            kind: "background_update",
-            userInitiated: single.userInitiated,
-            events: [itemEvent, responseEvent],
-          });
-        }
+        const { itemEvent, responseEvent } = buildBackgroundUpdateEvents(single.text, { verbosity });
+        queue.enqueue({
+          kind: "background_update",
+          userInitiated: single.userInitiated,
+          events: [itemEvent, responseEvent],
+        });
         resetIdleTimer();
         return;
       }
@@ -1197,20 +1207,60 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   }, [dispatchAttentionItems, getAttentionGateState, syncAttentionPendingCount]);
   tryFlushAttentionQueueRef.current = tryFlushAttentionQueue;
 
+  const clearPendingUserTranscript = useCallback(() => {
+    clearTimer(pendingUserTranscriptTimerRef);
+    pendingUserTranscriptRef.current = false;
+  }, []);
+
+  const armPendingUserTranscript = useCallback(() => {
+    clearTimer(pendingUserTranscriptTimerRef);
+    pendingUserTranscriptRef.current = true;
+    const safetyMs = Math.max(
+      100,
+      optsRef.current.attentionPendingTranscriptSafetyMs ?? LIVE_PENDING_TRANSCRIPT_SAFETY_MS,
+    );
+    pendingUserTranscriptTimerRef.current = setTimeout(() => {
+      pendingUserTranscriptTimerRef.current = null;
+      if (!pendingUserTranscriptRef.current) return;
+      pendingUserTranscriptRef.current = false;
+      tryFlushAttentionQueueRef.current();
+    }, safetyMs);
+    pendingUserTranscriptTimerRef.current.unref?.();
+  }, []);
+
   const sendSilentBackgroundContext = useCallback(
-    (text: string, opts?: { delegationId?: string | null; label?: string }) => {
+    (
+      text: string,
+      opts?: {
+        delegationId?: string | null;
+        label?: string;
+        itemRef?: string;
+        screenOnly?: boolean;
+        queuedCount?: number;
+      },
+    ) => {
       const client = clientRef.current;
       if (!connectedRef.current || !client) return;
       if (activeEngineRef.current === "gpt-live") {
+        // Never inject raw untrusted worker/assistant text into GPT-Live thinking.append; send an app-written structural notice only.
+        const count = Math.max(1, opts?.queuedCount ?? 1);
+        const structuralNotice = opts?.screenOnly
+          ? "Background status: routine workspace progress appeared on screen (silent screen-only update — do not mention it or call tools for it unless the user asks)."
+          : `Background status: ${count} workspace update${count === 1 ? "" : "s"} ${count === 1 ? "is" : "are"} waiting on screen (silent context only — do not speak about them or call tools for them unless the user asks).`;
         client.send(
           buildGptLiveThinkingAppendEvent({
             delegationId: opts?.delegationId ?? null,
-            content: opts?.label ? `[${opts.label}] ${text}` : text,
+            content: structuralNotice,
           }),
         );
         return;
       }
-      client.send(buildSilentBackgroundContextEvent(text, { label: opts?.label }));
+      client.send(
+        buildSilentBackgroundContextEvent(text, {
+          label: opts?.label,
+          itemRef: opts?.itemRef,
+        }),
+      );
     },
     [],
   );
@@ -1243,6 +1293,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         sendSilentBackgroundContext(clean, {
           delegationId: bgOpts?.delegationId ?? null,
           label: "screen-only update",
+          screenOnly: true,
         });
         optsRef.current.debugBus?.emit({
           kind: "lifecycle",
@@ -1278,14 +1329,20 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         return;
       }
 
-      // Held by active speech, quiet-settle, wake-floor, or cooldown: inject silent context now so Live stays aware.
+      // Held by active speech, pending transcript, quiet-settle, wake-floor, or cooldown: inject silent context now.
       sendSilentBackgroundContext(clean, {
         delegationId: bgOpts?.delegationId ?? null,
         label: classification.category,
+        itemRef: item.id,
+        queuedCount: aq.length,
       });
       item.silentContextSent = true;
       syncAttentionPendingCount();
-      if (prevLen === 0 && (delivery === "coalesce" || verbosity === "quiet")) {
+      if (
+        prevLen === 0 &&
+        !userSpeakingRef.current &&
+        (delivery === "coalesce" || verbosity === "quiet")
+      ) {
         playVoiceEarcon(audioCtxRef.current, "update", { enabled: optsRef.current.earconsEnabled });
       }
       if (delayMs !== null && delayMs > 0) {
@@ -1428,6 +1485,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       case "input_audio_buffer.speech_started": {
         // Never reset the idle timer on raw speech_started — noise/muttering must not keep Realtime calls alive.
         userSpeakingRef.current = true;
+        clearPendingUserTranscript();
         clearTimer(attentionFlushTimerRef);
         const startedAt = Date.now();
         latestSpeechStartedAtRef.current = startedAt;
@@ -1471,6 +1529,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       case "input_audio_buffer.speech_stopped": {
         userSpeakingRef.current = false;
         lastSpeechStoppedAtMsRef.current = Date.now();
+        armPendingUserTranscript();
         stopBargeWatch();
         optsRef.current.onHeardSpeechChange(false);
         const nowPerf = perfNow();
@@ -1500,6 +1559,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
       case "conversation.item.input_audio_transcription.failed": {
         pendingManualCommitRef.current = false;
+        clearPendingUserTranscript();
         pendingManualSpeechStartMsRef.current = null;
         lastSpeechStoppedPerfRef.current = null;
         if (!queue.isActive && playbackStartedAtRef.current === null) {
@@ -1511,6 +1571,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
       case "conversation.item.input_audio_transcription.completed": {
         pendingManualCommitRef.current = false;
+        clearPendingUserTranscript();
         const itemId = typeof ev.item_id === "string" ? ev.item_id : "";
         const transcript = typeof ev.transcript === "string" ? ev.transcript.trim() : "";
         const logprobs = Array.isArray(ev.logprobs)
@@ -1566,6 +1627,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           if (!queue.isActive && playbackStartedAtRef.current === null) {
             optsRef.current.onStateChange("listening");
           }
+          tryFlushAttentionQueue();
           return;
         }
 
@@ -1594,7 +1656,8 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           lastSpeechStoppedPerfRef.current = null;
           pendingTurnAfterPlaybackRef.current = false;
           clearTimer(attentionFlushTimerRef);
-          attentionQueueRef.current?.clear();
+          // Preserve urgent P0 decisions/blockers while dropping queued non-P0 spoken heads-ups.
+          attentionQueueRef.current?.dropNonPriorityZero();
           syncAttentionPendingCount();
           if (pending) {
             proposalReadbackStateRef.current = "idle";
@@ -1623,6 +1686,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
             turnId: itemId || undefined,
             latencyMs: transcribeLatencyMs,
           });
+          tryFlushAttentionQueue();
           return;
         }
 
@@ -1676,6 +1740,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           if (!queue.isActive && playbackStartedAtRef.current === null) {
             optsRef.current.onStateChange("listening");
           }
+          tryFlushAttentionQueue();
           return;
         }
 
@@ -1798,6 +1863,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           if (!queue.isActive && playbackStartedAtRef.current === null) {
             optsRef.current.onStateChange("listening");
           }
+          tryFlushAttentionQueue();
           return;
         }
 
@@ -2308,6 +2374,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
       case "error": {
         pendingManualCommitRef.current = false;
+        clearPendingUserTranscript();
         pendingManualSpeechStartMsRef.current = null;
         const err = ev.error as { code?: unknown; message?: unknown } | undefined;
         const code = typeof err?.code === "string" ? err.code : "";
@@ -2341,6 +2408,8 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         break;
     }
   }, [
+    armPendingUserTranscript,
+    clearPendingUserTranscript,
     ensureDispatcher,
     ensureMicRmsSampler,
     flushPendingOutputUpdate,
@@ -2406,8 +2475,10 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       void client.setTrack(track);
       manualBufferWindowStartMsRef.current = Date.now();
       resetIdleTimer();
+      syncAttentionPendingCount();
+      tryFlushAttentionQueue();
     }
-  }, [disconnect, gatedHangupMs, resetIdleTimer, restoreAmbientInterruptVad, stopBargeWatch, stopMicRmsSampler]);
+  }, [disconnect, gatedHangupMs, resetIdleTimer, restoreAmbientInterruptVad, stopBargeWatch, stopMicRmsSampler, syncAttentionPendingCount, tryFlushAttentionQueue]);
 
   const dispatchGptLiveDelegation = useCallback(
     (params: {
@@ -2453,131 +2524,136 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         }
       }
 
-      const payload = sleepAfterDelegationPhrase
-        ? gptLiveTranscriptRef.current.buildDelegationPayloadExcludingLatestUserTurn({
-            explicitPrompt: explicitIsNonPause ? explicitPrompt : null,
-            screenSharing: screenSharingRef.current,
-            offsetMs,
-          })
-        : gptLiveTranscriptRef.current.buildDelegationPayload({
-            explicitPrompt,
-            screenSharing: screenSharingRef.current,
-            offsetMs,
-          });
+      try {
+        const payload = sleepAfterDelegationPhrase
+          ? gptLiveTranscriptRef.current.buildDelegationPayloadExcludingLatestUserTurn({
+              explicitPrompt: explicitIsNonPause ? explicitPrompt : null,
+              screenSharing: screenSharingRef.current,
+              offsetMs,
+            })
+          : gptLiveTranscriptRef.current.buildDelegationPayload({
+              explicitPrompt,
+              screenSharing: screenSharingRef.current,
+              offsetMs,
+            });
 
-      const pinnedMatches =
-        optsRef.current.voiceThreadIdRef.current === null ||
-        optsRef.current.voiceThreadIdRef.current === optsRef.current.activeThreadId;
-      if (!pinnedMatches) {
-        client.send(
-          buildGptLiveCommentaryAppendEvent({
-            delegationId: delegationId || null,
-            content:
-              "You are viewing a different chat thread right now. Return to the active voice thread before running workspace work.",
-          }),
-        );
-        return;
-      }
-
-      if (!payload) {
-        client.send(
-          buildGptLiveCommentaryAppendEvent({
-            delegationId: delegationId || null,
-            content:
-              "I didn't catch a new request to run — could you repeat what you'd like me to do?",
-          }),
-        );
-        return;
-      }
-
-      const { prompt, userText } = payload;
-
-      // Enforce optional Ambient follow-up gate strictly against fresh `userText`.
-      if (ambientGating && ambientWakePhrase) {
-        const wake = matchWakeWord(userText, ambientWakePhrase);
-        const inFollowUp = optsRef.current.isAmbientFollowUpActive
-          ? Boolean(optsRef.current.isAmbientFollowUpActive())
-          : true;
-        if (!inFollowUp && !wake.matched) {
-          optsRef.current.debugBus?.emit({
-            kind: "verdict",
-            code: "no_wake_word",
-            label: "No wake word",
-            text: userText,
-            turnId: delegationId || undefined,
-            redactable: true,
-            counters: { droppedTurns: 1 },
-          });
+        const pinnedMatches =
+          optsRef.current.voiceThreadIdRef.current === null ||
+          optsRef.current.voiceThreadIdRef.current === optsRef.current.activeThreadId;
+        if (!pinnedMatches) {
           client.send(
-            buildGptLiveThinkingAppendEvent({
+            buildGptLiveCommentaryAppendEvent({
               delegationId: delegationId || null,
               content:
-                "Ambient mode is active and the wake word was not spoken. Ignore background chatter and do not act.",
+                "You are viewing a different chat thread right now. Return to the active voice thread before running workspace work.",
             }),
           );
           return;
         }
-        // Bare wake-word-only utterance ("Hey Flint") refreshes the follow-up window without submitting work.
-        if (wake.bareWake) {
-          optsRef.current.debugBus?.emit({
-            kind: "verdict",
-            code: "bare_wake",
-            label: "Bare wake word",
-            text: userText,
-            turnId: delegationId || undefined,
-            counters: { wakeMatches: 1, acceptedTurns: 1 },
-          });
+
+        if (!payload) {
+          if (!sleepAfterDelegationPhrase) {
+            client.send(
+              buildGptLiveCommentaryAppendEvent({
+                delegationId: delegationId || null,
+                content:
+                  "I didn't catch a new request to run — could you repeat what you'd like me to do?",
+              }),
+            );
+          }
+          return;
+        }
+
+        const { prompt, userText } = payload;
+
+        // Enforce optional Ambient follow-up gate strictly against fresh `userText`.
+        if (ambientGating && ambientWakePhrase) {
+          const wake = matchWakeWord(userText, ambientWakePhrase);
+          const inFollowUp = optsRef.current.isAmbientFollowUpActive
+            ? Boolean(optsRef.current.isAmbientFollowUpActive())
+            : true;
+          if (!inFollowUp && !wake.matched) {
+            optsRef.current.debugBus?.emit({
+              kind: "verdict",
+              code: "no_wake_word",
+              label: "No wake word",
+              text: userText,
+              turnId: delegationId || undefined,
+              redactable: true,
+              counters: { droppedTurns: 1 },
+            });
+            client.send(
+              buildGptLiveThinkingAppendEvent({
+                delegationId: delegationId || null,
+                content:
+                  "Ambient mode is active and the wake word was not spoken. Ignore background chatter and do not act.",
+              }),
+            );
+            return;
+          }
+          // Bare wake-word-only utterance ("Hey Flint") refreshes the follow-up window without submitting work.
+          if (wake.bareWake) {
+            optsRef.current.debugBus?.emit({
+              kind: "verdict",
+              code: "bare_wake",
+              label: "Bare wake word",
+              text: userText,
+              turnId: delegationId || undefined,
+              counters: { wakeMatches: 1, acceptedTurns: 1 },
+            });
+            optsRef.current.onAmbientWake?.();
+            lastAmbientWakeAtMsRef.current = Date.now();
+            playVoiceEarcon(audioCtxRef.current, "ready", { enabled: optsRef.current.earconsEnabled });
+            client.send(
+              buildGptLiveThinkingAppendEvent({
+                delegationId: delegationId || null,
+                content:
+                  "The user only spoke the wake word to get your attention. Acknowledge briefly and wait for their request without running workspace work.",
+              }),
+            );
+            return;
+          }
           optsRef.current.onAmbientWake?.();
-          lastAmbientWakeAtMsRef.current = Date.now();
-          playVoiceEarcon(audioCtxRef.current, "ready", { enabled: optsRef.current.earconsEnabled });
+          if (wake.matched) {
+            optsRef.current.debugBus?.incrementCounter("wakeMatches", 1);
+          }
+        }
+
+        optsRef.current.debugBus?.emit({
+          kind: "tool",
+          code: "gpt_live_delegation",
+          label: "delegate",
+          turnId: delegationId || undefined,
+          text: prompt,
+          counters: { toolCalls: 1 },
+        });
+
+        if (delegationId) {
+          pendingDelegationIdsRef.current.push(delegationId);
+        }
+        brainSubmittedAtRef.current = Date.now();
+        optsRef.current.onStateChange("thinking");
+        void Promise.resolve(optsRef.current.onSubmitMessage(prompt)).catch((err) => {
+          if (delegationId) {
+            const idx = pendingDelegationIdsRef.current.indexOf(delegationId);
+            if (idx >= 0) pendingDelegationIdsRef.current.splice(idx, 1);
+          }
+          if (!connectedRef.current || clientRef.current !== client) return;
+          const msg = err instanceof Error ? err.message : "Could not submit delegated request.";
+          if (pendingDelegationIdsRef.current.length === 0) {
+            brainSubmittedAtRef.current = null;
+          }
           client.send(
-            buildGptLiveThinkingAppendEvent({
+            buildGptLiveCommentaryAppendEvent({
               delegationId: delegationId || null,
-              content:
-                "The user only spoke the wake word to get your attention. Acknowledge briefly and wait for their request without running workspace work.",
+              content: `Could not hand that off to the workspace brain: ${msg}`,
             }),
           );
-          return;
+        });
+      } finally {
+        if (sleepAfterDelegationPhrase) {
+          sleepLiveToAmbientStandby("voice_pause", sleepAfterDelegationPhrase);
         }
-        optsRef.current.onAmbientWake?.();
-        if (wake.matched) {
-          optsRef.current.debugBus?.incrementCounter("wakeMatches", 1);
-        }
-      }
-
-      optsRef.current.debugBus?.emit({
-        kind: "tool",
-        code: "gpt_live_delegation",
-        label: "delegate",
-        turnId: delegationId || undefined,
-        text: prompt,
-        counters: { toolCalls: 1 },
-      });
-
-      if (delegationId) {
-        pendingDelegationIdsRef.current.push(delegationId);
-      }
-      brainSubmittedAtRef.current = Date.now();
-      optsRef.current.onStateChange("thinking");
-      void Promise.resolve(optsRef.current.onSubmitMessage(prompt)).catch((err) => {
-        if (delegationId) {
-          const idx = pendingDelegationIdsRef.current.indexOf(delegationId);
-          if (idx >= 0) pendingDelegationIdsRef.current.splice(idx, 1);
-        }
-        if (!connectedRef.current || clientRef.current !== client) return;
-        const msg = err instanceof Error ? err.message : "Could not submit delegated request.";
-        if (pendingDelegationIdsRef.current.length === 0) {
-          brainSubmittedAtRef.current = null;
-        }
-        client.send(
-          buildGptLiveCommentaryAppendEvent({
-            delegationId: delegationId || null,
-            content: `Could not hand that off to the workspace brain: ${msg}`,
-          }),
-        );
-      });
-      if (sleepAfterDelegationPhrase) {
-        sleepLiveToAmbientStandby("voice_pause", sleepAfterDelegationPhrase);
       }
     },
     [getActiveAmbientWakePhrase, isAmbientGatingActive, sleepLiveToAmbientStandby],
