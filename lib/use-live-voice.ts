@@ -109,6 +109,7 @@ import {
   stepVoiceVerbosity,
   stripMarkdownForSpeech,
   VOICE_PULL_OFFER_WINDOW_MS,
+  VOICE_RUNDOWN_TTL_MS,
   type GestureHoldState,
   type VoiceAssistantMessage,
   type VoiceCadence,
@@ -260,7 +261,7 @@ export type LiveVoiceController = {
     preserveScreenShare?: boolean;
     immediate?: boolean;
   }) => void;
-  setGated: (gated: boolean, reason: "muted" | "pausedAway") => void;
+  setGated: (gated: boolean, reason: "muted" | "pausedAway" | "readAloud") => void;
   updateSessionConfig: (cadence: VoiceCadence, sensitivity: VoiceLiveSensitivity) => boolean;
   sendNow: () => boolean;
   sendUserText: (text: string) => boolean;
@@ -352,7 +353,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   const connectGenRef = useRef(0);
   const connectedRef = useRef(false);
   const gatedRef = useRef(false);
-  const gatedReasonRef = useRef<"muted" | "pausedAway" | null>(null);
+  const gatedReasonRef = useRef<"muted" | "pausedAway" | "readAloud" | null>(null);
   const watermarksSeededRef = useRef(false);
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -440,6 +441,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   const pendingUserTranscriptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const gptLiveUserSpeakingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastDeliveredRundownRef = useRef<AttentionQueueItem[]>([]);
+  const lastDeliveredRundownAtRef = useRef<number | null>(null);
   const lastLivePullOfferAtRef = useRef<number | null>(null);
 
   // Attention queue gate timestamps (ms)
@@ -732,6 +734,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     clearTimer(pendingUserTranscriptTimerRef);
     pendingUserTranscriptCountRef.current = 0;
     lastDeliveredRundownRef.current = [];
+    lastDeliveredRundownAtRef.current = null;
     lastLivePullOfferAtRef.current = null;
     clearTimer(gptLiveUserSpeakingTimerRef);
     clearTimer(gptLiveSpeakingTimerRef);
@@ -1127,10 +1130,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   const dispatchAttentionItems = useCallback(
     (items: ReadonlyArray<AttentionQueueItem>) => {
       if (items.length === 0 || !connectedRef.current || gatedRef.current) return;
+      const nowMs = Date.now();
       lastDeliveredRundownRef.current = [...items];
+      lastDeliveredRundownAtRef.current = nowMs;
       const verbosity = getEffectiveVerbosity();
       if (verbosity !== "full") {
-        lastLivePullOfferAtRef.current = Date.now();
+        lastLivePullOfferAtRef.current = nowMs;
       }
       const anyUserInitiated = items.some((it) => it.userInitiated);
 
@@ -1242,11 +1247,24 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
 
       if (scope === "rundown") {
         clearTimer(attentionFlushTimerRef);
-        const drained = attentionQueueRef.current?.drainNowForPull() ?? [];
+        const nowMs = Date.now();
+        const drained = attentionQueueRef.current?.drainNowForPull(nowMs) ?? [];
         syncAttentionPendingCount();
-        const items = drained.length > 0 ? drained : lastDeliveredRundownRef.current;
+        let items: AttentionQueueItem[] = drained;
         if (items.length > 0) {
           lastDeliveredRundownRef.current = [...items];
+          lastDeliveredRundownAtRef.current = nowMs;
+        } else if (
+          lastDeliveredRundownRef.current.length > 0 &&
+          lastDeliveredRundownAtRef.current !== null &&
+          nowMs - lastDeliveredRundownAtRef.current <= VOICE_RUNDOWN_TTL_MS
+        ) {
+          items = lastDeliveredRundownRef.current;
+        } else {
+          lastDeliveredRundownRef.current = [];
+          lastDeliveredRundownAtRef.current = null;
+        }
+        if (items.length > 0) {
           const formatted =
             items.length === 1
               ? stripMarkdownForSpeech(items[0].text)
@@ -2589,7 +2607,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     tryFlushAttentionQueue,
   ]);
 
-  const setGated = useCallback((gated: boolean, reason: "muted" | "pausedAway") => {
+  const setGated = useCallback((gated: boolean, reason: "muted" | "pausedAway" | "readAloud") => {
     gatedRef.current = gated;
     gatedReasonRef.current = gated ? reason : null;
     clearTimer(gatedHangupTimerRef);
@@ -2614,6 +2632,11 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           client.send({ type: "input_audio_buffer.clear" });
         }
         void client.setTrack(null);
+      }
+      if (reason === "readAloud") {
+        // Read Aloud playback is active user-facing audio — hold Live input without arming gated or idle hangups.
+        clearTimer(idleHangupTimerRef);
+        return;
       }
       if (connectedRef.current) {
         gatedHangupTimerRef.current = setTimeout(() => {

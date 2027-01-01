@@ -89,6 +89,7 @@ import {
   TTS_ECHO_WINDOW_MS,
   VOICE_PREFS_STORAGE_KEY,
   VOICE_PULL_OFFER_WINDOW_MS,
+  VOICE_RUNDOWN_TTL_MS,
   VOICE_SHORT_REPLY_MAX_CHARS,
   VOICE_SUMMARIZE_CLIENT_MAX_CHARS,
   type GestureHoldState,
@@ -427,6 +428,7 @@ export function useVoiceMode({
   const lastSummarizedMessageIdRef = useRef<string | null>(null);
   const summarizedTextByIdRef = useRef<Map<string, string>>(new Map());
   const lastRundownMessagesRef = useRef<VoiceAssistantMessage[]>([]);
+  const lastRundownMessagesAtRef = useRef<number | null>(null);
   const lastPullOfferAtRef = useRef<number | null>(null);
   const pullStateThreadIdRef = useRef<string | null>(activeThreadId);
   const summarizeAbortRef = useRef<AbortController | null>(null);
@@ -1277,7 +1279,7 @@ export function useVoiceMode({
       !pausedAwayRef.current &&
       !mutedRef.current
     ) {
-      liveVoiceRef.current.setGated(false, "muted");
+      liveVoiceRef.current.setGated(false, "readAloud");
     }
   }, []);
 
@@ -1287,6 +1289,7 @@ export function useVoiceMode({
     setLastSummarizedMessageId(null);
     summarizedTextByIdRef.current.clear();
     lastRundownMessagesRef.current = [];
+    lastRundownMessagesAtRef.current = null;
     lastPullOfferAtRef.current = null;
   }, []);
 
@@ -2793,9 +2796,9 @@ export function useVoiceMode({
     }
     clearSpeechQueue();
     if (shouldGateLive) {
-      // Mute/gate Live WebRTC input while standalone Read Aloud plays so speaker audio never triggers self-echo or attention flushes.
+      // Gate Live input with dedicated "readAloud" reason so Read Aloud > 60s never trips muted hangup.
       readAloudGatedLiveRef.current = true;
-      liveVoiceRef.current.setGated(true, "muted");
+      liveVoiceRef.current.setGated(true, "readAloud");
     }
     if ((!audioCtxRef.current || audioCtxRef.current.state === "closed") && typeof AudioContext !== "undefined") {
       try {
@@ -3388,6 +3391,7 @@ export function useVoiceMode({
         const msgs = assistantMessagesRef.current;
         if (pullCmd.kind === "rundown") {
           let rundownMsgs: VoiceAssistantMessage[] = [];
+          const nowMs = Date.now();
           if (deferredDictateIdsRef.current.length > 0) {
             const deferredSet = new Set(deferredDictateIdsRef.current);
             rundownMsgs = msgs.filter((m) => deferredSet.has(m.id) && stripMarkdownForSpeech(m.text).length > 0);
@@ -3401,9 +3405,21 @@ export function useVoiceMode({
             if (rundownMsgs.length > 0) {
               pullStateThreadIdRef.current = currentPullThread;
               lastRundownMessagesRef.current = rundownMsgs.map((m) => ({ ...m }));
+              lastRundownMessagesAtRef.current = nowMs;
             }
-          } else if (pullScopeMatches && lastRundownMessagesRef.current.length > 0) {
+          } else if (
+            pullScopeMatches &&
+            lastRundownMessagesRef.current.length > 0 &&
+            lastRundownMessagesAtRef.current !== null &&
+            nowMs - lastRundownMessagesAtRef.current <= VOICE_RUNDOWN_TTL_MS
+          ) {
             rundownMsgs = lastRundownMessagesRef.current;
+          } else if (
+            lastRundownMessagesAtRef.current !== null &&
+            nowMs - lastRundownMessagesAtRef.current > VOICE_RUNDOWN_TTL_MS
+          ) {
+            lastRundownMessagesRef.current = [];
+            lastRundownMessagesAtRef.current = null;
           }
           if (rundownMsgs.length > 0) {
             dictateSpeechStoppedPerfRef.current = null;
@@ -3997,6 +4013,7 @@ export function useVoiceMode({
       if (prefsRef.current.mode === "live") {
         stopAmbientLiveStandby();
         clearAmbientFollowUpWindow();
+        clearSpeechQueue();
         liveVoiceRef.current.setGated(true, "pausedAway");
         setCaption("");
         setError(null);
@@ -4375,6 +4392,7 @@ export function useVoiceMode({
             }
             if (speakableBubbles.length > 1 || isCoalescedOrchBatch) {
               lastRundownMessagesRef.current = speakableBubbles.map((b) => ({ ...b }));
+              lastRundownMessagesAtRef.current = Date.now();
             }
           };
 

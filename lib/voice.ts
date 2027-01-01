@@ -565,6 +565,8 @@ export function appendSpokenPullOffer(
 export const VOICE_SUMMARIZE_CLIENT_MAX_CHARS = 12_000;
 /** Time window (ms) after a spoken pull offer during which bare "read it" / "read that" acts as a pull command. */
 export const VOICE_PULL_OFFER_WINDOW_MS = 60_000;
+/** Max age (ms) for reusing a previously delivered rundown batch before empty rundowns pass through to the brain. */
+export const VOICE_RUNDOWN_TTL_MS = 5 * 60_000;
 
 export type VoicePullCommandKind = "read_full" | "rundown";
 

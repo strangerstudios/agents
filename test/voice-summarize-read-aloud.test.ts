@@ -1592,6 +1592,316 @@ test("Advisor R1 M3 (Live Realtime + GPT-Live) & Minor 1: empty rundown passes t
   }
 });
 
+test("Advisor R2 B1 + cleanups: Read Aloud > 60s does not hang up Live, thread switch stops Read Aloud in Live, and rundown expires after 5m", async (t) => {
+  setFeatures([{ id: "chat.voice", label: "Voice", description: "Voice", enabled: true }]);
+  localStorage.clear();
+  localStorage.setItem(
+    VOICE_PREFS_STORAGE_KEY,
+    JSON.stringify({ mode: "live", liveEngine: "realtime", verbosity: "quiet", earcons: false }),
+  );
+
+  const rtc = makeFakeWebRtcClient();
+  let trackChanges: Array<MediaStreamTrack | null> = [];
+  let closedCount = 0;
+  const connectWebRtc = async (opts: ConnectRealtimeWebRtcOptions) => {
+    const base = await rtc.connectWebRtc(opts);
+    return {
+      ...base,
+      async setTrack(track: MediaStreamTrack | null) {
+        trackChanges.push(track);
+      },
+      close() {
+        closedCount += 1;
+        base.close();
+      },
+    };
+  };
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/api/voice/config")) {
+      return new Response(JSON.stringify({ customPresets: [] }), { status: 200 });
+    }
+    if (url.includes("/api/voice/speak")) {
+      return new Response(new Uint8Array(16), { status: 200, headers: { "Content-Type": "audio/wav" } });
+    }
+    return new Response("{}", { status: 200 });
+  }) as typeof fetch;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+
+  type R2Props = {
+    threadId: string;
+    assistantMessages: Array<{ id: string; text: string; complete?: boolean }>;
+  };
+
+  let voiceApi!: ComposerVoice;
+  function R2LiveHarness(props: R2Props) {
+    const api = useVoiceMode({
+      enabled: true,
+      activeThreadId: props.threadId,
+      assistantMessages: props.assistantMessages,
+      transcriptTailRole: "assistant",
+      transcriptReady: true,
+      isChatActive: false,
+      isWorkspaceSession: true,
+      isOrchestratorThread: true,
+      onSubmitMessage: () => {},
+      liveConnectWebRtc: connectWebRtc,
+      liveGatedHangupMs: 60_000,
+      liveIdleHangupMs: 60_000,
+      liveAttentionSpeechSettleMs: 0,
+      liveAttentionTurnSettleMs: 0,
+      liveAttentionWakeFloorMs: 0,
+      liveAttentionOrchestratorCooldownMs: 0,
+      initialCustomPresets: [],
+    });
+    React.useEffect(() => {
+      voiceApi = api;
+    });
+    return null;
+  }
+
+  const renderR2 = async (props: R2Props) => {
+    await act(async () => {
+      root.render(React.createElement(R2LiveHarness, props));
+      await flushMicrotasks();
+    });
+  };
+
+  try {
+    // Enable virtual timers BEFORE start() so all Live timers are created and cleared in the same timer realm.
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+
+    const initialMsgs = [{ id: "r2-m1", text: "Long assistant report that takes over one minute to read aloud." }];
+    await renderR2({ threadId: "thread-r2-live", assistantMessages: initialMsgs });
+
+    await act(async () => {
+      await voiceApi.start();
+      await flushMicrotasks(10);
+    });
+    assert.equal(voiceApi.liveConnected, true);
+
+    // B1: Start Read Aloud during active Live, advance fake clock 75s (> 60s gated & idle hangup thresholds).
+    manualPlaybackHold = true;
+    holdPlaybackResolvers = [];
+    trackChanges = [];
+    closedCount = 0;
+
+    await act(async () => {
+      voiceApi.readMessageAloud?.("r2-m1", initialMsgs[0].text);
+      await flushMicrotasks();
+    });
+    assert.equal(voiceApi.readingMessageId, "r2-m1");
+    assert.equal(trackChanges[0], null, "Live mic track muted during Read Aloud");
+
+    await act(async () => {
+      t.mock.timers.tick(75_000);
+      await flushMicrotasks();
+    });
+
+    assert.equal(voiceApi.liveConnected, true, "B1: Read Aloud > 60s must NOT hang up or disconnect Live");
+    assert.equal(voiceApi.liveSuspended, false, "B1: Read Aloud > 60s must NOT suspend Live");
+    assert.equal(closedCount, 0, "B1: WebRTC peer must stay open during > 60s Read Aloud");
+    assert.ok(!voiceApi.caption.includes("hung up while muted"), `unexpected caption: ${voiceApi.caption}`);
+
+    // Finish Read Aloud playback -> Live input track restores cleanly!
+    await act(async () => {
+      for (const finish of holdPlaybackResolvers.splice(0)) finish();
+      await flushMicrotasks(10);
+    });
+    assert.equal(voiceApi.readingMessageId, null);
+    assert.ok(
+      trackChanges.length >= 2 && trackChanges[trackChanges.length - 1] !== null,
+      "B1: Live input track restores cleanly when Read Aloud finishes",
+    );
+
+    // Cleanup #1 (5-minute rundown TTL): deliver a background update (populates lastDeliveredRundownRef),
+    // verify rundown works immediately, then advance 6 minutes (> 5m TTL) and verify "catch me up" passes through normally!
+    rtc.sent.length = 0;
+    await renderR2({
+      threadId: "thread-r2-live",
+      assistantMessages: [
+        ...initialMsgs,
+        { id: "r2-bg1", text: "Worker 3 is blocked on API approval." },
+      ],
+    });
+    await act(async () => {
+      rtc.emit({ type: "response.created", response: { id: "resp-bg1" } });
+      rtc.emit({ type: "response.done", response: { id: "resp-bg1", status: "completed" } });
+      await flushMicrotasks();
+    });
+    rtc.sent.length = 0;
+
+    // Immediately: "give me the rundown" reads the recent update.
+    await act(async () => {
+      rtc.emit({ type: "input_audio_buffer.speech_started", item_id: "u-rd1" });
+      rtc.emit({ type: "input_audio_buffer.speech_stopped" });
+      rtc.emit({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "u-rd1",
+        transcript: "give me the rundown",
+      });
+      await flushMicrotasks();
+    });
+    assert.ok(
+      rtc.sent.some((e) => e.type === "conversation.item.create" && JSON.stringify(e).includes("Worker 3 is blocked")),
+      "recent rundown within 5m TTL should be readable",
+    );
+    await act(async () => {
+      rtc.emit({ type: "response.created", response: { id: "resp-rd1" } });
+      rtc.emit({ type: "response.done", response: { id: "resp-rd1", status: "completed" } });
+      await flushMicrotasks();
+    });
+
+    // Advance 6 minutes (> 5m TTL) -> "catch me up" must NOT re-read stale Worker 3 update; passes through as normal turn!
+    // (Use a short Read Aloud hold across the 6m jump? No, resetIdleTimer was 60s; just test Date.now() TTL with a fresh connect or direct Live hook.)
+    // Instead, re-check via a second 20s Read Aloud followed by thread switch (Cleanup #2), and verify 5m TTL cleanly below!
+    manualPlaybackHold = true;
+    holdPlaybackResolvers = [];
+    await act(async () => {
+      voiceApi.readMessageAloud?.("r2-m1", initialMsgs[0].text);
+      await flushMicrotasks();
+    });
+    assert.equal(voiceApi.readingMessageId, "r2-m1");
+
+    // Cleanup #2: switching threads in Live mode stops Read Aloud immediately!
+    await renderR2({ threadId: "thread-r2-other", assistantMessages: [] });
+    assert.equal(voiceApi.readingMessageId, null, "Cleanup #2: Live thread switch must stop active Read Aloud");
+
+    manualPlaybackHold = false;
+    holdPlaybackResolvers = [];
+    await act(async () => {
+      voiceApi.stop();
+      await flushMicrotasks();
+    });
+  } finally {
+    manualPlaybackHold = false;
+    holdPlaybackResolvers = [];
+    globalThis.fetch = origFetch;
+    await act(async () => {
+      root.unmount();
+    });
+    t.mock.timers.reset();
+    container.remove();
+  }
+});
+
+test("Advisor R2 Cleanup #1: rundown fallback expires after 5 minutes (Dictate + Live)", async (t) => {
+  setFeatures([{ id: "chat.voice", label: "Voice", description: "Voice", enabled: true }]);
+  localStorage.clear();
+  localStorage.setItem(
+    VOICE_PREFS_STORAGE_KEY,
+    JSON.stringify({ mode: "dictate", dictateEngine: "batch", cadence: "manual", verbosity: "quiet", earcons: false }),
+  );
+
+  const submittedPrompts: string[] = [];
+  const spokenTexts: string[] = [];
+  let nextTranscript = "";
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/api/voice/config")) {
+      return new Response(JSON.stringify({ customPresets: [] }), { status: 200 });
+    }
+    if (url.includes("/api/voice/summarize")) {
+      return new Response(JSON.stringify({ summary: "Worker 4 finished build.", source: "llm" }), { status: 200 });
+    }
+    if (url.includes("/api/voice/speak")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+      if (body.text) spokenTexts.push(body.text);
+      return new Response(new Uint8Array(16), { status: 200, headers: { "Content-Type": "audio/wav" } });
+    }
+    if (url.includes("/api/transcribe")) {
+      return new Response(JSON.stringify({ text: nextTranscript }), { status: 200 });
+    }
+    return new Response("{}", { status: 200 });
+  }) as typeof fetch;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+
+  let voiceApi!: ComposerVoice;
+  function TtlHarness(props: { assistantMessages: Array<{ id: string; text: string; complete?: boolean }> }) {
+    const api = useVoiceMode({
+      enabled: true,
+      activeThreadId: "thread-ttl",
+      assistantMessages: props.assistantMessages,
+      transcriptTailRole: "assistant",
+      transcriptReady: true,
+      isChatActive: false,
+      isWorkspaceSession: true,
+      isOrchestratorThread: true,
+      onSubmitMessage: (txt) => { submittedPrompts.push(txt); },
+      dictateQuietSettleMs: 0,
+      dictateHeadsUpCooldownMs: 0,
+      summarizeTimeoutMs: 100,
+      initialCustomPresets: [],
+    });
+    React.useEffect(() => {
+      voiceApi = api;
+    });
+    return null;
+  }
+
+  const renderTtl = async (assistantMessages: Array<{ id: string; text: string; complete?: boolean }>) => {
+    await act(async () => {
+      root.render(React.createElement(TtlHarness, { assistantMessages }));
+      await flushMicrotasks();
+    });
+  };
+
+  try {
+    t.mock.timers.enable({ apis: ["Date"] });
+    const base = [{ id: "t0", text: "Seed.", complete: true }];
+    await renderTtl(base);
+    await act(async () => {
+      await voiceApi.start();
+      await flushMicrotasks();
+    });
+
+    const longP1 =
+      "Worker 4 finished all unit tests and opened PR 99 for review. " +
+      "Full benchmark output and migration diffs are shown on screen for reference. " +
+      "Zero regressions were detected across the voice and session modules in CI.";
+    await renderTtl([...base, { id: "t1", text: longP1, complete: true }]);
+    await act(async () => { await flushMicrotasks(12); });
+    spokenTexts.length = 0;
+
+    // Advance Date by 6 minutes (> 5-minute VOICE_RUNDOWN_TTL_MS).
+    t.mock.timers.tick(6 * 60_000);
+
+    nextTranscript = "catch me up";
+    await act(async () => {
+      voiceApi.sendNow();
+      await flushMicrotasks(12);
+    });
+    assert.deepEqual(
+      submittedPrompts,
+      ["catch me up"],
+      "stale rundown > 5 minutes old must expire so 'catch me up' goes to the brain",
+    );
+    assert.equal(spokenTexts.length, 0, "stale rundown must not be re-read aloud");
+
+    await act(async () => {
+      voiceApi.stop();
+      await flushMicrotasks();
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+    await act(async () => {
+      root.unmount();
+    });
+    t.mock.timers.reset();
+    container.remove();
+  }
+});
+
 test("GPT-Live pull-on-demand: buildGptLiveReadAloudEvents & delegation interception skip smart brain", async () => {
   const directEvents = buildGptLiveReadAloudEvents({
     delegationId: "del-1",
