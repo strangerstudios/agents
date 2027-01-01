@@ -544,3 +544,141 @@ test("onReactionAdded: identity-owned DM reaction is ignored by bot handlers, an
   });
   assert.equal(processed.length, 1);
 });
+
+test("route: persistent auth/scope errors (missing_scope, invalid_auth) log warn with code, fail closed, and back off for 60s before retrying", async () => {
+  for (const errorCode of ["missing_scope", "invalid_auth", "token_revoked", "account_inactive"]) {
+    let clock = 1000;
+    let fail = true;
+    const calls = [];
+    const warns = [];
+    const bot = {
+      conversations: {
+        history: async ({ channel }) => {
+          calls.push(`history:${channel}`);
+          if (fail) {
+            throw Object.assign(new Error(`An API error occurred: ${errorCode}`), { data: { ok: false, error: errorCode } });
+          }
+          return { ok: true, messages: [] };
+        },
+      },
+    };
+    const identities = new SlackUserIdentities({
+      identities: [],
+      botClient: bot,
+      createClient: () => fakeClient(),
+      workspace: "test-workspace",
+      logger: { log() {}, warn: (msg) => warns.push(msg), error() {} },
+      now: () => clock,
+    });
+    await identities.start();
+
+    const event = { channel_type: "im", channel: "D_BOT", user: "U_REQ" };
+    assert.equal((await identities.route(event)).kind, "ignore");
+    assert.equal(warns.length, 1);
+    assert.match(warns[0], new RegExp(`actor=bot.*channel=D_BOT.*error=${errorCode}`));
+
+    // Immediate repeats within 60s hit the short fail-closed backoff (no extra Slack API calls or log spam).
+    clock += 30 * 1000;
+    assert.equal((await identities.route(event)).kind, "ignore");
+    assert.equal((await identities.route(event)).kind, "ignore");
+    assert.deepEqual(calls, ["history:D_BOT"]);
+    assert.equal(warns.length, 1);
+
+    // After 60s backoff expires, retries automatically; still throttled on warn within 5 min if still failing.
+    clock += 31 * 1000;
+    assert.equal((await identities.route(event)).kind, "ignore");
+    assert.deepEqual(calls, ["history:D_BOT", "history:D_BOT"]);
+    assert.equal(warns.length, 1);
+
+    // After 5 min log throttle window + 60s backoff, warn logs again.
+    clock += 6 * 60 * 1000;
+    assert.equal((await identities.route(event)).kind, "ignore");
+    assert.deepEqual(calls, ["history:D_BOT", "history:D_BOT", "history:D_BOT"]);
+    assert.equal(warns.length, 2);
+
+    // Once token/scope is fixed and backoff expires, succeeds and caches.
+    fail = false;
+    clock += 61 * 1000;
+    assert.deepEqual(await identities.route(event), { kind: "bot" });
+    assert.deepEqual(await identities.route(event), { kind: "bot" });
+    assert.deepEqual(calls, ["history:D_BOT", "history:D_BOT", "history:D_BOT", "history:D_BOT"]);
+  }
+});
+
+test("route: concurrent burst of 3 messages for the same uncached DM channel coalesces to 1 conversations.history call", async () => {
+  // Member case: 3 concurrent messages to D_BOT share 1 in-flight API call and all resolve to bot.
+  {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const calls = [];
+    const bot = {
+      conversations: {
+        history: async ({ channel }) => {
+          calls.push(`history:${channel}`);
+          await gate;
+          return { ok: true, messages: [] };
+        },
+      },
+    };
+    const identities = new SlackUserIdentities({ identities: [], botClient: bot, createClient: () => fakeClient(), logger: quiet });
+    await identities.start();
+
+    const p1 = identities.route({ channel_type: "im", channel: "D_BURST_BOT", user: "U_REQ", ts: "1.0" });
+    const p2 = identities.route({ channel_type: "im", channel: "D_BURST_BOT", user: "U_REQ", ts: "1.1" });
+    const p3 = identities.route({ channel_type: "im", channel: "D_BURST_BOT", user: "U_REQ", ts: "1.2" });
+    release();
+    const results = await Promise.all([p1, p2, p3]);
+    assert.deepEqual(results, [{ kind: "bot" }, { kind: "bot" }, { kind: "bot" }]);
+    assert.deepEqual(calls, ["history:D_BURST_BOT"]);
+    assert.equal(identities.inflight.size, 0);
+  }
+
+  // Non-member case: 3 concurrent messages to D_OTHER share 1 in-flight API call and all resolve to ignore.
+  {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const calls = [];
+    const bot = {
+      conversations: {
+        history: async ({ channel }) => {
+          calls.push(`history:${channel}`);
+          await gate;
+          throw Object.assign(new Error("An API error occurred: channel_not_found"), { data: { ok: false, error: "channel_not_found" } });
+        },
+      },
+    };
+    const identities = new SlackUserIdentities({ identities: [], botClient: bot, createClient: () => fakeClient(), logger: quiet });
+    await identities.start();
+
+    const p1 = identities.route({ channel_type: "im", channel: "D_BURST_OTHER", user: "U_REQ", ts: "2.0" });
+    const p2 = identities.route({ channel_type: "im", channel: "D_BURST_OTHER", user: "U_REQ", ts: "2.1" });
+    const p3 = identities.route({ channel_type: "im", channel: "D_BURST_OTHER", user: "U_REQ", ts: "2.2" });
+    release();
+    const results = await Promise.all([p1, p2, p3]);
+    assert.deepEqual(results.map((r) => r.kind), ["ignore", "ignore", "ignore"]);
+    assert.deepEqual(calls, ["history:D_BURST_OTHER"]);
+    assert.equal(identities.inflight.size, 0);
+  }
+});
+
+test("SlackWorkspaceClient constructor wires custom logger into pre-start userIdentities", async () => {
+  const warns = [];
+  const ws = new SlackWorkspaceClient({
+    deployment: {},
+    workspace: "test-workspace",
+    botToken: "xoxb-test",
+    appToken: "xapp-test",
+    logger: { log() {}, warn: (msg) => warns.push(msg), error() {} },
+  });
+  ws.processMessage = async () => { throw new Error("must not process failed membership check"); };
+  const failingClient = {
+    conversations: {
+      history: async () => {
+        throw Object.assign(new Error("missing_scope"), { data: { ok: false, error: "missing_scope" } });
+      },
+    },
+  };
+  await ws.onMessage({ event: { channel_type: "im", channel: "D_PRE_START", user: "U_REQ", ts: "1.0", text: "hi" }, client: failingClient, say: async () => {} });
+  assert.equal(warns.length, 1);
+  assert.match(warns[0], /error=missing_scope/);
+});

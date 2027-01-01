@@ -181,6 +181,9 @@ export class SlackWorkspaceClient {
     this.workspace = workspace;
     this.botToken = botToken;
     this.appToken = appToken;
+    this.sharedSettings = sharedSettings;
+    this.sessionBridge = sessionBridge;
+    this.logger = logger;
     this.userIdentityConfig = userIdentities;
     this.userIdentities = new SlackUserIdentities({
       identities: this.userIdentityConfig,
@@ -190,9 +193,6 @@ export class SlackWorkspaceClient {
       workspace: this.workspace,
       logger: this.logger,
     });
-    this.sharedSettings = sharedSettings;
-    this.sessionBridge = sessionBridge;
-    this.logger = logger;
     this.app = null;
     this.botUserId = null;
     this.botId = null;
@@ -498,8 +498,11 @@ export class SlackWorkspaceClient {
       return this.userIdentities.route(event, { botClient: client });
     }
     if (!isSlackDmEvent(event)) return { kind: "bot" };
-    const status = await checkChannelMembership(client, event?.channel);
+    const { status, code } = await checkChannelMembership(client, event?.channel);
     if (status === "member") return { kind: "bot" };
+    if (status === "error") {
+      this.logger.warn?.(`[slack-identities] ws=${this.workspace} DM membership check failed actor=bot channel=${event?.channel || "-"} error=${code} (failing closed)`);
+    }
     return {
       kind: "ignore",
       reason: status === "error" ? "DM membership check failed" : "DM of neither the bot nor a user identity",
@@ -515,7 +518,11 @@ export class SlackWorkspaceClient {
       const route = await this.userIdentities.route({ channel, channel_type: "im" }, { botClient: client });
       return route?.kind === "bot";
     }
-    return (await checkChannelMembership(client, channel)) === "member";
+    const { status, code } = await checkChannelMembership(client, channel);
+    if (status === "error") {
+      this.logger.warn?.(`[slack-identities] ws=${this.workspace} DM membership check failed actor=bot channel=${channel} error=${code} (failing closed)`);
+    }
+    return status === "member";
   }
 
   // A DM to a delegated user identity, or a channel message that mentions it,
