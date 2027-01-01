@@ -246,8 +246,8 @@ test("workers API items carry effort plus the ledger task's taskId/attempt/spent
   const { items } = (await res.json()) as { items: Array<Record<string, unknown>> };
   assert.equal(items.length, 1);
   assert.deepEqual(Object.keys(items[0]).sort(), [
-    "archived", "attempt", "effort", "harness", "linkedAt", "model", "orchestratorThreadId", "pendingArchive", "pendingDecisions",
-    "preview", "roleLabel", "sessionOpen", "spentUsd", "status", "subWorkers", "taskId", "title", "updatedAt", "workerThreadId",
+    "archived", "attempt", "effort", "expectedMinutes", "harness", "linkedAt", "model", "orchestratorThreadId", "pendingArchive", "pendingDecisions",
+    "preview", "roleLabel", "sessionOpen", "spentUsd", "status", "statusSince", "subWorkers", "taskId", "title", "updatedAt", "workerThreadId",
   ]);
   assert.deepEqual([items[0].model, items[0].effort, items[0].taskId, items[0].attempt, items[0].spentUsd], ["claude-opus-x", "medium", null, null, null]);
 

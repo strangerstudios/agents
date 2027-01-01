@@ -28,7 +28,7 @@ export const ARTIFACT_KINDS = ["file", "pr", "commit", "branch", "artifact", "no
 export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
 
 /** Event kinds this PR writes; PR 4 adds retry / budget / advisor. */
-export type TaskEventKind = "created" | "status" | "escalate" | "pin" | "worker" | "carry" | "note";
+export type TaskEventKind = "created" | "status" | "escalate" | "pin" | "worker" | "carry" | "note" | "project" | "suggest";
 
 export type OrchestratorTask = {
   id: string;
@@ -48,6 +48,10 @@ export type OrchestratorTask = {
   infraRetries: number;
   budgetCapUsd: number | null;
   spentUsd: number;
+  /** Board grouping (e.g. "Agents app", "Website"); a child task without one shows under its parent's. */
+  project: string | null;
+  /** A "Suggested next" item the orchestrator proposed; it stays queued and off the To do column until accepted. */
+  suggested: boolean;
   createdAt: string;
   updatedAt: string;
 };
@@ -104,6 +108,8 @@ type TaskRow = {
   infra_retries: number;
   budget_cap_usd: number | null;
   spent_usd: number;
+  project: string | null;
+  suggested: number;
   created_at: string;
   updated_at: string;
 };
@@ -127,6 +133,8 @@ function toTask(r: TaskRow): OrchestratorTask {
     infraRetries: r.infra_retries,
     budgetCapUsd: r.budget_cap_usd,
     spentUsd: r.spent_usd,
+    project: r.project,
+    suggested: r.suggested === 1,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -187,6 +195,9 @@ export type CreateTaskInput = {
   pinned?: boolean;
   budgetCapUsd?: number | null;
   note?: string | null;
+  project?: string | null;
+  /** A "Suggested next" item: queued, and model/effort may wait until a worker takes it. */
+  suggested?: boolean;
 };
 
 export type TaskError = { ok: false; code: string; status: number; message: string };
@@ -206,7 +217,13 @@ type CreatedPayload = {
   effort: TaskEffort;
   pinned: boolean;
   budgetCapUsd: number | null;
+  /** Absent in events written before the session board. */
+  project?: string | null;
+  suggested?: boolean;
 };
+
+/** Model recorded on a suggestion that has no pin yet; the worker that takes it fills in its own. */
+export const UNASSIGNED_MODEL = "";
 
 /**
  * Create a task (projection row + `created` event, one transaction). Depth follows the parent
@@ -215,9 +232,13 @@ type CreatedPayload = {
 export function createTask(input: CreateTaskInput): { ok: true; task: OrchestratorTask } | TaskError {
   const title = clip(input.title, 120);
   if (!title) return fail("title_required", 400, "title is required");
-  const model = clip(input.model, 120);
-  if (!model) return fail("model_required", 400, "model is required");
-  if (!isTaskEffort(input.effort)) return fail("effort_required", 400, `effort must be one of ${TASK_EFFORTS.join(", ")}`);
+  const suggested = input.suggested === true;
+  if (suggested && input.status && input.status !== "queued") return fail("invalid_status", 400, "a suggestion is queued until it is accepted");
+  // A suggestion is only an idea: its pin waits for the worker that takes it (attach fills it in).
+  const model = clip(input.model, 120) ?? (suggested ? UNASSIGNED_MODEL : null);
+  if (model === null) return fail("model_required", 400, "model is required");
+  const effort: TaskEffort | null = isTaskEffort(input.effort) ? input.effort : suggested && !input.effort ? "medium" : null;
+  if (!effort) return fail("effort_required", 400, `effort must be one of ${TASK_EFFORTS.join(", ")}`);
   const thread = getThread(input.orchestratorThreadId);
   if (!thread) return fail("not_found", 404, "Thread not found");
 
@@ -235,6 +256,7 @@ export function createTask(input: CreateTaskInput): { ok: true; task: Orchestrat
   const workerThreadId = input.workerThreadId || null;
   if (workerThreadId && getThread(workerThreadId)?.user_id !== thread.user_id) return fail("worker_not_found", 400, "workerThreadId is not a chat you own");
   const budgetCapUsd = typeof input.budgetCapUsd === "number" && Number.isFinite(input.budgetCapUsd) && input.budgetCapUsd >= 0 ? input.budgetCapUsd : null;
+  const project = clip(input.project, 60);
 
   const payload: CreatedPayload = {
     orchestratorThreadId: input.orchestratorThreadId,
@@ -246,9 +268,11 @@ export function createTask(input: CreateTaskInput): { ok: true; task: Orchestrat
     ownerAgent: clip(input.ownerAgent, 120),
     workerThreadId,
     model,
-    effort: input.effort,
+    effort,
     pinned: !!input.pinned,
     budgetCapUsd,
+    project,
+    suggested,
   };
   const id = `otk_${createId(12)}`;
   const at = nowStamp();
@@ -256,10 +280,10 @@ export function createTask(input: CreateTaskInput): { ok: true; task: Orchestrat
   db.transaction(() => {
     db.prepare(`
       INSERT INTO orchestrator_tasks (id, orchestrator_thread_id, parent_id, title, depth, seat, status, owner_agent,
-        worker_thread_id, model, effort, pinned, budget_cap_usd, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        worker_thread_id, model, effort, pinned, budget_cap_usd, project, suggested, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, payload.orchestratorThreadId, payload.parentId, payload.title, payload.depth, payload.seat, payload.status, payload.ownerAgent,
-      payload.workerThreadId, payload.model, payload.effort, payload.pinned ? 1 : 0, payload.budgetCapUsd, at, at);
+      payload.workerThreadId, payload.model, payload.effort, payload.pinned ? 1 : 0, payload.budgetCapUsd, payload.project, payload.suggested ? 1 : 0, at, at);
     appendEvent(id, "created", null, JSON.stringify(payload), clip(input.note, 300), at);
   })();
   publishInboxChange(input.orchestratorThreadId);
@@ -273,6 +297,10 @@ export type TaskChange = {
   pinned?: boolean;
   workerThreadId?: string | null;
   orchestratorThreadId?: string;
+  /** Board grouping; null or "" clears it. */
+  project?: string | null;
+  /** false accepts a suggestion onto the board's To do column. */
+  suggested?: boolean;
   note?: string | null;
 };
 
@@ -327,6 +355,17 @@ export function applyTaskChange(
       sets.push("worker_thread_id = ?"); args.push(change.workerThreadId || null);
       events.push(["worker", cur.worker_thread_id, change.workerThreadId || null]);
     }
+    if (change.project !== undefined) {
+      const project = clip(change.project, 60);
+      if (project !== cur.project) {
+        sets.push("project = ?"); args.push(project);
+        events.push(["project", cur.project, project]);
+      }
+    }
+    if (change.suggested !== undefined && (change.suggested ? 1 : 0) !== cur.suggested) {
+      sets.push("suggested = ?"); args.push(change.suggested ? 1 : 0);
+      events.push(["suggest", String(cur.suggested), change.suggested ? "1" : "0"]);
+    }
     if (change.orchestratorThreadId !== undefined && change.orchestratorThreadId !== cur.orchestrator_thread_id) {
       sets.push("orchestrator_thread_id = ?"); args.push(change.orchestratorThreadId);
       events.push(["carry", cur.orchestrator_thread_id, change.orchestratorThreadId]);
@@ -376,6 +415,8 @@ export function replayTaskEvents(taskId: string, events: TaskEvent[]): Orchestra
     infraRetries: 0,
     budgetCapUsd: p.budgetCapUsd,
     spentUsd: 0,
+    project: p.project ?? null,
+    suggested: p.suggested ?? false,
     createdAt: first.createdAt,
     updatedAt: first.createdAt,
   };
@@ -391,6 +432,8 @@ export function replayTaskEvents(taskId: string, events: TaskEvent[]): Orchestra
       case "pin": t.pinned = e.toValue === "1"; break;
       case "worker": t.workerThreadId = e.toValue; break;
       case "carry": t.orchestratorThreadId = e.toValue ?? t.orchestratorThreadId; break;
+      case "project": t.project = e.toValue; break;
+      case "suggest": t.suggested = e.toValue === "1"; break;
     }
     t.updatedAt = e.createdAt;
   }
@@ -468,8 +511,13 @@ export function attachWorkerToTask(
   orchestratorThreadIds: string[],
   workerThreadId: string,
   userId: number,
+  pin?: { model?: string | null; effort?: string | null },
 ): { ok: true; task: OrchestratorTask; changed: boolean } | TaskError {
-  return applyTaskChange(taskId, { workerThreadId, status: "running", note: "session started" }, {
+  // A suggestion taken straight from the board has no pin yet: it gets the worker's. A pinned task keeps its own.
+  const unassigned = getTask(taskId)?.model === UNASSIGNED_MODEL;
+  const model = unassigned ? clip(pin?.model, 120) ?? undefined : undefined;
+  const effort = unassigned && model && isTaskEffort(pin?.effort) ? pin.effort : undefined;
+  return applyTaskChange(taskId, { workerThreadId, status: "running", suggested: false, model, effort, note: "session started" }, {
     guard: (task) => attachRefusalFor(task, orchestratorThreadIds, workerThreadId, userId),
   });
 }

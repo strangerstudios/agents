@@ -187,6 +187,27 @@ test("chat replies: a 'Re: Decision #N' message moves the card out of pending un
   assert.equal(resolved.awaitingOrchestrator, false);
 });
 
+test("API: the orchestrator's own key closes a card answered in chat with via:chat; scoped keys still can't", async () => {
+  const { decision } = store.createOrUpsertDecision({ threadId: "t-act", userId: 1, title: "Ship the board?", problem: "x", options: [{ label: "Ship" }, { label: "Hold" }] });
+  store.noteDecisionChatReply("t-act", 1, `Re: Decision #${decision.seq} (Ship the board?) — ship it`);
+  const resolve = (k: string, body: Record<string, unknown>) => resolveRoute.POST(
+    new Request(`http://example.com/api/orchestrator/decisions/${decision.id}/resolve`, { method: "POST", headers: { Authorization: `Bearer ${k}`, "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+    { params: Promise.resolve({ id: decision.id }) },
+  );
+  // A phone's scoped key claiming via:chat is still a card tap.
+  const phone = generateApiKey(1, "phone", ["inbox:read", "inbox:write"]).rawKey;
+  const refused = await resolve(phone, { chosenIndex: 0, via: "chat", notifyThread: false });
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).error, "answered_in_chat");
+  // The briefing's call, from the agent's unscoped key: closed, and the agent isn't prompted back.
+  const res = await resolve(key, { chosenIndex: 0, via: "chat", notifyThread: false });
+  assert.equal(res.status, 200, JSON.stringify(await res.clone().json()));
+  const d = store.getDecision(decision.id)!;
+  assert.equal(d.status, "resolved_in_chat");
+  assert.equal(d.chosenLabel, "Ship");
+  assert.equal(d.awaitingOrchestrator, false);
+});
+
 test("chat replies: an action card answered in chat can be closed with Done by the orchestrator", () => {
   const { decision } = store.createOrUpsertDecision(actionInput("Rotate the key"));
   store.noteDecisionChatReply("t-act", 1, `Re: Decision #${decision.seq} (Rotate the key) — done, rotated`);

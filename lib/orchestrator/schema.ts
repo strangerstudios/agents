@@ -52,6 +52,7 @@ export function ensureOrchestratorSchema(db: Database.Database): void {
       user_id INTEGER NOT NULL,
       role_label TEXT,
       pending_archive_after_done INTEGER NOT NULL DEFAULT 0,
+      expected_minutes INTEGER,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
       PRIMARY KEY (orchestrator_thread_id, worker_thread_id)
     );
@@ -63,7 +64,7 @@ export function ensureOrchestratorSchema(db: Database.Database): void {
       orchestrator_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
       worker_thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
       user_id INTEGER NOT NULL,
-      event_type TEXT NOT NULL CHECK (event_type IN ('worker_done', 'worker_blocked', 'worker_gone')),
+      event_type TEXT NOT NULL CHECK (event_type IN ('worker_done', 'worker_blocked', 'worker_gone', 'worker_stalled')),
       summary TEXT NOT NULL,
       source_key TEXT NOT NULL UNIQUE,
       created_at INTEGER NOT NULL,
@@ -128,10 +129,24 @@ export function ensureOrchestratorSchema(db: Database.Database): void {
       PRIMARY KEY (thread_id, message_id)
     );
   `);
+  widenEventTypes(db);
   const workerCols = db.prepare("PRAGMA table_info(orchestrator_workers)").all() as Array<{ name: string }>;
   if (workerCols.length > 0 && !workerCols.some((c) => c.name === "pending_archive_after_done")) {
     db.exec("ALTER TABLE orchestrator_workers ADD COLUMN pending_archive_after_done INTEGER NOT NULL DEFAULT 0");
   }
+  // How long the orchestrator expects the worker's run to take (minutes); the heartbeat flags it past that.
+  if (workerCols.length > 0 && !workerCols.some((c) => c.name === "expected_minutes")) {
+    db.exec("ALTER TABLE orchestrator_workers ADD COLUMN expected_minutes INTEGER");
+  }
+  // Per-orchestrator heartbeat: minutes between check-ins while workers run (NULL: default, 0: off).
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS orchestrator_settings (
+      thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+      heartbeat_minutes INTEGER,
+      last_heartbeat_at INTEGER,
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now'))
+    );
+  `);
   const nudgeCols = db.prepare("PRAGMA table_info(orchestrator_ask_nudges)").all() as Array<{ name: string }>;
   if (nudgeCols.length > 0 && !nudgeCols.some((c) => c.name === "dismiss_reason")) {
     db.exec("ALTER TABLE orchestrator_ask_nudges ADD COLUMN dismiss_reason TEXT");
@@ -214,6 +229,8 @@ function ensureTaskLedgerSchema(db: Database.Database): void {
       infra_retries INTEGER NOT NULL DEFAULT 0,
       budget_cap_usd REAL,
       spent_usd REAL NOT NULL DEFAULT 0,
+      project TEXT,
+      suggested INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
       updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now'))
     );
@@ -253,4 +270,41 @@ function ensureTaskLedgerSchema(db: Database.Database): void {
       BEFORE UPDATE OF id, orchestrator_thread_id, path, kind, created_at ON orchestrator_artifacts
       BEGIN SELECT RAISE(ABORT, 'orchestrator_artifacts is append-only'); END;
   `);
+  // Session board: tasks group by project, and the orchestrator's "Suggested next" items are queued tasks with suggested = 1.
+  const taskCols = new Set((db.prepare("PRAGMA table_info(orchestrator_tasks)").all() as Array<{ name: string }>).map((c) => c.name));
+  if (!taskCols.has("project")) db.exec("ALTER TABLE orchestrator_tasks ADD COLUMN project TEXT");
+  if (!taskCols.has("suggested")) db.exec("ALTER TABLE orchestrator_tasks ADD COLUMN suggested INTEGER NOT NULL DEFAULT 0");
+}
+
+/**
+ * worker_stalled (a worker that never got its first prompt) joined the event types. SQLite can't
+ * change a CHECK, so an older orchestrator_events is rebuilt once; nothing references the table.
+ */
+function widenEventTypes(db: Database.Database): void {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'orchestrator_events'").get() as { sql: string } | undefined;
+  if (!row || row.sql.includes("worker_stalled")) return;
+  const cols = "id, orchestrator_thread_id, worker_thread_id, user_id, event_type, summary, source_key, created_at, delivered_at, expires_at, attempts, next_attempt_at, outcome";
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE orchestrator_events_new (
+        id TEXT PRIMARY KEY,
+        orchestrator_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        worker_thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL,
+        event_type TEXT NOT NULL CHECK (event_type IN ('worker_done', 'worker_blocked', 'worker_gone', 'worker_stalled')),
+        summary TEXT NOT NULL,
+        source_key TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        delivered_at INTEGER,
+        expires_at INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at INTEGER NOT NULL DEFAULT 0,
+        outcome TEXT
+      );
+      INSERT INTO orchestrator_events_new (${cols}) SELECT ${cols} FROM orchestrator_events;
+      DROP TABLE orchestrator_events;
+      ALTER TABLE orchestrator_events_new RENAME TO orchestrator_events;
+      CREATE INDEX IF NOT EXISTS idx_orch_events_pending ON orchestrator_events(orchestrator_thread_id, delivered_at);
+    `);
+  })();
 }

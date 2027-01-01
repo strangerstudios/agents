@@ -317,6 +317,26 @@ export async function deliverOrchestratorWake(
 
 const timers = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> }>();
 
+/**
+ * Run another app message to the orchestrator (the heartbeat) in the same one-at-a-time slot as
+ * the wakes. Returns null without running when a wake is sending or scheduled for this thread.
+ */
+export async function withWakeSlot<T>(orchestratorThreadId: string, fn: () => Promise<T>): Promise<T | null> {
+  if (inFlight.has(orchestratorThreadId) || timers.has(orchestratorThreadId)) return null;
+  inFlight.add(orchestratorThreadId);
+  try {
+    return await fn();
+  } finally {
+    inFlight.delete(orchestratorThreadId);
+  }
+}
+
+/** When the last worker-update wake went out to this orchestrator (ms), or null. */
+export function lastWakeSentAt(orchestratorThreadId: string): number | null {
+  const row = getDb().prepare("SELECT MAX(delivered_at) AS at FROM orchestrator_events WHERE orchestrator_thread_id = ? AND outcome = 'sent'").get(orchestratorThreadId) as { at: number | null };
+  return row.at ?? null;
+}
+
 /** One pending wake per orchestrator: an earlier request replaces a later one, a later one coalesces into it. */
 export function scheduleOrchestratorWake(orchestratorThreadId: string, delayMs: number): void {
   const at = Date.now() + delayMs;

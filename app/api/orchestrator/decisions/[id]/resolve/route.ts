@@ -7,6 +7,8 @@ import { decisionOffResponse, decisionsOffResponse } from "@/lib/orchestrator/en
  * Returns 202 when delivery into a live orchestrator session runs detached,
  * 200 when recorded inline, 409 on double-tap/replay, and 410 if expired.
  * `outcome: "handoff"` closes an action card as the user's to finish (400 on a choice card).
+ * `via: "chat"` (unscoped API key only) is the agent closing a card it settled in chat, including
+ * one waiting on it after a "Re: Decision #N" reply; it never prompts the agent back.
  */
 export async function POST(
   request: Request,
@@ -24,8 +26,11 @@ export async function POST(
   try { body = await request.json(); } catch { /* empty body picks recommended option */ }
 
   const rawVia = typeof body.via === "string" ? body.via : "card";
-  // "chat" is the orchestrator closing a card from its own reply (fence sync), never a client.
-  const via = rawVia === "swipe" || rawVia === "api" || rawVia === "voice" ? rawVia : "card";
+  // "chat" is the orchestrator closing a card it settled in chat (its briefing says to POST via:"chat").
+  // Only an unscoped API key, the agent's own, may claim it: phone and inbox clients hold scoped keys
+  // and the web app uses cookies, so they still get answered_in_chat for a card the agent owns now.
+  const agentKey = session.authMethod === "api-key" && !session.scopes?.length;
+  const via = rawVia === "chat" && agentKey ? "chat" : rawVia === "swipe" || rawVia === "api" || rawVia === "voice" ? rawVia : "card";
 
   const result = resolveDecisionAtomic({
     id,

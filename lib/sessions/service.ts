@@ -351,7 +351,7 @@ export async function startSession(opts: {
      ON CONFLICT(thread_id) DO UPDATE SET pane_id = '', tab_id = NULL, herdr_workspace_id = NULL, terminal_id = NULL,
        harness = excluded.harness, model = NULL, effort = NULL, cwd = excluded.cwd, workspace_id = NULL, agent_id = NULL, herdr_server = excluded.herdr_server,
        client_id = excluded.client_id, created_at = strftime('%Y-%m-%d %H:%M:%f', 'now'), closed_at = NULL,
-       pending_prompt = NULL, transcript_source = NULL, transcript_path = NULL, last_status = NULL, native_session_id = NULL
+       pending_prompt = NULL, transcript_source = NULL, transcript_path = NULL, last_status = NULL, status_since = NULL, native_session_id = NULL
      WHERE agent_sessions.closed_at IS NOT NULL
         OR (agent_sessions.pane_id = '' AND agent_sessions.created_at < strftime('%Y-%m-%d %H:%M:%f', 'now', '-5 minutes'))`,
   ).run(opts.threadId, opts.harness, cwd, clientId, server);
@@ -446,6 +446,12 @@ export async function startSession(opts: {
   // Not sent yet (startup dialog, or the send failed): hold it until the harness is idle.
   const queued = !!firstPrompt?.trim() && (!created.ready || !!created.prompt_error);
   if (queued) getDb().prepare("UPDATE agent_sessions SET pending_prompt = ? WHERE thread_id = ?").run(firstPrompt, opts.threadId);
+  // A managed worker that never gets its first prompt sits idle and wakes no one: check it landed, resend once, then tell its orchestrator.
+  // Dynamic: first-prompt.ts imports this module.
+  if (isWorker && firstPrompt?.trim()) {
+    const text = firstPrompt;
+    void import("@/lib/sessions/first-prompt").then((m) => m.watchFirstPrompt(opts.threadId, text)).catch((err) => console.error("[sessions] first-prompt watch failed:", err));
+  }
   publishInboxChange(opts.threadId);
   return { ...getSession(opts.threadId)!, ready: !!created.ready, queued };
 }

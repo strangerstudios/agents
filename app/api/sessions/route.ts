@@ -14,6 +14,7 @@ import { isWorkerOf, linkWorker, unlinkWorker, workerLinkRefusal } from "@/lib/o
 import { orchestratorEnabled } from "@/lib/orchestrator/enabled";
 import { orchestratorRole, parentOrchestratorOf, topOrchestratorOf } from "@/lib/orchestrator/links";
 import { attachWorkerToTask, taskAttachRefusal } from "@/lib/orchestrator/tasks";
+import { parseExpectedMinutes, setWorkerExpectedMinutes } from "@/lib/orchestrator/heartbeat";
 import { managedWorkerPinRefusal } from "@/lib/orchestrator/pinning";
 
 /** Start a harness session for a chat the caller owns, in a workspace they may run sessions in. */
@@ -58,6 +59,9 @@ export async function POST(request: Request) {
     const refused = taskAttachRefusal(taskId, taskTrees, threadId, guard.userId);
     if (refused) return Response.json({ error: refused.message, code: refused.code }, { status: refused.status });
   }
+  // How long the orchestrator expects this run to take; its heartbeat flags the worker past it.
+  const expectedMinutes = orchestratorThreadId && body.expectedMinutes !== undefined ? parseExpectedMinutes(body.expectedMinutes) : null;
+  if (expectedMinutes === undefined) return Response.json({ error: "expectedMinutes must be a number of minutes (1 to 10080) or null", code: "invalid_expected_minutes" }, { status: 400 });
   // Members don't pick a harness, model or effort: the workspace's defaults apply. A managed worker
   // under the member's own real orchestrator keeps its pinned run (see callerPicksRun).
   const pickOk = callerPicksRun(threadId, orchestratorThreadId, guard);
@@ -94,13 +98,14 @@ export async function POST(request: Request) {
     let taskAttach: { ok: true } | { ok: false; code: string; error: string } | null = null;
     if (taskId) {
       try {
-        const attached = attachWorkerToTask(taskId, taskTrees, threadId, guard.userId);
+        const attached = attachWorkerToTask(taskId, taskTrees, threadId, guard.userId, { model: pickOk ? str("model") : null, effort: pickOk ? str("effort") : null });
         taskAttach = attached.ok ? { ok: true } : { ok: false, code: attached.code, error: attached.message };
       } catch (err) {
         taskAttach = { ok: false, code: "task_attach_failed", error: err instanceof Error ? err.message : String(err) };
       }
       if (!taskAttach.ok) console.error(`[sessions] ${threadId} started but task ${taskId} was not attached: ${taskAttach.code}`);
     }
+    if (orchestratorThreadId && body.expectedMinutes !== undefined) setWorkerExpectedMinutes(orchestratorThreadId, threadId, expectedMinutes);
     // Only a top orchestrator auto-pins; its managed workers never do.
     if (orchestratorRole(threadId, workspace)?.kind === "orchestrator") {
       try { setInboxMark(guard.userId, threadId, "pin"); } catch { /* best effort */ }

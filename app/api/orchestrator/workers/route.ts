@@ -3,6 +3,7 @@ import { linkWorker, listManagedWorkers, unlinkWorker } from "@/lib/orchestrator
 import { continuedThreadId } from "@/lib/orchestrator/rollover";
 import { requireThreadAccess } from "@/lib/thread-auth";
 import { orchestratorOffResponse } from "@/lib/orchestrator/enabled";
+import { parseExpectedMinutes, setWorkerExpectedMinutes } from "@/lib/orchestrator/heartbeat";
 
 /** List managed worker chats linked to an orchestrator thread. */
 export async function GET(request: Request) {
@@ -54,4 +55,24 @@ export async function DELETE(request: Request) {
 
   unlinkWorker(threadId, workerThreadId, auth.userId);
   return Response.json({ ok: true });
+}
+
+/** Change a link: { threadId, workerThreadId, expectedMinutes } (minutes the run should take, or null to clear). */
+export async function PATCH(request: Request) {
+  const off = orchestratorOffResponse();
+  if (off) return off;
+  let body: Record<string, unknown>;
+  try { body = await request.json(); } catch { return Response.json({ error: "Invalid JSON" }, { status: 400 }); }
+  const threadId = continuedThreadId(typeof body.threadId === "string" ? body.threadId.trim() : "");
+  const workerThreadId = continuedThreadId(typeof body.workerThreadId === "string" ? body.workerThreadId.trim() : "");
+  if (!threadId || !workerThreadId) return Response.json({ error: "threadId and workerThreadId are required" }, { status: 400 });
+  const expected = parseExpectedMinutes(body.expectedMinutes);
+  if (expected === undefined) return Response.json({ error: "expectedMinutes must be a number of minutes (1 to 10080) or null", code: "invalid_expected_minutes" }, { status: 400 });
+
+  const auth = await requireThreadAccess(threadId, false, request);
+  if (!auth.ok) return auth.response;
+  if (!auth.isOwner) return Response.json({ error: "Only the thread owner can change workers" }, { status: 403 });
+
+  if (!setWorkerExpectedMinutes(threadId, workerThreadId, expected)) return Response.json({ error: "Not a worker of this thread" }, { status: 404 });
+  return Response.json({ ok: true, worker: listManagedWorkers(threadId, auth.userId).find((w) => w.workerThreadId === workerThreadId) ?? null });
 }

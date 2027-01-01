@@ -17,6 +17,7 @@ import { completePendingWorkerArchive, syncDecisionsFromText } from "@/lib/orche
 import { noteOrchestratorTurn } from "@/lib/orchestrator/nudges";
 import { isDismissalOnly } from "@/lib/orchestrator/unfiled-ask";
 import { DONE_DEBOUNCE_MS, hasPendingOrchestratorEvents, noteWorkerEdge, orchestratorWakeHeartbeat, scheduleOrchestratorWake } from "@/lib/orchestrator/events";
+import { orchestratorHeartbeatTick } from "@/lib/orchestrator/heartbeat";
 import { wrapUpReply } from "./wrap-up";
 import { decisionModeOf, decisionsEnabled, orchestratorEnabled, threadTakesDecisionFences } from "@/lib/orchestrator/enabled";
 import { backfillPostCompactionContext, noteCompactionItems } from "@/lib/orchestrator/compaction-watch";
@@ -227,6 +228,7 @@ async function poll(): Promise<void> {
   if (unknown.length) console.warn(`[sessions] open sessions on herdr servers not in config/sessions.json: ${unknown.join(", ")}`);
   await Promise.all(jobs);
   if (decisionsOn) try { await orchestratorWakeHeartbeat(); } catch (err) { console.error("[orchestrator] wake heartbeat failed:", err); }
+  if (orchestratorOn) try { await orchestratorHeartbeatTick(); } catch (err) { console.error("[orchestrator] heartbeat tick failed:", err); }
 }
 
 // One listing per herdr server; pane ids repeat across servers, so panes are matched by (server, pane id).
@@ -268,7 +270,7 @@ async function pollServer(server: string | null, rows: AgentSession[]): Promise<
       if (!s.transcript_path) void rememberSessionFile(s);
       let finished = false;
       if (next.status !== s.last_status) {
-        db.prepare("UPDATE agent_sessions SET last_status = ? WHERE thread_id = ?").run(next.status, s.thread_id);
+        db.prepare("UPDATE agent_sessions SET last_status = ?, status_since = strftime('%Y-%m-%d %H:%M:%f', 'now') WHERE thread_id = ?").run(next.status, s.thread_id);
         finished = isFinishedTurn(s.last_status, next.status);
         if (finished) {
           const reply = await recordReply(s);
