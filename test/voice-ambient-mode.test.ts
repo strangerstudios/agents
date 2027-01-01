@@ -755,7 +755,7 @@ test("Live idle timer bug fix (Ambient OFF): speech_started, junk, and filler NE
     assert.equal(latestVoice.liveConnected, false, "noise/junk/filler must never keep Live call alive");
     assert.equal(latestVoice.liveSuspended, true);
     assert.ok(deleteCalls >= 1);
-    assert.match(latestVoice.caption, /Live voice paused after .* idle — tap to reconnect\./);
+    assert.match(latestVoice.caption, /Idle for .* — tap Reconnect to resume/);
 
     // Reconnect and verify a REAL accepted turn DOES reset the idle timer and keeps Live alive!
     await act(async () => { await latestVoice.reconnectLive(); });
@@ -1176,8 +1176,9 @@ test("Ambient precedence (muted, manual, pausedAway), custom wake word on short 
     await act(async () => { await latestVoice.start(); });
     await flushTicks(4);
 
-    // Dock renders calm Standby pill + Wake button
-    assert.ok(container.textContent?.includes('Standing by — say "Flint"'));
+    // Dock renders calm Standby headline + wake hint + Wake button
+    assert.ok(container.textContent?.includes("Standing by"));
+    assert.ok(container.textContent?.includes('Say "Flint" or tap Wake'));
     const wakeBtn = container.querySelector('button[aria-label="Wake Flint"]') as HTMLButtonElement | null;
     assert.ok(wakeBtn, "Dock must show compact Wake button in Ambient Standby");
 
@@ -1263,7 +1264,8 @@ test("Ambient precedence (muted, manual, pausedAway), custom wake word on short 
     assert.equal(latestVoice.ambientSupported, true);
     assert.equal(latestVoice.ambientWakePhrase, "Hey Buddy");
     assert.equal(latestVoice.ambientStandby, true);
-    assert.ok(container.textContent?.includes('Standing by — say "Hey Buddy"'));
+    assert.ok(container.textContent?.includes("Standing by"));
+    assert.ok(container.textContent?.includes('Say "Hey Buddy" or tap Wake'));
 
     // Speak using the custom 2-word wake phrase -> wakes and strips cleanly!
     nextTranscript = "Hey, Buddy! Deploy staging";
@@ -2020,7 +2022,7 @@ test("Ambient Dictate: wake word while thinking or speaking is captured and sent
     // Caption clears during long turns (e.g. after the thinking ack); the idle caption must stay honest.
     await renderState(true, [], { caption: "" });
     assert.ok(
-      container.textContent?.includes('say "Flint" to steer'),
+      container.textContent?.includes('Say "Flint" to steer'),
       "dock must say the wake word steers while the agent works",
     );
     assert.equal(container.textContent?.includes("Speak naturally"), false, "dock must not invite free speech that is not captured");

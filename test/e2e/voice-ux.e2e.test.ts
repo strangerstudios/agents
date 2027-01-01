@@ -266,7 +266,11 @@ test("Scenario 1: 5-state TalkingOrb grammar transitions cleanly across standby,
 
     // 1. Standby state
     await waitForOrbMode(page, "standby");
-    await waitForDockText(page, 'Standing by — say "Botley"');
+    await waitForDockText(page, "Standing by");
+    await waitForDockText(page, 'Say "Botley" or tap Wake');
+    const standbyVisibleText = await page.locator('[role="region"][aria-label="Voice chat"]').innerText();
+    assert.equal((standbyVisibleText.match(/Standing by/gi) ?? []).length, 1, `Standby should appear once, got: ${standbyVisibleText}`);
+    assert.equal((standbyVisibleText.match(/Botley/g) ?? []).length, 1, `Wake phrase should appear once, got: ${standbyVisibleText}`);
     assert.equal(await page.locator('[data-orb-visual="standby-dots"]').count(), 1);
     assert.equal(await page.locator('[data-orb-visual="mic-bars"]').count(), 0);
     await assertDockControlsDoNotOverlap(page);
@@ -275,7 +279,7 @@ test("Scenario 1: 5-state TalkingOrb grammar transitions cleanly across standby,
     diag.mark("speaking-wake-command");
     const speechPromise = mic.speak({ durationMs: 800, amplitude: 0.5, waitForEnd: true });
     await waitForOrbMode(page, "standby-hearing");
-    await waitForDockText(page, "Hearing you — checking wake word…");
+    await waitForDockText(page, "Hearing you…");
     await speechPromise;
 
     // 3. After cadence silence (1.4s in quick), transcribe finishes and chat enters thinking
@@ -302,6 +306,12 @@ test("Scenario 1: 5-state TalkingOrb grammar transitions cleanly across standby,
     // 5. TTS finishes -> enters awake follow-up listening state with 5 mic equalizer bars
     await waitForOrbMode(page, "listening");
     await waitForDockText(page, "Listening ·");
+    const followUpVisibleText = await page.locator('[role="region"][aria-label="Voice chat"]').innerText();
+    assert.equal(
+      (followUpVisibleText.match(/Listening · \d+s/g) ?? []).length,
+      1,
+      `Follow-up countdown should appear once, got: ${followUpVisibleText}`,
+    );
     assert.equal(await page.locator('[data-orb-visual="mic-bars"]').count(), 1);
     assert.equal(await page.locator('[data-orb-visual="mic-bars"] > span').count(), 5);
     await assertDockControlsDoNotOverlap(page);
@@ -376,7 +386,8 @@ test("Scenario 2: Ambient Dictate softens Wake without layout jump during captur
 
     await page.locator('button[aria-label="Start voice chat"]').click();
     await waitForOrbMode(page, "standby");
-    await waitForDockText(page, 'Standing by — say "Botley"');
+    await waitForDockText(page, "Standing by");
+    await waitForDockText(page, 'Say "Botley" or tap Wake');
 
     // Baseline standby geometry (prominent Wake button, no data-wake-busy)
     await wakeBtn.waitFor({ state: "visible" });
@@ -389,7 +400,7 @@ test("Scenario 2: Ambient Dictate softens Wake without layout jump during captur
     diag.mark("unaddressed-speech-start");
     const chatterSpeech = mic.speak({ durationMs: 750, amplitude: 0.48, waitForEnd: true });
     await waitForOrbMode(page, "standby-hearing");
-    await waitForDockText(page, "Hearing you — checking wake word…");
+    await waitForDockText(page, "Hearing you…");
     assert.equal((await dock.textContent())?.includes("Standing by"), false, "Must NOT show 'Standing by' while capturing");
     assert.equal(await wakeBtn.getAttribute("data-wake-busy"), "true", "Wake must be softened with data-wake-busy='true' while capturing");
     assert.equal(await wakeBtn.getAttribute("title"), "Hearing you — click to wake immediately");
@@ -414,7 +425,8 @@ test("Scenario 2: Ambient Dictate softens Wake without layout jump during captur
     // 3. Release unaddressed transcript -> discarded silently, cleanly returns to quiet standby without layout jump
     releaseUnaddressedTranscribe();
     await waitForOrbMode(page, "standby");
-    await waitForDockText(page, 'Standing by — say "Botley"');
+    await waitForDockText(page, "Standing by");
+    await waitForDockText(page, 'Say "Botley" or tap Wake');
     assert.equal(await wakeBtn.getAttribute("data-wake-busy"), null, "Wake returns to prominent state on quiet standby");
     assert.equal(routes.chatCalls.length, 0, "Unaddressed chatter must never submit a chat prompt");
 

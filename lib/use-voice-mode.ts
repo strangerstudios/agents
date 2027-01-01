@@ -1683,7 +1683,7 @@ export function useVoiceMode({
 
     if (mutedRef.current) {
       workletCaptureRef.current?.setPaused(true);
-      setCaption("Mic muted — tap to speak.");
+      setCaption("Tap the mic button to speak");
       return;
     }
 
@@ -3656,7 +3656,7 @@ export function useVoiceMode({
         workletCaptureRef.current?.setPaused(true);
         closeStreamingGate({ clearBuffer: false });
       }
-      setCaption("Paused — tap Resume to continue or Send when ready.");
+      setCaption("Tap Resume to continue, or Send when ready");
       return;
     }
 
@@ -4613,7 +4613,7 @@ export function useVoiceMode({
     setHeardSpeechState(false);
     setInterimText("");
     setError(null);
-    setCaption("Connecting microphone…");
+    setCaption("");
     setVoiceState("connecting");
 
     // Create AudioContext synchronously inside the click gesture so playback isn't autoplay-blocked.
@@ -4781,7 +4781,7 @@ export function useVoiceMode({
           stopAmbientLiveStandby();
           clearAmbientFollowUpWindow();
           playEarcon("paused");
-          if (!pausedAwayRef.current) setCaption("Mic muted — tap to speak.");
+          if (!pausedAwayRef.current) setCaption("Tap the mic button to speak");
         } else if (!pausedAwayRef.current) {
           playEarcon("ready");
           beginAmbientLiveStandby();
@@ -4792,18 +4792,14 @@ export function useVoiceMode({
         clearAmbientFollowUpWindow();
         liveVoiceRef.current.setGated(true, "muted");
         playEarcon("paused");
-        if (!pausedAwayRef.current) setCaption("Mic muted — tap to speak.");
+        if (!pausedAwayRef.current) setCaption("Tap the mic button to speak");
       } else if (!pausedAwayRef.current) {
         if (liveVoiceRef.current.suspended || !liveVoiceRef.current.isConnected()) {
           void activateLiveOnCurrentSession();
         } else {
           liveVoiceRef.current.setGated(false, "muted");
           playEarcon("ready");
-          setCaption(
-            prefsRef.current.cadence === "manual"
-              ? "Manual mode — tap Send when finished speaking."
-              : "Live voice ready — speak naturally.",
-          );
+          setCaption("");
         }
       }
       return;
@@ -4872,7 +4868,7 @@ export function useVoiceMode({
       }
     }
 
-    setCaption("Paused — tap Resume to continue or Send when ready.");
+    setCaption("Tap Resume to continue, or Send when ready");
   }, [commitStreamingOrBatchSegment, playEarcon, setHeardSpeechState, stopRecorder]);
 
   const resumeRamble = useCallback(() => {

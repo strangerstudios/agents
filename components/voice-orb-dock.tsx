@@ -539,7 +539,6 @@ export function formatVoiceStatusLabel({
   ambientCheckingWake,
   transcribingDraft = false,
   ambientFollowUpRemainingSec,
-  wakeDisplayName,
   agentName,
 }: {
   state: VoiceState;
@@ -556,16 +555,16 @@ export function formatVoiceStatusLabel({
   ambientCheckingWake: boolean;
   transcribingDraft?: boolean;
   ambientFollowUpRemainingSec: number;
-  wakeDisplayName: string;
+  wakeDisplayName?: string;
   agentName?: string;
 }): string {
   if (state === "connecting") return mode === "live" ? "Connecting Live…" : "Connecting…";
   if (state === "blocked") return "Waiting for your choice";
   if (ambientGatingActive && !muted && state === "listening" && !draftPaused) {
     if (ambientStandby) {
-      if (ambientCapturing) return "Hearing you — checking wake word…";
+      if (ambientCapturing) return "Hearing you…";
       if (ambientCheckingWake || transcribingDraft) return "Checking wake word…";
-      return `Standing by — say "${wakeDisplayName}"`;
+      return "Standing by";
     }
     if (ambientFollowUpRemainingSec > 0) return `Listening · ${ambientFollowUpRemainingSec}s`;
   }
@@ -573,17 +572,16 @@ export function formatVoiceStatusLabel({
     if (liveSuspended) return "Live paused";
     if (state === "listening") {
       if (muted) return "Mic muted";
-      if (cadence === "manual") return "Live · Manual";
-      return heardSpeech ? "Listening…" : "Live · Listening";
+      return "Listening…";
     }
     if (state === "thinking") return "Thinking…";
     if (state === "speaking") return agentName ? `${agentName} is speaking` : "Speaking…";
-    return "Live voice";
+    return "Voice chat";
   }
   if (state === "listening") {
     if (muted) return "Mic muted";
     if (draftPaused) return "Ramble paused";
-    if (cadence === "manual") return heardSpeech || hasDraft ? "Listening… tap Send when done" : "Listening…";
+    if (cadence === "manual") return "Listening…";
     return heardSpeech ? "Listening… pause to send" : hasDraft ? "Listening… draft ready" : "Listening…";
   }
   if (state === "thinking") return "Thinking…";
@@ -970,42 +968,59 @@ function VoiceOrbDockActive({
   // Dictate only hears speech mid-turn through the Ambient wake watch or voice barge-in while speaking.
   const ambientWakeWatch = !isLive && ambientGatingActive && Boolean(voice.ambientWakeWatch);
   const midTurnCaption = isLive
-    ? null
+    ? voice.state === "thinking"
+      ? "Tap Stop to interrupt"
+      : voice.state === "speaking"
+        ? voice.prefs.voiceBargeIn
+          ? "Speak anytime to interrupt"
+          : "Tap Stop to interrupt"
+        : null
     : ambientWakeWatch && voice.state === "thinking"
-      ? `Working — say "${wakeDisplayName}" to steer, or type below.`
+      ? `Say "${wakeDisplayName}" to steer, or type below`
       : ambientWakeWatch && voice.state === "speaking"
-        ? `Say "${wakeDisplayName}" to steer, or tap Stop.`
+        ? `Say "${wakeDisplayName}" to steer, or tap Stop`
         : voice.state === "thinking"
-          ? "Working — type below to steer, or tap Stop to interrupt."
-          : voice.state === "speaking" && (ambientGatingActive || !voice.prefs.voiceBargeIn)
-            ? "Tap Stop to interrupt, or type below."
+          ? "Type below to steer, or tap Stop"
+          : voice.state === "speaking"
+            ? (ambientGatingActive || !voice.prefs.voiceBargeIn)
+              ? "Tap Stop to interrupt, or type below"
+              : "Speak or tap Stop to interrupt"
             : null;
-  const defaultCaption = ambientGatingActive && !voice.muted && voice.state === "listening" && !voice.draftPaused
-    ? ambientStandby
-      ? ambientHearingOrChecking
-        ? `Listening for "${wakeDisplayName}" — unaddressed chatter stays ignored.`
-        : `Ambient standby — say "${wakeDisplayName}" or tap Wake (Alt+Shift+V when focused).`
-      : isLive
-        ? `Live conversation active — say "pause" or "standby" to sleep, or auto-sleeps after 2m idle.`
-        : `Listening · ${ambientFollowUpRemainingSec}s — speak naturally without repeating "${wakeDisplayName}".`
-    : isLive
-      ? voice.liveSuspended
-        ? "Paused to save minutes — tap Reconnect to resume."
-        : voice.muted
-          ? "Mic muted — tap the mic button to speak."
-          : voice.prefs.cadence === "manual"
-            ? "Manual mode — tap Send when finished speaking."
-            : voice.prefs.voiceBargeIn
-              ? "Full-duplex live conversation — interrupt anytime."
-              : "Full-duplex live conversation — tap Stop to interrupt."
-      : voice.muted
-        ? "Click the mic button to resume."
-        : voice.draftPaused
-          ? "Paused — tap Resume to continue or Send when ready."
-          : midTurnCaption ??
-            (voice.prefs.cadence === "manual"
-              ? "Manual mode — tap Send when finished speaking."
-              : "Speak naturally, or type below at any time.");
+  const defaultCaption = voice.state === "connecting"
+    ? isLive
+      ? isGptLiveActive
+        ? "Opening GPT-Live 1.2 session…"
+        : "Opening audio session…"
+      : "Setting up microphone…"
+    : voice.state === "blocked"
+      ? "Choose an option to continue"
+      : ambientGatingActive && !voice.muted && voice.state === "listening" && !voice.draftPaused
+        ? ambientStandby
+          ? ambientHearingOrChecking
+            ? `Listening for "${wakeDisplayName}"`
+            : `Say "${wakeDisplayName}" or tap Wake`
+          : isLive
+            ? 'Say "pause" to sleep'
+            : "Speak naturally"
+        : isLive
+          ? voice.liveSuspended
+            ? "Tap Reconnect to resume"
+            : voice.muted
+              ? "Tap the mic button to speak"
+              : midTurnCaption ??
+                (voice.prefs.cadence === "manual"
+                  ? "Manual mode — tap Send when done"
+                  : voice.prefs.voiceBargeIn
+                    ? "Speak naturally"
+                    : "Speak naturally — tap Stop to interrupt")
+          : voice.muted
+            ? "Click the mic button to resume"
+            : voice.draftPaused
+              ? "Tap Resume to continue, or Send when ready"
+              : midTurnCaption ??
+                (voice.prefs.cadence === "manual"
+                  ? "Manual mode — tap Send when done"
+                  : "Speak naturally, or type below");
 
   return (
     <div ref={rootRef} className="relative mx-auto mb-2 max-w-3xl">
@@ -1894,7 +1909,7 @@ function VoiceOrbDockActive({
               ) : voice.transcribingDraft ? (
                 "Transcribing segment…"
               ) : (
-                "Paused — tap Resume to keep speaking."
+                "Tap Resume to keep speaking."
               )}
             </div>
           </div>
@@ -2053,295 +2068,264 @@ function VoiceOrbDockActive({
         )}
 
         <div className="flex flex-col gap-2.5 px-3.5 py-2.5 md:px-4">
-          <div className="flex min-w-0 items-center gap-3">
-            <TalkingOrb
-              inputAnalyserRef={voice.inputAnalyserRef}
-              micLive={ambientWakeWatch}
-              mode={orbMode}
-              muted={voice.muted}
-              outputAnalyserRef={voice.outputAnalyserRef}
-            />
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+            <div className="flex min-w-[240px] flex-1 items-center gap-3">
+              <TalkingOrb
+                inputAnalyserRef={voice.inputAnalyserRef}
+                micLive={ambientWakeWatch}
+                mode={orbMode}
+                muted={voice.muted}
+                outputAnalyserRef={voice.outputAnalyserRef}
+              />
 
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="truncate text-xs font-semibold tracking-wide" style={{ color: "var(--fg-text)" }}>
-                  {heading}
-                </span>
-                <div
-                  aria-label="Switch voice mode"
-                  className="inline-flex shrink-0 items-center rounded-full border p-0.5"
-                  role="group"
-                  style={{
-                    background: "var(--fg-elevated)",
-                    borderColor: "var(--fg-panel-border)",
-                  }}
-                >
-                  <button
-                    aria-pressed={!isLive}
-                    className="min-h-[26px] rounded-full px-2.5 py-1 text-[11px] font-semibold leading-none transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
-                    onClick={() => voice.updatePrefs({ mode: "dictate" })}
-                    style={
-                      !isLive
-                        ? { background: "var(--fg-accent)", color: "var(--fg-accent-text)" }
-                        : { color: "var(--fg-text-muted)" }
-                    }
-                    type="button"
-                  >
-                    Dictate
-                  </button>
-                  <button
-                    aria-pressed={isLive}
-                    className="flex min-h-[26px] items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold leading-none transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
-                    onClick={() => voice.updatePrefs({ mode: "live" })}
-                    style={
-                      isLive
-                        ? { background: "var(--fg-accent)", color: "var(--fg-accent-text)" }
-                        : { color: "var(--fg-text-muted)" }
-                    }
-                    type="button"
-                  >
-                    {isLive && !voice.liveSuspended && !voice.muted && (
-                      <span
-                        aria-hidden="true"
-                        className="inline-block h-1.5 w-1.5 rounded-full bg-current fg-voice-dot-pulse"
-                      />
-                    )}
-                    <span>Live</span>
-                  </button>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="truncate text-xs font-semibold tracking-wide" style={{ color: "var(--fg-text)" }}>
+                    {heading}
+                  </span>
+                  {hasOutputOverrides && outputOverrideChipLabel && (
+                    <button
+                      aria-label={`Voice output overrides: ${outputOverrideChipLabel}. Open voice settings`}
+                      className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none transition hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                      onClick={() => setSettingsOpen(true)}
+                      style={{
+                        background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
+                        borderColor: "var(--fg-accent)",
+                        color: "var(--fg-accent)",
+                      }}
+                      title="Active voice output overrides — click to adjust"
+                      type="button"
+                    >
+                      {outputOverrideChipLabel}
+                    </button>
+                  )}
+                  {voice.voiceToast && (
+                    <span
+                      className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold leading-none"
+                      role="status"
+                      style={{
+                        background: "var(--fg-accent)",
+                        borderColor: "var(--fg-accent)",
+                        color: "var(--fg-accent-text)",
+                      }}
+                    >
+                      {voice.voiceToast}
+                    </span>
+                  )}
+                  {showBatchBadge && (
+                    <span
+                      className="shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none"
+                      style={{
+                        background: "var(--fg-elevated)",
+                        borderColor: "var(--fg-panel-border)",
+                        color: "var(--fg-text-dim)",
+                      }}
+                      title="Using batch transcription"
+                    >
+                      Batch
+                    </span>
+                  )}
+                  {!isLive && voice.state === "listening" && !voice.muted && !voice.draftPaused && !ambientStandby && voice.heardSpeech && (
+                    <span
+                      className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{ background: "var(--fg-accent)" }}
+                    />
+                  )}
+                  {ambientStandby && isLive && (voice.ambientPendingUpdatesCount ?? 0) > 0 && (
+                    <span
+                      aria-label={`${voice.ambientPendingUpdatesCount} ${voice.ambientPendingUpdatesCount === 1 ? "update" : "updates"} waiting`}
+                      className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none"
+                      style={{
+                        background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
+                        borderColor: "var(--fg-accent)",
+                        color: "var(--fg-accent)",
+                      }}
+                      title="Wake to hear waiting workspace updates"
+                    >
+                      {voice.ambientPendingUpdatesCount}{" "}
+                      {voice.ambientPendingUpdatesCount === 1 ? "update" : "updates"} waiting
+                    </span>
+                  )}
+                  {!ambientStandby && (voice.pendingUpdatesCount ?? 0) > 0 && (
+                    <span
+                      aria-label={`${voice.pendingUpdatesCount} ${voice.pendingUpdatesCount === 1 ? "update" : "updates"} queued`}
+                      className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none"
+                      style={{
+                        background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
+                        borderColor: "var(--fg-accent)",
+                        color: "var(--fg-accent)",
+                      }}
+                      title="Queued updates will be announced at the next quiet pause"
+                    >
+                      {voice.pendingUpdatesCount}{" "}
+                      {voice.pendingUpdatesCount === 1 ? "update" : "updates"} queued
+                    </span>
+                  )}
                 </div>
-                {hasOutputOverrides && outputOverrideChipLabel && (
+                {voice.error ? (
+                  <p className="mt-0.5 truncate text-xs" role="alert" style={{ color: "var(--fg-error-text, #ef4444)" }} title={voice.error}>
+                    {voice.error}
+                  </p>
+                ) : (
+                  <p className="mt-0.5 truncate text-xs" style={{ color: "var(--fg-text-muted)" }} title={voice.caption || undefined}>
+                    {voice.caption || defaultCaption}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
+              <div
+                aria-label="Switch voice mode"
+                className="inline-flex shrink-0 items-center rounded-full border p-0.5"
+                role="group"
+                style={{
+                  background: "var(--fg-elevated)",
+                  borderColor: "var(--fg-panel-border)",
+                }}
+              >
+                <button
+                  aria-pressed={!isLive}
+                  className="min-h-[26px] rounded-full px-2.5 py-1 text-[11px] font-semibold leading-none transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                  onClick={() => voice.updatePrefs({ mode: "dictate" })}
+                  style={
+                    !isLive
+                      ? { background: "var(--fg-accent)", color: "var(--fg-accent-text)" }
+                      : { color: "var(--fg-text-muted)" }
+                  }
+                  type="button"
+                >
+                  Dictate
+                </button>
+                <button
+                  aria-pressed={isLive}
+                  className="flex min-h-[26px] items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold leading-none transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                  onClick={() => voice.updatePrefs({ mode: "live" })}
+                  style={
+                    isLive
+                      ? { background: "var(--fg-accent)", color: "var(--fg-accent-text)" }
+                      : { color: "var(--fg-text-muted)" }
+                  }
+                  type="button"
+                >
+                  {isLive && !voice.liveSuspended && !voice.muted && (
+                    <span
+                      aria-hidden="true"
+                      className="inline-block h-1.5 w-1.5 rounded-full bg-current fg-voice-dot-pulse"
+                    />
+                  )}
+                  <span>Live</span>
+                </button>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                {canWakeAmbient && (
                   <button
-                    aria-label={`Voice output overrides: ${outputOverrideChipLabel}. Open voice settings`}
-                    className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none transition hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
-                    onClick={() => setSettingsOpen(true)}
-                    style={{
-                      background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
-                      borderColor: "var(--fg-accent)",
-                      color: "var(--fg-accent)",
-                    }}
-                    title="Active voice output overrides — click to adjust"
-                    type="button"
-                  >
-                    {outputOverrideChipLabel}
-                  </button>
-                )}
-                {voice.voiceToast && (
-                  <span
-                    className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold leading-none"
-                    role="status"
-                    style={{
-                      background: "var(--fg-accent)",
-                      borderColor: "var(--fg-accent)",
-                      color: "var(--fg-accent-text)",
-                    }}
-                  >
-                    {voice.voiceToast}
-                  </span>
-                )}
-                {showBatchBadge && (
-                  <span
-                    className="shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none"
-                    style={{
-                      background: "var(--fg-elevated)",
-                      borderColor: "var(--fg-panel-border)",
-                      color: "var(--fg-text-dim)",
-                    }}
-                    title="Using batch transcription"
-                  >
-                    Batch
-                  </span>
-                )}
-                {!isLive && voice.state === "listening" && !voice.muted && !voice.draftPaused && !ambientStandby && voice.heardSpeech && (
-                  <span
-                    className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
-                    style={{ background: "var(--fg-accent)" }}
-                  />
-                )}
-                {ambientGatingActive && !voice.muted && voice.state === "listening" && !voice.draftPaused && (
-                  <span
-                    aria-label={
-                      ambientStandby
-                        ? ambientHearingOrChecking
-                          ? `Hearing speech — checking for wake word ${wakeDisplayName}`
-                          : `Ambient standby — say ${wakeDisplayName}`
-                        : isLive
-                          ? "Live conversation active — say pause or standby to sleep"
-                          : `Ambient listening ${ambientFollowUpRemainingSec} seconds remaining`
-                    }
-                    className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none"
+                    aria-label={`Wake ${wakeDisplayName}`}
+                    className="flex h-9 items-center justify-center rounded-full border px-3 text-xs font-semibold transition hover:opacity-85 sm:h-8"
+                    data-wake-busy={ambientHearingOrChecking ? "true" : undefined}
+                    onClick={() => voice.wakeAmbient()}
                     style={
-                      ambientStandby && !ambientHearingOrChecking
+                      ambientHearingOrChecking
                         ? {
                             background: "var(--fg-elevated)",
                             borderColor: "var(--fg-panel-border)",
                             color: "var(--fg-text-muted)",
                           }
                         : {
-                            background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
+                            background: "var(--fg-accent)",
                             borderColor: "var(--fg-accent)",
-                            color: "var(--fg-accent)",
+                            color: "var(--fg-accent-text)",
                           }
                     }
+                    title={
+                      ambientHearingOrChecking
+                        ? "Hearing you — click to wake immediately"
+                        : `Wake ${wakeDisplayName} for 20s (Alt+Shift+V works when browser window is focused)`
+                    }
+                    type="button"
                   >
-                    {ambientStandby
-                      ? ambientHearingOrChecking
-                        ? "Checking wake word…"
-                        : `Standing by — say "${wakeDisplayName}"`
-                      : isLive
-                        ? 'Live · say "pause" for standby'
-                        : `Listening · ${ambientFollowUpRemainingSec}s`}
-                  </span>
+                    Wake
+                  </button>
                 )}
-                {ambientStandby && isLive && (voice.ambientPendingUpdatesCount ?? 0) > 0 && (
-                  <span
-                    aria-label={`${voice.ambientPendingUpdatesCount} ${voice.ambientPendingUpdatesCount === 1 ? "update" : "updates"} waiting`}
-                    className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none"
-                    style={{
-                      background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
-                      borderColor: "var(--fg-accent)",
-                      color: "var(--fg-accent)",
-                    }}
-                    title="Wake to hear waiting workspace updates"
+                {isLive && voice.screenShareSupported && (
+                  <button
+                    aria-label={voice.screenSharing ? "Stop sharing screen" : "Share screen"}
+                    aria-pressed={Boolean(voice.screenSharing)}
+                    className="flex h-9 w-9 items-center justify-center rounded-full border transition hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)] sm:h-8 sm:w-8"
+                    onClick={() => { void voice.toggleScreenShare?.(); }}
+                    style={
+                      voice.screenSharing
+                        ? { background: "var(--fg-error-bg)", borderColor: "var(--fg-error-border)", color: "var(--fg-error-text)" }
+                        : { background: "var(--fg-elevated)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
+                    }
+                    title={
+                      voice.screenSharing
+                        ? `Stop sharing screen (${activeScreenShareFps} fps)`
+                        : "Share a window or tab with GPT-Live 1.2"
+                    }
+                    type="button"
                   >
-                    {voice.ambientPendingUpdatesCount}{" "}
-                    {voice.ambientPendingUpdatesCount === 1 ? "update" : "updates"} waiting
-                  </span>
+                    {screenShareIcon}
+                  </button>
                 )}
-                {!ambientStandby && (voice.pendingUpdatesCount ?? 0) > 0 && (
-                  <span
-                    aria-label={`${voice.pendingUpdatesCount} ${voice.pendingUpdatesCount === 1 ? "update" : "updates"} queued`}
-                    className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none"
-                    style={{
-                      background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
-                      borderColor: "var(--fg-accent)",
-                      color: "var(--fg-accent)",
-                    }}
-                    title="Queued updates will be announced at the next quiet pause"
-                  >
-                    {voice.pendingUpdatesCount}{" "}
-                    {voice.pendingUpdatesCount === 1 ? "update" : "updates"} queued
-                  </span>
-                )}
-              </div>
-              {voice.error ? (
-                <p className="mt-0.5 truncate text-xs" role="alert" style={{ color: "var(--fg-error-text, #ef4444)" }} title={voice.error}>
-                  {voice.error}
-                </p>
-              ) : (
-                <p className="mt-0.5 truncate text-xs" style={{ color: "var(--fg-text-muted)" }} title={voice.caption || undefined}>
-                  {voice.caption || defaultCaption}
-                </p>
-              )}
-            </div>
-
-            <div className="flex shrink-0 items-center gap-1">
-              {canWakeAmbient && (
                 <button
-                  aria-label={`Wake ${wakeDisplayName}`}
-                  className="flex h-9 items-center justify-center rounded-full border px-3 text-xs font-semibold transition hover:opacity-85 sm:h-8"
-                  data-wake-busy={ambientHearingOrChecking ? "true" : undefined}
-                  onClick={() => voice.wakeAmbient()}
+                  aria-label={voice.muted ? "Unmute microphone" : "Mute microphone"}
+                  aria-pressed={voice.muted}
+                  className="flex h-9 w-9 items-center justify-center rounded-full border transition hover:opacity-80 sm:h-8 sm:w-8"
+                  onClick={voice.toggleMute}
                   style={
-                    ambientHearingOrChecking
-                      ? {
-                          background: "var(--fg-elevated)",
-                          borderColor: "var(--fg-panel-border)",
-                          color: "var(--fg-text-muted)",
-                        }
-                      : {
-                          background: "var(--fg-accent)",
-                          borderColor: "var(--fg-accent)",
-                          color: "var(--fg-accent-text)",
-                        }
-                  }
-                  title={
-                    ambientHearingOrChecking
-                      ? "Hearing you — click to wake immediately"
-                      : `Wake ${wakeDisplayName} for 20s (Alt+Shift+V works when browser window is focused)`
-                  }
-                  type="button"
-                >
-                  Wake
-                </button>
-              )}
-              {isLive && voice.screenShareSupported && (
-                <button
-                  aria-label={voice.screenSharing ? "Stop sharing screen" : "Share screen"}
-                  aria-pressed={Boolean(voice.screenSharing)}
-                  className="flex h-9 w-9 items-center justify-center rounded-full border transition hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)] sm:h-8 sm:w-8"
-                  onClick={() => { void voice.toggleScreenShare?.(); }}
-                  style={
-                    voice.screenSharing
+                    voice.muted
                       ? { background: "var(--fg-error-bg)", borderColor: "var(--fg-error-border)", color: "var(--fg-error-text)" }
                       : { background: "var(--fg-elevated)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
                   }
-                  title={
-                    voice.screenSharing
-                      ? `Stop sharing screen (${activeScreenShareFps} fps)`
-                      : "Share a window or tab with GPT-Live 1.2"
-                  }
+                  title={voice.muted ? "Unmute microphone" : "Mute microphone"}
                   type="button"
                 >
-                  {screenShareIcon}
+                  {voice.muted ? micOffIcon : micOnIcon}
                 </button>
-              )}
-              <button
-                aria-label={voice.muted ? "Unmute microphone" : "Mute microphone"}
-                aria-pressed={voice.muted}
-                className="flex h-9 w-9 items-center justify-center rounded-full border transition hover:opacity-80 sm:h-8 sm:w-8"
-                onClick={voice.toggleMute}
-                style={
-                  voice.muted
-                    ? { background: "var(--fg-error-bg)", borderColor: "var(--fg-error-border)", color: "var(--fg-error-text)" }
-                    : { background: "var(--fg-elevated)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
-                }
-                title={voice.muted ? "Unmute microphone" : "Mute microphone"}
-                type="button"
-              >
-                {voice.muted ? micOffIcon : micOnIcon}
-              </button>
 
-              <button
-                ref={settingsTriggerRef}
-                aria-expanded={popoverVisible}
-                aria-haspopup="dialog"
-                aria-label="Voice settings"
-                className="flex h-9 w-9 items-center justify-center rounded-full border transition hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)] sm:h-8 sm:w-8"
-                onClick={() => {
-                  if (popoverVisible) {
-                    closeSettings(true);
-                  } else {
-                    setSettingsOpen(true);
+                <button
+                  ref={settingsTriggerRef}
+                  aria-expanded={popoverVisible}
+                  aria-haspopup="dialog"
+                  aria-label="Voice settings"
+                  className="flex h-9 w-9 items-center justify-center rounded-full border transition hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)] sm:h-8 sm:w-8"
+                  onClick={() => {
+                    if (popoverVisible) {
+                      closeSettings(true);
+                    } else {
+                      setSettingsOpen(true);
+                    }
+                  }}
+                  style={
+                    popoverVisible
+                      ? { background: "var(--fg-accent)", borderColor: "var(--fg-accent)", color: "var(--fg-accent-text)" }
+                      : { background: "var(--fg-elevated)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
                   }
-                }}
-                style={
-                  popoverVisible
-                    ? { background: "var(--fg-accent)", borderColor: "var(--fg-accent)", color: "var(--fg-accent-text)" }
-                    : { background: "var(--fg-elevated)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
-                }
-                title="Voice settings"
-                type="button"
-              >
-                {slidersIcon}
-              </button>
+                  title="Voice settings"
+                  type="button"
+                >
+                  {slidersIcon}
+                </button>
 
-              <button
-                aria-label="End voice chat"
-                className="flex h-9 w-9 items-center justify-center rounded-full border transition hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)] sm:h-8 sm:w-8"
-                onClick={() => {
-                  closeSettings(false);
-                  voice.stop();
-                }}
-                style={{
-                  background: "var(--fg-elevated)",
-                  borderColor: "var(--fg-panel-border)",
-                  color: "var(--fg-text-muted)",
-                }}
-                title="End voice chat"
-                type="button"
-              >
-                {Icons.close}
-              </button>
+                <button
+                  aria-label="End voice chat"
+                  className="flex h-9 w-9 items-center justify-center rounded-full border transition hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)] sm:h-8 sm:w-8"
+                  onClick={() => {
+                    closeSettings(false);
+                    voice.stop();
+                  }}
+                  style={{
+                    background: "var(--fg-elevated)",
+                    borderColor: "var(--fg-panel-border)",
+                    color: "var(--fg-text-muted)",
+                  }}
+                  title="End voice chat"
+                  type="button"
+                >
+                  {Icons.close}
+                </button>
+              </div>
             </div>
           </div>
 

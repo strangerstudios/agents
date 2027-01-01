@@ -397,7 +397,7 @@ test("canWakeAmbientVoice keeps Wake reachable in Ambient standby while formatVo
   };
 
   // Quiet standby: shows Standing by and keeps Wake mounted
-  assert.equal(formatVoiceStatusLabel(baseLabel), 'Standing by — say "Flint"');
+  assert.equal(formatVoiceStatusLabel(baseLabel), "Standing by");
   assert.equal(
     canWakeAmbientVoice({
       ambientGatingActive: true,
@@ -410,7 +410,7 @@ test("canWakeAmbientVoice keeps Wake reachable in Ambient standby while formatVo
 
   // Capturing speech in standby: updates status immediately without unmounting Wake
   const capturingLabel = formatVoiceStatusLabel({ ...baseLabel, heardSpeech: true, ambientCapturing: true });
-  assert.equal(capturingLabel, "Hearing you — checking wake word…");
+  assert.equal(capturingLabel, "Hearing you…");
   assert.doesNotMatch(capturingLabel, /Standing by/i);
 
   // Transcribing / checking wake word in standby: stays active without saying Standing by
@@ -481,7 +481,8 @@ test("VoiceOrbDock renders distinct orb mode, visual silhouette, status label, a
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby");
     assert.ok(container.querySelector('[data-orb-visual="standby-dots"]'), "standby must show quiet dots");
     assert.equal(container.querySelector('[data-orb-visual="mic-bars"]'), null, "standby must NOT show equalizer bars");
-    assert.ok(container.textContent?.includes('Standing by — say "Flint"'));
+    assert.ok(container.textContent?.includes("Standing by"));
+    assert.ok(container.textContent?.includes('Say "Flint" or tap Wake'));
     const quietWakeBtn = container.querySelector('button[aria-label="Wake Flint"]') as HTMLButtonElement | null;
     assert.ok(quietWakeBtn, "quiet standby must show Wake button");
     assert.equal(quietWakeBtn.getAttribute("data-wake-busy"), null, "quiet standby Wake must not be busy-softened");
@@ -503,7 +504,8 @@ test("VoiceOrbDock renders distinct orb mode, visual silhouette, status label, a
     assert.ok(container.querySelector('[data-orb-halo="standby-ripple"]'), "standby-hearing must show outer mic-ripple halo");
     assert.ok(container.querySelector('[data-orb-visual="standby-dots"]'));
     assert.equal(container.querySelector('[data-orb-visual="mic-bars"]'), null);
-    assert.ok(container.textContent?.includes("Hearing you — checking wake word…"));
+    assert.ok(container.textContent?.includes("Hearing you…"));
+    assert.ok(container.textContent?.includes('Listening for "Flint"'));
     assert.equal(container.textContent?.includes("Standing by"), false, "must NEVER say Standing by while capturing");
     const busyCaptureWakeBtn = container.querySelector('button[aria-label="Wake Flint"]') as HTMLButtonElement | null;
     assert.ok(busyCaptureWakeBtn, "Wake button must stay mounted to avoid layout jump / focus loss");
@@ -932,7 +934,8 @@ test("E2E Ambient Dictate: speaking and pending wake-word transcription NEVER sh
     assert.equal(latestVoice.ambientCapturing, false);
     assert.equal(latestVoice.ambientCheckingWake, false);
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby");
-    assert.ok(container.textContent?.includes('Standing by — say "Flint"'));
+    assert.ok(container.textContent?.includes("Standing by"));
+    assert.ok(container.textContent?.includes('Say "Flint" or tap Wake'));
     assert.equal(container.querySelector('button[aria-label="Wake Flint"]')?.getAttribute("data-wake-busy"), null);
 
     // 2. User starts talking -> VAD detects speech -> standby-hearing, NO Standing by, Wake softened (mounted)
@@ -942,7 +945,7 @@ test("E2E Ambient Dictate: speaking and pending wake-word transcription NEVER sh
     assert.equal(latestVoice.heardSpeech, true);
     assert.equal(latestVoice.ambientCapturing, true);
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby-hearing");
-    assert.ok(container.textContent?.includes("Hearing you — checking wake word…"));
+    assert.ok(container.textContent?.includes("Hearing you…"));
     assert.equal(container.textContent?.includes("Standing by"), false);
     assert.equal(container.querySelector('button[aria-label="Wake Flint"]')?.getAttribute("data-wake-busy"), "true");
 
@@ -964,7 +967,8 @@ test("E2E Ambient Dictate: speaking and pending wake-word transcription NEVER sh
     await flushVoiceTicks(act, 6);
     assert.equal(latestVoice.ambientCheckingWake, false);
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby");
-    assert.ok(container.textContent?.includes('Standing by — say "Flint"'));
+    assert.ok(container.textContent?.includes("Standing by"));
+    assert.ok(container.textContent?.includes('Say "Flint" or tap Wake'));
     assert.equal(container.querySelector('button[aria-label="Wake Flint"]')?.getAttribute("data-wake-busy"), null);
 
     // 5. Addressed command: standby-hearing (capturing) -> standby-hearing (checking) -> thinking -> speaking -> awake listening
@@ -1103,7 +1107,7 @@ test("E2E Ambient Live Standby: speaking and pending standby wake check NEVER sh
     await flushVoiceTicks(act, 2);
     assert.equal(latestVoice.ambientCapturing, true);
     assert.equal(container.querySelector("[data-orb-mode]")?.getAttribute("data-orb-mode"), "standby-hearing");
-    assert.ok(container.textContent?.includes("Hearing you — checking wake word…"));
+    assert.ok(container.textContent?.includes("Hearing you…"));
     assert.equal(container.querySelector('button[aria-label="Wake Flint"]')?.getAttribute("data-wake-busy"), "true");
 
     // 3. Speech ends -> pending /api/transcribe -> ambientCheckingWake stays true, Wake stays softened
@@ -1269,5 +1273,210 @@ test("m2 regression: ambientCheckingWake clears on failed 5xx standby transcribe
     });
     container.remove();
     resetClock();
+  }
+});
+
+// ─── 7. Single-Source Status Deduplication Invariants (VoiceOrbDock) ───
+
+function getVisibleDockText(container: HTMLElement): string {
+  const region = container.querySelector('[role="region"][aria-label="Voice chat"]');
+  assert.ok(region, "Voice chat dock region must be mounted");
+  const clone = region.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll(".sr-only").forEach((el) => el.remove());
+  const parts: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      const t = (node.textContent ?? "").trim();
+      if (t) parts.push(t);
+      return;
+    }
+    for (const child of node.childNodes) {
+      walk(child);
+    }
+  };
+  walk(clone);
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
+
+function countMatches(text: string, re: RegExp): number {
+  return (text.match(re) ?? []).length;
+}
+
+test("VoiceOrbDock deduplicates status headlines, wake prompts, countdowns, and badges across every voice state", async () => {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+
+  const renderDock = async (voice: ComposerVoice, agentName = "Flint") => {
+    await act(async () => {
+      root.render(React.createElement(VoiceOrbDock, { voice, agentName }));
+    });
+  };
+
+  try {
+    // 1. Ambient Dictate Standby ("Hey Flint"): "Standing by" 1x, "Hey Flint" 1x, zero duplicate ambient pill
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        ambientStandby: true,
+        ambientWakePhrase: "Hey Flint",
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "dictate", ambientMode: true, ambientWakeWord: "Hey Flint", cadence: "normal" },
+      }),
+    );
+    let visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /Standing by/gi), 1, `Standby should appear once, got: ${visible}`);
+    assert.equal(countMatches(visible, /Ambient standby/gi), 0, `Must not repeat Ambient standby, got: ${visible}`);
+    assert.equal(countMatches(visible, /Hey Flint/g), 1, `Wake phrase should appear once, got: ${visible}`);
+    assert.ok(visible.includes('Say "Hey Flint" or tap Wake'), `Expected concise standby hint, got: ${visible}`);
+    assert.equal(container.querySelector('span[aria-label*="Ambient standby"]'), null, "Duplicate ambient pill must be removed");
+
+    // 2. Ambient Dictate Follow-Up (10s countdown): "Listening · 10s" 1x, "Listening" 1x, "Speak naturally" 1x, queued badge preserved
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        ambientStandby: false,
+        ambientWakePhrase: "Hey Flint",
+        ambientFollowUpRemainingSec: 10,
+        pendingUpdatesCount: 2,
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "dictate", ambientMode: true, ambientWakeWord: "Hey Flint", cadence: "normal" },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /Listening · 10s/g), 1, `Countdown should appear once, got: ${visible}`);
+    assert.equal(countMatches(visible, /Listening/gi), 1, `Listening should appear once, got: ${visible}`);
+    assert.equal(countMatches(visible, /Speak naturally/gi), 1, `Speak naturally should appear once, got: ${visible}`);
+    assert.equal(countMatches(visible, /Hey Flint/g), 0, `Follow-up should not repeat wake phrase, got: ${visible}`);
+    assert.equal(container.querySelector('span[aria-label*="seconds remaining"]'), null, "Duplicate countdown pill must be removed");
+    assert.ok(container.querySelector('span[aria-label="2 updates queued"]'), "Distinct queued updates badge must stay visible");
+
+    // 3a. Ambient Standby Hearing (capturing): "Hearing you…" 1x, "Standing by" 0x, "Checking wake word" 0x, wake phrase 1x
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        ambientStandby: true,
+        heardSpeech: true,
+        ambientCapturing: true,
+        ambientWakePhrase: "Hey Flint",
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "dictate", ambientMode: true, ambientWakeWord: "Hey Flint", cadence: "normal" },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /Hearing you/gi), 1, `Hearing you should appear once, got: ${visible}`);
+    assert.equal(countMatches(visible, /Standing by/gi), 0, `Must not show Standing by while hearing, got: ${visible}`);
+    assert.equal(countMatches(visible, /Checking wake word/gi), 0, `Must not duplicate Checking wake word while hearing, got: ${visible}`);
+    assert.equal(countMatches(visible, /Hey Flint/g), 1, `Wake phrase should appear once, got: ${visible}`);
+
+    // 3b. Ambient Standby Checking wake word: "Checking wake word…" 1x, "Standing by" 0x, wake phrase 1x
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        ambientStandby: true,
+        ambientCheckingWake: true,
+        ambientWakePhrase: "Hey Flint",
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "dictate", ambientMode: true, ambientWakeWord: "Hey Flint", cadence: "normal" },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /Checking wake word/gi), 1, `Checking wake word should appear once, got: ${visible}`);
+    assert.equal(countMatches(visible, /Standing by/gi), 0, `Must not show Standing by while checking, got: ${visible}`);
+    assert.equal(countMatches(visible, /Hey Flint/g), 1, `Wake phrase should appear once, got: ${visible}`);
+
+    // 4. Ambient Live active: "Listening…" 1x, "Live" 1x (mode switcher only), 'Say "pause" to sleep' 1x, zero duplicate ambient pill
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        liveConnected: true,
+        ambientStandby: false,
+        ambientWakePhrase: "Hey Flint",
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "live", ambientMode: true, ambientWakeWord: "Hey Flint", cadence: "normal" },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /Listening/gi), 1, `Ambient Live should show Listening once, got: ${visible}`);
+    assert.equal(countMatches(visible, /\bLive\b/g), 1, `Ambient Live should show Live only in mode switcher, got: ${visible}`);
+    assert.equal(countMatches(visible, /Say "pause" to sleep/g), 1, `Expected concise Live ambient sleep hint, got: ${visible}`);
+    assert.equal(countMatches(visible, /for standby/gi), 0, `Duplicate Live ambient badge must be removed, got: ${visible}`);
+
+    // 5. Active Dictate Listening (normal, manual with heardSpeech, ramble paused, muted)
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        heardSpeech: true,
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "dictate", ambientMode: false, cadence: "normal" },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /Listening/gi), 1, `Dictate listening should appear once, got: ${visible}`);
+    assert.ok(visible.includes("Listening… pause to send"));
+    assert.ok(visible.includes("Speak naturally, or type below"));
+
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        heardSpeech: true,
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "dictate", ambientMode: false, cadence: "manual" },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /Listening/gi), 1);
+    assert.equal(countMatches(visible, /tap Send/gi), 1, `Manual mode should mention tap Send once, got: ${visible}`);
+    assert.equal(countMatches(visible, /Manual/gi), 1, `Manual should appear once, got: ${visible}`);
+
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        draftPaused: true,
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "dictate", ambientMode: false, cadence: "normal" },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /Ramble paused/g), 1);
+    assert.equal(countMatches(visible, /Paused —/gi), 0, `Ramble paused caption must not repeat 'Paused —', got: ${visible}`);
+
+    // 6. Regular Live states (listening, manual, paused, muted, connecting): zero repeated status words
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        liveConnected: true,
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "live", ambientMode: false, cadence: "manual" },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /\bLive\b/g), 1, `Live manual should show Live only in mode switcher, got: ${visible}`);
+    assert.equal(countMatches(visible, /Manual/gi), 1, `Live manual should mention Manual once, got: ${visible}`);
+
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        liveSuspended: true,
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "live", ambientMode: false, cadence: "normal" },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /Live paused/g), 1);
+    assert.equal(countMatches(visible, /paused/gi), 1, `Live paused must not repeat paused in caption, got: ${visible}`);
+
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        muted: true,
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "live", ambientMode: false, cadence: "normal" },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /Mic muted/g), 1);
+    assert.equal(countMatches(visible, /muted/gi), 1, `Live muted must not repeat muted in caption, got: ${visible}`);
+
+    await renderDock(
+      makeVoice({
+        state: "connecting",
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "live", ambientMode: false, cadence: "normal" },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /Connecting/gi), 1, `Connecting must not repeat in caption, got: ${visible}`);
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
   }
 });
