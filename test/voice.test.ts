@@ -1175,6 +1175,7 @@ test("parseVoicePrefs and resolveVadConfig handle defaults, valid overrides, cor
       voiceOverride: "cedar",
       speechRate: 1.15,
       tonePreset: "concise",
+      verbosity: "auto",
       customStyleNote: "bottom line first",
       outputVolume: 0.75,
     },
@@ -2297,7 +2298,7 @@ test("M2 matchVoiceOutputCommand parses pure commands, mixed turns, and ignores 
   // Explicit phrasing matches cleanly.
   assert.deepEqual(voice.matchVoiceOutputCommand("go faster", cur).patch, { speechRate: 1.15 });
   assert.deepEqual(voice.matchVoiceOutputCommand("detailed mode", cur).patch, { tonePreset: "detailed" });
-  assert.deepEqual(voice.matchVoiceOutputCommand("more detail", cur).patch, { tonePreset: "detailed" });
+  assert.deepEqual(voice.matchVoiceOutputCommand("more detail", cur).patch, { tonePreset: "detailed", verbosity: "full" });
 });
 
 test("M2 /api/voice/speak validates allowlisted voiceOverride/tonePreset/speechRate, composes instructions for gpt-4o-mini-tts, and keeps xAI clean", async () => {

@@ -60,6 +60,7 @@ import {
   normalizeTtsVoiceOverride,
   normalizeVoiceLiveEngine,
   normalizeVoiceTonePreset,
+  normalizeVoiceVerbosityPref,
   parseVoicePresetId,
   parseVoicePrefs,
   pickThinkingAckPhrase,
@@ -70,6 +71,7 @@ import {
   resolveAmbientWakePhrase,
   resolveBlockedTransition,
   resolveDraftSlot,
+  resolveEffectiveVoiceVerbosity,
   resolveVadConfig,
   sanitizeVoiceCustomStyleNote,
   shouldQueueTtsForGen,
@@ -87,8 +89,11 @@ import {
   type VoiceEarconKind,
   type VoiceListeningBaseline,
   type VoiceLiveEngine,
+  type VoiceOutputCommandPatch,
   type VoicePrefs,
   type VoiceReplyTracker,
+  type VoiceVerbosity,
+  type VoiceVerbosityPref,
 } from "@/lib/voice";
 import {
   createVoiceDebugBus,
@@ -141,6 +146,15 @@ export type ComposerVoice = {
   ambientWakeWatch?: boolean;
   ambientFollowUpRemainingSec: number;
   ambientPendingUpdatesCount: number;
+  /** Number of updates currently queued/held waiting for a quiet gap (Live attention queue, Live standby, or Dictate deferred). */
+  pendingUpdatesCount?: number;
+  /** Effective spoken verbosity tier resolved for the active chat. */
+  effectiveVerbosity?: VoiceVerbosity;
+  /** Active per-chat verbosity override (null when following Auto / persisted pref). */
+  sessionVerbosityOverride?: VoiceVerbosity | null;
+  /** True when the active chat thread is an orchestrator thread. */
+  isOrchestratorThread?: boolean;
+  setSessionVerbosity?: (verbosity: VoiceVerbosityPref) => void;
   voiceToast?: string | null;
   error: string | null;
   voiceThreadId: string | null;
@@ -250,6 +264,7 @@ export function useVoiceMode({
   isChatActive,
   isTurnPending = false,
   isWorkspaceSession = false,
+  isOrchestratorThread = false,
   blocked = null,
   pendingDecisionsCount,
   onSubmitMessage,
@@ -262,6 +277,12 @@ export function useVoiceMode({
   liveGatedHangupMs,
   liveIdleHangupMs,
   liveAmbientIdleHangupMs,
+  liveAttentionSpeechSettleMs,
+  liveAttentionTurnSettleMs,
+  liveAttentionWakeFloorMs,
+  liveAttentionOrchestratorCooldownMs,
+  dictateQuietSettleMs,
+  dictateHeadsUpCooldownMs,
   ambientFollowUpMs,
   ttsEchoWindowMs,
   wakeSteerQueueMaxMs,
@@ -283,6 +304,8 @@ export function useVoiceMode({
   isTurnPending?: boolean;
   /** True for workspace harness sessions (including pre-session launch). */
   isWorkspaceSession?: boolean;
+  /** True when the active thread is an orchestrator thread (defaults verbosity to quiet). */
+  isOrchestratorThread?: boolean;
   /** Active permission dialog or QuestionCard state in a workspace session. */
   blocked?: VoiceBlockedState | null;
   /** Open orchestrator/session decision count for Live mode background arrival notices. */
@@ -305,6 +328,14 @@ export function useVoiceMode({
   liveIdleHangupMs?: number;
   /** Optional Ambient Live idle hangup timeout override (for tests). */
   liveAmbientIdleHangupMs?: number;
+  /** Optional Live attention queue timing overrides (for tests). */
+  liveAttentionSpeechSettleMs?: number;
+  liveAttentionTurnSettleMs?: number;
+  liveAttentionWakeFloorMs?: number;
+  liveAttentionOrchestratorCooldownMs?: number;
+  /** Optional Dictate quiet-settle / orchestrator cooldown overrides (for tests). */
+  dictateQuietSettleMs?: number;
+  dictateHeadsUpCooldownMs?: number;
   /** Optional Ambient follow-up window override (for tests). */
   ambientFollowUpMs?: number;
   /** Optional window for treating recently finished TTS as mic echo (for tests). */
@@ -354,6 +385,15 @@ export function useVoiceMode({
   const [ambientWakeWatchActive, setAmbientWakeWatchActive] = useState(false);
   const [ambientDictateCheckingWake, setAmbientDictateCheckingWake] = useState(false);
   const [ambientLiveCheckingWake, setAmbientLiveCheckingWake] = useState(false);
+  const [sessionVerbosityByThread, setSessionVerbosityByThread] = useState<Record<string, VoiceVerbosity>>({});
+  const sessionVerbosityByThreadRef = useRef<Record<string, VoiceVerbosity>>({});
+  sessionVerbosityByThreadRef.current = sessionVerbosityByThread;
+  const [dictatePendingUpdatesCount, setDictatePendingUpdatesCount] = useState(0);
+  const [deferredWakeFlushNonce, setDeferredWakeFlushNonce] = useState(0);
+  const deferredDictateIdsRef = useRef<string[]>([]);
+  const deferredWakeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastDictateSpeechStoppedAtRef = useRef<number | null>(null);
+  const lastDictateHeadsUpAtRef = useRef<number | null>(null);
   const [voiceToast, setVoiceToast] = useState<string | null>(null);
   const voiceToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [customPresets, setCustomPresets] = useState<ClientVoicePreset[]>(() => initialCustomPresets ?? []);
@@ -417,6 +457,17 @@ export function useVoiceMode({
   const ambientWakePhrase = resolveAmbientWakePhrase(prefs.ambientWakeWord, agentName);
   const ambientSupported = ambientWakePhrase !== null;
   const pausedAway = state !== "idle" && voiceThreadId !== null && voiceThreadId !== activeThreadId;
+  const sessionVerbosityOverride: VoiceVerbosity | null = sessionVerbosityByThread[activeThreadId] ?? null;
+  const effectiveVerbosity: VoiceVerbosity = resolveEffectiveVoiceVerbosity({
+    pref: prefs.verbosity,
+    sessionOverride: sessionVerbosityOverride,
+    isOrchestratorThread,
+    mode: prefs.mode,
+  });
+  const effectiveVerbosityRef = useRef<VoiceVerbosity>(effectiveVerbosity);
+  effectiveVerbosityRef.current = effectiveVerbosity;
+  const isOrchestratorThreadRef = useRef<boolean>(isOrchestratorThread);
+  isOrchestratorThreadRef.current = isOrchestratorThread;
 
   const stateRef = useRef<VoiceState>("idle");
   const setVoiceState = useCallback((next: VoiceState) => {
@@ -426,7 +477,17 @@ export function useVoiceMode({
 
   const heardSpeechRef = useRef(false);
   const setHeardSpeechState = useCallback((next: boolean) => {
+    const prev = heardSpeechRef.current;
     heardSpeechRef.current = next;
+    if (
+      prev &&
+      !next &&
+      prefsRef.current.mode !== "live" &&
+      !awaitingReplyRef.current &&
+      !submitInFlightRef.current
+    ) {
+      lastDictateSpeechStoppedAtRef.current = Date.now();
+    }
     setHeardSpeech(next);
   }, []);
 
@@ -862,6 +923,42 @@ export function useVoiceMode({
     }
   }, [clearAmbientFollowUpWindow, isAmbientLiveActive, playEarcon, setVoiceState]);
 
+  const setSessionVerbosity = useCallback((verbosity: VoiceVerbosityPref) => {
+    const normalized = normalizeVoiceVerbosityPref(verbosity);
+    const tid = activeThreadIdRef.current;
+    if (normalized === "auto") {
+      if (tid && sessionVerbosityByThreadRef.current[tid]) {
+        const nextMap = { ...sessionVerbosityByThreadRef.current };
+        delete nextMap[tid];
+        sessionVerbosityByThreadRef.current = nextMap;
+        setSessionVerbosityByThread(nextMap);
+      }
+      if (prefsRef.current.verbosity !== "auto") {
+        updatePrefsRef.current({ verbosity: "auto" });
+      }
+    } else if (tid) {
+      const nextMap = { ...sessionVerbosityByThreadRef.current, [tid]: normalized };
+      sessionVerbosityByThreadRef.current = nextMap;
+      setSessionVerbosityByThread(nextMap);
+    } else {
+      updatePrefsRef.current({ verbosity: normalized });
+    }
+    setDeferredWakeFlushNonce((n) => n + 1);
+  }, []);
+
+  const applyVoiceOutputCommandPatch = useCallback(
+    (patch: VoiceOutputCommandPatch) => {
+      const { verbosity, ...rest } = patch;
+      if (verbosity !== undefined) {
+        setSessionVerbosity(verbosity);
+      }
+      if (Object.keys(rest).length > 0) {
+        updatePrefsRef.current(rest);
+      }
+    },
+    [setSessionVerbosity],
+  );
+
   // Live Speech-to-Speech controller (Mode B) — completely idle unless prefs.mode === "live".
   const liveVoice = useLiveVoice({
     activeThreadId,
@@ -880,11 +977,14 @@ export function useVoiceMode({
     voiceOverride: prefs.voiceOverride,
     speechRate: prefs.speechRate,
     tonePreset: prefs.tonePreset,
+    verbosity: effectiveVerbosity,
+    isOrchestratorThread,
     customStyleNote: prefs.customStyleNote,
     outputVolume: prefs.outputVolume,
     earconsEnabled: prefs.earcons,
     onSubmitMessage,
     onUpdatePrefs: (patch) => updatePrefsRef.current(patch),
+    onSetSessionVerbosity: setSessionVerbosity,
     onVoiceToast: showVoiceToast,
     onStopGeneration,
     onSendChatMessage,
@@ -904,6 +1004,10 @@ export function useVoiceMode({
     gatedHangupMs: liveGatedHangupMs,
     idleHangupMs: liveIdleHangupMs,
     ambientIdleHangupMs: liveAmbientIdleHangupMs,
+    attentionSpeechSettleMs: liveAttentionSpeechSettleMs,
+    attentionTurnSettleMs: liveAttentionTurnSettleMs,
+    attentionWakeFloorMs: liveAttentionWakeFloorMs,
+    attentionOrchestratorCooldownMs: liveAttentionOrchestratorCooldownMs,
   });
   const liveVoiceRef = useRef(liveVoice);
   liveVoiceRef.current = liveVoice;
@@ -1797,6 +1901,17 @@ export function useVoiceMode({
     if (patch.tonePreset !== undefined) {
       sanitizedPatch.tonePreset = normalizeVoiceTonePreset(patch.tonePreset);
     }
+    if (patch.verbosity !== undefined) {
+      sanitizedPatch.verbosity = normalizeVoiceVerbosityPref(patch.verbosity);
+      const tid = activeThreadIdRef.current;
+      if (tid && sessionVerbosityByThreadRef.current[tid]) {
+        const nextMap = { ...sessionVerbosityByThreadRef.current };
+        delete nextMap[tid];
+        sessionVerbosityByThreadRef.current = nextMap;
+        setSessionVerbosityByThread(nextMap);
+      }
+      setDeferredWakeFlushNonce((n) => n + 1);
+    }
     if (patch.customStyleNote !== undefined) {
       sanitizedPatch.customStyleNote = sanitizeVoiceCustomStyleNote(patch.customStyleNote);
     }
@@ -1948,11 +2063,15 @@ export function useVoiceMode({
     awaitingReplyRef.current = false;
     replyTrackerRef.current = null;
     streamDoneRef.current = false;
+    lastDictateSpeechStoppedAtRef.current = null;
     setCaption("");
     if (wasUserInitiated && isAmbientDictateActive() && !mutedRef.current) {
       openAmbientFollowUpWindow();
     }
     beginListeningRef.current();
+    if (deferredDictateIdsRef.current.length > 0) {
+      setDeferredWakeFlushNonce((n) => n + 1);
+    }
   }, [isAmbientDictateActive, openAmbientFollowUpWindow]);
 
   const scheduleThinkingAck = useCallback((armedGen: number) => {
@@ -3075,14 +3194,18 @@ export function useVoiceMode({
         }
       }
 
-      // M2: Deterministic pre-submit verbal voice-output command interceptor ("speak slower", "be more concise", etc.).
-      const outputCmd = matchVoiceOutputCommand(text, prefsRef.current);
+      // M2: Deterministic pre-submit verbal voice-output command interceptor ("speak slower", "go quiet", "be more concise", etc.).
+      const outputCmd = matchVoiceOutputCommand(text, {
+        ...prefsRef.current,
+        verbosity: effectiveVerbosityRef.current,
+      });
       let effectiveText = text;
       if (outputCmd.matched) {
-        updatePrefsRef.current(outputCmd.patch);
+        applyVoiceOutputCommandPatch(outputCmd.patch);
         showVoiceToast(outputCmd.summary);
         if (outputCmd.pure) {
           dictateSpeechStoppedPerfRef.current = null;
+          lastDictateSpeechStoppedAtRef.current = null;
           resetDraft();
           playEarcon("ready");
           if (commitTokenRef.current === commitToken) {
@@ -3098,6 +3221,7 @@ export function useVoiceMode({
         }
       }
 
+      lastDictateSpeechStoppedAtRef.current = null;
       submittedText = effectiveText;
       debugBus.emit({
         kind: "verdict",
@@ -3177,6 +3301,7 @@ export function useVoiceMode({
   }, [
     armForNudge,
     armForReply,
+    applyVoiceOutputCommandPatch,
     clearSpeechQueue,
     debugBus,
     getActiveAmbientWakePhrase,
@@ -3780,6 +3905,12 @@ export function useVoiceMode({
         heardSpeech: heardSpeechRef.current,
         speechCandidate: speechCandidateRef.current,
         hasDraft,
+        lastUserSpeechAtMs: lastDictateSpeechStoppedAtRef.current,
+        quietSettleMs: dictateQuietSettleMs,
+        isOrchestratorThread: isOrchestratorThreadRef.current,
+        verbosity: effectiveVerbosityRef.current,
+        lastHeadsUpAtMs: lastDictateHeadsUpAtRef.current,
+        headsUpCooldownMs: dictateHeadsUpCooldownMs,
         isBlocked: false,
         transcriptReady,
         suppressed: suppressAutoWakeUntilIdleRef.current,
@@ -3793,6 +3924,15 @@ export function useVoiceMode({
       listeningBaselineRef.current = wake.nextBaseline;
 
       if (wake.action === "arm") {
+        if (deferredWakeTimerRef.current !== null) {
+          clearTimeout(deferredWakeTimerRef.current);
+          deferredWakeTimerRef.current = null;
+        }
+        deferredDictateIdsRef.current = [];
+        setDictatePendingUpdatesCount(0);
+        if (wake.reason === "tail_bubble") {
+          lastDictateHeadsUpAtRef.current = Date.now();
+        }
         // Discard any idle silent recorder (keeping muted state intact) and arm from the pre-wake baseline.
         stopRecorder("discard");
         clearSpeechQueue();
@@ -3807,6 +3947,28 @@ export function useVoiceMode({
         setCaption("");
         setVoiceState("thinking");
       } else {
+        const nextDeferred = wake.deferredIds ?? [];
+        const prevDeferredCount = deferredDictateIdsRef.current.length;
+        deferredDictateIdsRef.current = nextDeferred;
+        setDictatePendingUpdatesCount(nextDeferred.length);
+        if (
+          prevDeferredCount === 0 &&
+          nextDeferred.length > 0 &&
+          !pausedAwayRef.current &&
+          !mutedRef.current
+        ) {
+          playEarcon("update");
+        }
+        if (deferredWakeTimerRef.current !== null) {
+          clearTimeout(deferredWakeTimerRef.current);
+          deferredWakeTimerRef.current = null;
+        }
+        if (wake.retryAfterMs && wake.retryAfterMs > 0) {
+          deferredWakeTimerRef.current = setTimeout(() => {
+            deferredWakeTimerRef.current = null;
+            setDeferredWakeFlushNonce((n) => n + 1);
+          }, wake.retryAfterMs);
+        }
         // Safety net: if the turn ended while stuck in "thinking" or "blocked" with nothing in flight, resume listening.
         if (
           (stateRef.current === "thinking" || stateRef.current === "blocked") &&
@@ -3859,6 +4021,11 @@ export function useVoiceMode({
     isChatActive,
     isTurnPending,
     isWorkspaceSession,
+    isOrchestratorThread,
+    effectiveVerbosity,
+    deferredWakeFlushNonce,
+    dictateQuietSettleMs,
+    dictateHeadsUpCooldownMs,
     transcriptReady,
     blocked,
     armForReply,
@@ -3869,6 +4036,7 @@ export function useVoiceMode({
     enqueueSpeechChunks,
     finishAwaitingReplyAndListen,
     clearReplyGuardTimer,
+    playEarcon,
     setHeardSpeechState,
     setVoiceState,
     stopRecorder,
@@ -3884,6 +4052,14 @@ export function useVoiceMode({
     ambientLiveConnectingRef.current = false;
     clearAmbientFollowUpWindow();
     stopAmbientLiveStandby();
+    if (deferredWakeTimerRef.current !== null) {
+      clearTimeout(deferredWakeTimerRef.current);
+      deferredWakeTimerRef.current = null;
+    }
+    deferredDictateIdsRef.current = [];
+    lastDictateSpeechStoppedAtRef.current = null;
+    lastDictateHeadsUpAtRef.current = null;
+    setDictatePendingUpdatesCount(0);
     liveVoiceRef.current.disconnect({ keepalive: true });
     closeStreamingGate({ clearBuffer: true, clearRing: true });
     void streamingAdapterRef.current?.disconnect();
@@ -4526,10 +4702,13 @@ export function useVoiceMode({
         playEarcon("error");
         return;
       }
-      // Pure voice-output commands ("slow down") adjust playback without touching the running turn.
-      const outputCmd = matchVoiceOutputCommand(steerText, prefsRef.current);
+      // Pure voice-output commands ("slow down", "go quiet") adjust playback/verbosity without touching the running turn.
+      const outputCmd = matchVoiceOutputCommand(steerText, {
+        ...prefsRef.current,
+        verbosity: effectiveVerbosityRef.current,
+      });
       if (outputCmd.matched && outputCmd.pure) {
-        updatePrefsRef.current(outputCmd.patch);
+        applyVoiceOutputCommandPatch(outputCmd.patch);
         showVoiceToast(outputCmd.summary);
         playEarcon("ready");
         debugBus.emit({ kind: "verdict", code: "output_command", label: "Voice output command", text: steerText, turnId, redactable: true });
@@ -4545,7 +4724,7 @@ export function useVoiceMode({
     const next = run();
     wakeSteerChainRef.current = next.catch(() => {});
     return next;
-  }, [cancelSpeech, commitCurrentTurn, debugBus, isAmbientDictateActive, playEarcon, showVoiceToast]);
+  }, [applyVoiceOutputCommandPatch, cancelSpeech, commitCurrentTurn, debugBus, isAmbientDictateActive, playEarcon, showVoiceToast]);
 
   const decideAmbientWakeWatchClip = useCallback(async (
     clip: Blob,
@@ -4699,7 +4878,10 @@ export function useVoiceMode({
       clearAmbientFollowUpWindow();
     }
 
-    const outputCmd = matchVoiceOutputCommand(steerText, prefsRef.current);
+    const outputCmd = matchVoiceOutputCommand(steerText, {
+      ...prefsRef.current,
+      verbosity: effectiveVerbosityRef.current,
+    });
     const isPureOutputCmd = outputCmd.matched && outputCmd.pure;
     return {
       text: steerText,
@@ -5053,6 +5235,8 @@ export function useVoiceMode({
     (prefs.mode === "live" ? ambientLiveCheckingWake : ambientDictateCheckingWake);
   const ambientPendingUpdatesCount =
     prefs.mode === "live" && ambientStandby && !liveVoice.connected ? liveVoice.pendingUpdatesCount : 0;
+  const pendingUpdatesCount =
+    prefs.mode === "live" ? liveVoice.pendingUpdatesCount : dictatePendingUpdatesCount;
 
   // M3: Play a soft double-chime once when waiting updates transition 0 -> >0 during Ambient Live Standby.
   useEffect(() => {
@@ -5154,6 +5338,11 @@ export function useVoiceMode({
     ambientWakeWatch: ambientWakeWatchActive,
     ambientFollowUpRemainingSec,
     ambientPendingUpdatesCount,
+    pendingUpdatesCount,
+    effectiveVerbosity,
+    sessionVerbosityOverride,
+    isOrchestratorThread,
+    setSessionVerbosity,
     voiceToast,
     error,
     voiceThreadId,

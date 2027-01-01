@@ -595,6 +595,190 @@ export function sanitizeVoiceCustomStyleNote(raw: unknown): string {
     .slice(0, VOICE_CUSTOM_STYLE_NOTE_MAX_CHARS);
 }
 
+export type VoiceVerbosity = "quiet" | "summary" | "full";
+export type VoiceVerbosityPref = "auto" | VoiceVerbosity;
+
+export const ALLOWED_VOICE_VERBOSITIES: ReadonlyArray<VoiceVerbosity> = [
+  "quiet",
+  "summary",
+  "full",
+];
+
+export const ALLOWED_VOICE_VERBOSITY_PREFS: ReadonlyArray<VoiceVerbosityPref> = [
+  "auto",
+  "quiet",
+  "summary",
+  "full",
+];
+
+const ALLOWED_VOICE_VERBOSITY_SET = new Set<string>(ALLOWED_VOICE_VERBOSITIES);
+const ALLOWED_VOICE_VERBOSITY_PREF_SET = new Set<string>(ALLOWED_VOICE_VERBOSITY_PREFS);
+
+/** Normalize a concrete verbosity level, returning null when unset or invalid. */
+export function normalizeVoiceVerbosity(raw: unknown): VoiceVerbosity | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().toLowerCase();
+  return ALLOWED_VOICE_VERBOSITY_SET.has(clean) ? (clean as VoiceVerbosity) : null;
+}
+
+/** Normalize a persisted verbosity preference ("auto" | "quiet" | "summary" | "full"), defaulting to "auto". */
+export function normalizeVoiceVerbosityPref(raw: unknown): VoiceVerbosityPref {
+  if (typeof raw !== "string") return "auto";
+  const clean = raw.trim().toLowerCase();
+  return ALLOWED_VOICE_VERBOSITY_PREF_SET.has(clean) ? (clean as VoiceVerbosityPref) : "auto";
+}
+
+/**
+ * Resolve the effective spoken verbosity for the active chat:
+ * per-session override > explicit pref > chat-type default (Orchestrator -> quiet; Normal -> full in Dictate, summary in Live).
+ */
+export function resolveEffectiveVoiceVerbosity(opts: {
+  pref?: VoiceVerbosityPref;
+  sessionOverride?: VoiceVerbosity | null;
+  isOrchestratorThread?: boolean;
+  mode?: VoiceMode;
+} = {}): VoiceVerbosity {
+  const session = normalizeVoiceVerbosity(opts.sessionOverride);
+  if (session) return session;
+  const pref = normalizeVoiceVerbosity(opts.pref);
+  if (pref) return pref;
+  if (opts.isOrchestratorThread) return "quiet";
+  return opts.mode === "live" ? "summary" : "full";
+}
+
+/** Step verbosity monotonically quieter ("briefer") or louder ("more_detail") across quiet < summary < full. */
+export function stepVoiceVerbosity(
+  current: VoiceVerbosity | VoiceVerbosityPref | undefined,
+  delta: "briefer" | "more_detail" | "normal",
+): VoiceVerbosity {
+  if (delta === "normal") return "summary";
+  const resolved: VoiceVerbosity = normalizeVoiceVerbosity(current) ?? "summary";
+  const idx = ALLOWED_VOICE_VERBOSITIES.indexOf(resolved);
+  if (delta === "briefer") {
+    return ALLOWED_VOICE_VERBOSITIES[Math.max(0, idx - 1)];
+  }
+  return ALLOWED_VOICE_VERBOSITIES[Math.min(ALLOWED_VOICE_VERBOSITIES.length - 1, idx + 1)];
+}
+
+export type VoiceUpdatePriority = 0 | 1 | 2;
+
+export type VoiceUpdateCategory =
+  | "direct_reply"
+  | "decision"
+  | "worker_blocked"
+  | "worker_failed"
+  | "worker_completed"
+  | "routine_chatter"
+  | "heartbeat"
+  | "general";
+
+export type VoiceUpdateDelivery = "speak" | "coalesce" | "screen_only";
+
+export type VoiceUpdateClassification = {
+  priority: VoiceUpdatePriority;
+  category: VoiceUpdateCategory;
+  reason: string;
+};
+
+export const VOICE_QUIET_SETTLE_MS = 1_500;
+export const VOICE_ORCHESTRATOR_HEADSUP_COOLDOWN_MS = 60_000;
+
+const NEGATED_FAILURE_RE =
+  /\b(?:0|zero|no)\s+(?:failed|failures?|errors?|blockers?)\b|\b(?:not\s+blocked|unblocked)\b/gi;
+const DECISION_UPDATE_RE =
+  /(?:new\s+decision\s+card|decision\s+#\d+|waiting\s+on\s+(?:your\s+)?(?:decision|approval|call|input)|needs?\s+your\s+(?:decision|call|approval|input)|filed\s+(?:a\s+)?(?:decision|action)\s+card)/i;
+const BLOCKED_UPDATE_RE =
+  /(?:workers?\s+blocked|\bblocked\b(?:\s+on|\s*:|\s*[—-]|\s+at|\s+waiting|\b)|\bstalled\b|\bneeds?\s+(?:a\s+look|attention|intervention|help)\b)/i;
+const FAILED_UPDATE_RE =
+  /(?:\b(?:failed|crashed|errored|timed\s+out|aborted|broken)\b|\b(?:build|tests?|ci|deploy)\s+failed\b|\berror\s*:\s*)/i;
+const ROUTINE_CHATTER_RE =
+  /(?:\bstill\s+(?:working|building|running|testing|capturing|checking|waiting|in\s+progress)\b|\bin\s+progress\b|\bcapturing\s+screenshots?\b|\bbuilding\s+now\b|\brunning\s+tests?\b|\bstarting\s+worker\b|\bspawned\s+(?:\d+\s+)?workers?\b|\bdispatched\s+(?:\d+\s+)?workers?\b|\bworkers?\s+(?:are\s+)?(?:still\s+)?running\b|\bworking\s+on\s+it\b|\bchecking\s+on\b|\bno\s+action\s+needed\b|\bnothing\s+(?:new\s+)?to\s+report\b|\ball\s+quiet\b|\bstanding\s+by\b)/i;
+const WORKER_COMPLETED_RE =
+  /(?:\b(?:completed|finished|done|shipped|merged|deployed|wrapped\s+up|ready\s+for\s+review)\b|\bpr\s+#?\d+\b|\bpull\s+request\b|\bworker\s+update\b|\bpassed\s+all\s+tests?\b|\ball\s+\d+\s+tests?\s+pass)/i;
+const QUIET_HEARTBEAT_RE =
+  /^(?:all\s+good\.?|heartbeat(?:\s*\([^)]*\))?\s*:?\s*(?:all\s+good|ok|no\s+issues|nothing\s+flagged)\.?|\[heartbeat\]\s+\d+\s+workers?\s+running\.?)$/i;
+
+/**
+ * Classify an incoming workspace or orchestrator update into attention priorities:
+ * - Priority 0: direct replies, new Decision cards, blocked/failed workers (always surface at next quiet gap).
+ * - Priority 1: worker completed / PR merged / general unsolicited reply (heads-up in summary, coalesced/chime in quiet).
+ * - Priority 2: routine intermediate worker chatter ("still building", "capturing screenshots") and heartbeats (screen-only in quiet & summary, spoken only in full).
+ */
+export function classifyVoiceUpdate(opts: {
+  text: string;
+  userInitiated?: boolean;
+  isDecisionArrival?: boolean;
+  triggerText?: string | null;
+  isOrchestratorThread?: boolean;
+}): VoiceUpdateClassification {
+  if (opts.isDecisionArrival) {
+    return { priority: 0, category: "decision", reason: "new decision card" };
+  }
+  if (opts.userInitiated) {
+    return { priority: 0, category: "direct_reply", reason: "reply to user turn" };
+  }
+
+  const rawText = String(opts.text || "").trim();
+  const trigger = String(opts.triggerText || "").trim();
+  const scrubbedText = rawText.replace(NEGATED_FAILURE_RE, " ");
+  const scrubbedTrigger = trigger.replace(NEGATED_FAILURE_RE, " ");
+
+  // Routine quiet heartbeats stay screen-only unless they flag a blocker or issue.
+  if (
+    QUIET_HEARTBEAT_RE.test(rawText) ||
+    (/^\[Heartbeat\]/i.test(trigger) && !/\b(?:flagged|needs a look|blocked|failed|stalled)\b/i.test(`${scrubbedTrigger} ${scrubbedText}`))
+  ) {
+    return { priority: 2, category: "heartbeat", reason: "routine heartbeat" };
+  }
+
+  if (DECISION_UPDATE_RE.test(scrubbedText) || DECISION_UPDATE_RE.test(scrubbedTrigger)) {
+    return { priority: 0, category: "decision", reason: "decision needs input" };
+  }
+
+  if (
+    BLOCKED_UPDATE_RE.test(scrubbedText) ||
+    /\b(?:worker\s+blocked|workers\s+blocked|flagged|needs a look)\b/i.test(scrubbedTrigger)
+  ) {
+    return { priority: 0, category: "worker_blocked", reason: "worker blocked or needs attention" };
+  }
+
+  if (FAILED_UPDATE_RE.test(scrubbedText)) {
+    return { priority: 0, category: "worker_failed", reason: "worker or check failed" };
+  }
+
+  const hasCompletedSignal = WORKER_COMPLETED_RE.test(rawText);
+  if (ROUTINE_CHATTER_RE.test(rawText) && !hasCompletedSignal) {
+    return { priority: 2, category: "routine_chatter", reason: "intermediate worker progress" };
+  }
+
+  if (hasCompletedSignal) {
+    return { priority: 1, category: "worker_completed", reason: "worker completed or shipped" };
+  }
+
+  if (/^\[Heartbeat\]/i.test(rawText) || /\bheartbeat\b/i.test(rawText)) {
+    return { priority: 2, category: "heartbeat", reason: "heartbeat update" };
+  }
+
+  return {
+    priority: 1,
+    category: opts.isOrchestratorThread ? "worker_completed" : "general",
+    reason: opts.isOrchestratorThread ? "orchestrator update" : "unsolicited workspace reply",
+  };
+}
+
+/** Map an update's priority + active verbosity tier to a spoken delivery policy. */
+export function resolveVoiceUpdateDelivery(
+  classification: Pick<VoiceUpdateClassification, "priority" | "category">,
+  verbosity: VoiceVerbosity,
+): VoiceUpdateDelivery {
+  if (classification.priority === 0) return "speak";
+  if (classification.priority === 2) {
+    return verbosity === "full" ? "speak" : "screen_only";
+  }
+  // Priority 1: speak in full/summary; coalesce + cooldown-gate in quiet mode.
+  return verbosity === "quiet" ? "coalesce" : "speak";
+}
+
 export type VoicePrefs = {
   mode: VoiceMode;
   dictateEngine: VoiceDictateEngine;
@@ -610,6 +794,7 @@ export type VoicePrefs = {
   voiceOverride: string | null;
   speechRate: number;
   tonePreset: VoiceTonePreset;
+  verbosity: VoiceVerbosityPref;
   customStyleNote: string;
   outputVolume: number;
 };
@@ -632,6 +817,7 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   voiceOverride: null,
   speechRate: 1.0,
   tonePreset: "default",
+  verbosity: "auto",
   customStyleNote: "",
   outputVolume: 1.0,
 };
@@ -822,6 +1008,7 @@ export function parseVoicePrefs(raw: string | null | undefined): VoicePrefs {
         ? clampVoiceSpeechRate(obj.speechRate)
         : DEFAULT_VOICE_PREFS.speechRate;
     const tonePreset = normalizeVoiceTonePreset(obj.tonePreset);
+    const verbosity = normalizeVoiceVerbosityPref(obj.verbosity);
     const customStyleNote = sanitizeVoiceCustomStyleNote(obj.customStyleNote);
     const outputVolume =
       typeof obj.outputVolume === "number" && Number.isFinite(obj.outputVolume)
@@ -842,6 +1029,7 @@ export function parseVoicePrefs(raw: string | null | undefined): VoicePrefs {
       voiceOverride,
       speechRate,
       tonePreset,
+      verbosity,
       customStyleNote,
       outputVolume,
     };
@@ -850,10 +1038,14 @@ export function parseVoicePrefs(raw: string | null | undefined): VoicePrefs {
   }
 }
 
+export type VoiceOutputCommandPatch = Partial<
+  Pick<VoicePrefs, "speechRate" | "tonePreset" | "outputVolume" | "verbosity">
+>;
+
 export type VoiceOutputCommandMatch = {
   matched: boolean;
   pure: boolean;
-  patch: Partial<Pick<VoicePrefs, "speechRate" | "tonePreset" | "outputVolume">>;
+  patch: VoiceOutputCommandPatch;
   remainingText: string;
   summary: string;
 };
@@ -866,9 +1058,16 @@ const TONE_LABELS: Record<VoiceTonePreset, string> = {
   detailed: "Detailed",
 };
 
+const VERBOSITY_LABELS: Record<VoiceVerbosityPref, string> = {
+  auto: "Auto",
+  quiet: "Quiet",
+  summary: "Summary",
+  full: "Full",
+};
+
 /** Format a compact human-readable label for a voice output pref patch (for dock toasts / chips). */
 export function formatVoiceOutputSummary(
-  patch: Partial<Pick<VoicePrefs, "voiceOverride" | "speechRate" | "tonePreset" | "outputVolume">>,
+  patch: Partial<Pick<VoicePrefs, "voiceOverride" | "speechRate" | "tonePreset" | "verbosity" | "outputVolume">>,
   opts?: { customPresets?: ReadonlyArray<{ id: string; label: string }> },
 ): string {
   const parts: string[] = [];
@@ -894,17 +1093,22 @@ export function formatVoiceOutputSummary(
   if (patch.tonePreset !== undefined) {
     parts.push(TONE_LABELS[patch.tonePreset]);
   }
+  if (patch.verbosity !== undefined) {
+    parts.push(VERBOSITY_LABELS[patch.verbosity]);
+  }
   if (patch.outputVolume !== undefined) {
     parts.push(`${Math.round(patch.outputVolume * 100)}%`);
   }
   return parts.length > 0 ? `Voice: ${parts.join(" · ")}` : "Voice updated";
 }
 
+type OutputCmdCurrent = Pick<VoicePrefs, "speechRate" | "tonePreset" | "outputVolume"> & {
+  verbosity?: VoiceVerbosityPref;
+};
+
 type OutputCmdRule = {
   re: RegExp;
-  apply: (
-    cur: Pick<VoicePrefs, "speechRate" | "tonePreset" | "outputVolume">,
-  ) => Partial<Pick<VoicePrefs, "speechRate" | "tonePreset" | "outputVolume">>;
+  apply: (cur: OutputCmdCurrent) => VoiceOutputCommandPatch;
 };
 
 const VOICE_OUTPUT_COMMAND_RULES: ReadonlyArray<OutputCmdRule> = [
@@ -921,6 +1125,26 @@ const VOICE_OUTPUT_COMMAND_RULES: ReadonlyArray<OutputCmdRule> = [
     apply: () => ({ speechRate: 1.0 }),
   },
   {
+    re: /^(?:go\s+quiet|quiet\s+mode|quiet\s+verbosity|blockers\s+only|only\s+blockers|just\s+blockers|only\s+tell\s+me\s+blockers|only\s+announce\s+blockers)\b/i,
+    apply: () => ({ verbosity: "quiet" }),
+  },
+  {
+    re: /^(?:be\s+(?:a\s+bit\s+|a\s+little\s+)?briefer|be\s+(?:a\s+bit\s+|a\s+little\s+)?less\s+verbose|less\s+verbose|less\s+detail|fewer\s+updates)\b/i,
+    apply: (cur) => ({ verbosity: stepVoiceVerbosity(cur.verbosity, "briefer") }),
+  },
+  {
+    re: /^(?:normal\s+verbosity|summary\s+mode|summary\s+verbosity|summaries\s+only|summarize\s+updates)\b/i,
+    apply: () => ({ verbosity: "summary" }),
+  },
+  {
+    re: /^(?:auto\s+verbosity|default\s+verbosity|reset\s+verbosity)\b/i,
+    apply: () => ({ verbosity: "auto" }),
+  },
+  {
+    re: /^(?:tell\s+me\s+everything|say\s+everything|full\s+verbosity|full\s+updates|full\s+detail|be\s+(?:a\s+bit\s+|a\s+little\s+)?more\s+verbose|more\s+verbose|give\s+me\s+more\s+detail)\b/i,
+    apply: () => ({ verbosity: "full" }),
+  },
+  {
     re: /^(?:be\s+(?:more\s+)?concise|more\s+concise|concise\s+mode|shorter\s+answers?|keep\s+it\s+(?:short|brief|concise))\b/i,
     apply: () => ({ tonePreset: "concise" }),
   },
@@ -933,8 +1157,12 @@ const VOICE_OUTPUT_COMMAND_RULES: ReadonlyArray<OutputCmdRule> = [
     apply: () => ({ tonePreset: "conversational" }),
   },
   {
-    re: /^(?:be\s+(?:more\s+)?detailed|more\s+detailed|more\s+detail|detailed\s+mode|read\s+full\s+replies)\b/i,
+    re: /^(?:be\s+(?:more\s+)?detailed|more\s+detailed|detailed\s+mode|read\s+full\s+replies)\b/i,
     apply: () => ({ tonePreset: "detailed" }),
+  },
+  {
+    re: /^more\s+detail\b/i,
+    apply: () => ({ tonePreset: "detailed", verbosity: "full" }),
   },
   {
     re: /^(?:default|normal|reset)\s+tone\b/i,
@@ -959,12 +1187,12 @@ const LEADING_POLITE_RE =
 
 /**
  * Deterministic pre-submit command matcher for Dictate mode.
- * Recognizes pure voice-output adjustments ("speak slower", "be more concise", "quieter")
+ * Recognizes pure voice-output adjustments ("speak slower", "be more concise", "go quiet", "quieter")
  * and leading mixed turns ("be concise and summarize that PR") without false triggers mid-sentence.
  */
 export function matchVoiceOutputCommand(
   text: string,
-  current: Pick<VoicePrefs, "speechRate" | "tonePreset" | "outputVolume"> = DEFAULT_VOICE_PREFS,
+  current: OutputCmdCurrent = DEFAULT_VOICE_PREFS,
 ): VoiceOutputCommandMatch {
   const raw = String(text || "").trim();
   if (!raw) {
@@ -972,8 +1200,8 @@ export function matchVoiceOutputCommand(
   }
 
   let rest = raw.replace(LEADING_POLITE_RE, "").trim();
-  const patch: Partial<Pick<VoicePrefs, "speechRate" | "tonePreset" | "outputVolume">> = {};
-  const working = { ...current };
+  const patch: VoiceOutputCommandPatch = {};
+  const working: OutputCmdCurrent = { ...current };
   let matchedAny = false;
 
   // Allow chaining up to 2 leading voice-output adjustments ("speak slower and be more direct").
@@ -1414,7 +1642,7 @@ export function matchAmbientSpeechStopWithTtsBleed(
 }
 
 const LIVE_AMBIENT_PAUSE_RE =
-  /^(?:(?:hey|ok|okay|alright|all\s+right|no|wait|hold\s+on|please|thanks|thank\s+you)(?:[\s,!?:;]+)){0,2}(?:pause(?:\s+(?:live|voice|listening|mode))?|(?:(?:go(?:\s+back)?|back|switch|return|enter|into)\s+(?:to\s+|into\s+)?)?stand\s*by(?:\s+mode)?|go(?:\s+back)?\s+to\s+sleep|sleep\s+mode|that(?:'s|\s+is)\s+(?:all|it))(?:[\s,!?:;]+(?:for\s+now|please|thanks|thank\s+you)){0,2}$/i;
+  /^(?:(?:hey|ok|okay|alright|all\s+right|no|wait|hold\s+on|please|thanks|thank\s+you)(?:[\s,!?:;]+)){0,2}(?:pause(?:\s+(?:live|voice|listening|mode))?|(?:(?:go(?:\s+back)?|back|switch|return|enter|into)\s+(?:to\s+|into\s+)?)?stand\s*by(?:\s+mode)?|go(?:\s+back)?\s+to\s+sleep|sleep\s+mode|that(?:'?s|\s+is)\s+(?:all|it))(?:[\s,!?:;]+(?:for\s+now|please|thanks|thank\s+you)){0,2}$/i;
 
 /**
  * True when an utterance in Ambient Live mode is an explicit standalone pause/standby command
@@ -2272,6 +2500,11 @@ export type UnsolicitedWakePlan =
       action: "none";
       nextSuppressed: boolean;
       nextBaseline: VoiceListeningBaseline | null;
+      /** Speakable unsolicited message IDs held until the user finishes speaking/settling or cooldown passes. */
+      deferredIds?: string[];
+      deferReason?: "user_active" | "quiet_settle" | "cooldown";
+      /** Recommended delay (ms) before re-evaluating a time-gated deferral. */
+      retryAfterMs?: number;
     }
   | {
       action: "arm";
@@ -2279,11 +2512,15 @@ export type UnsolicitedWakePlan =
       trackerBaseline: VoiceListeningBaseline;
       nextSuppressed: false;
       nextBaseline: VoiceListeningBaseline;
+      /** Highest priority (0 | 1 | 2) among the speakable bubbles being armed (tail_bubble only). */
+      highestPriority?: VoiceUpdatePriority;
     };
 
 /**
  * Decide whether an idle listening workspace Voice Mode session should auto-arm TTS
  * for an unsolicited wake (async worker update, resolved decision, or another client's turn).
+ * Protects active user speech, drafts, and a post-speech quiet-settle grace window, and filters
+ * routine orchestrator chatter under quiet/summary verbosity tiers.
  */
 export function planUnsolicitedWake(opts: {
   isWorkspaceSession: boolean;
@@ -2295,6 +2532,20 @@ export function planUnsolicitedWake(opts: {
   speechCandidate?: boolean;
   /** True when the user has an accumulated or paused ramble draft waiting to be sent. */
   hasDraft?: boolean;
+  /** Timestamp when user microphone speech last stopped (without submitting), for quiet-settle protection. */
+  lastUserSpeechAtMs?: number | null;
+  /** Current clock timestamp in ms (defaults to Date.now()). */
+  nowMs?: number;
+  /** Post-speech quiet-settle grace window in ms (defaults to VOICE_QUIET_SETTLE_MS = 1500ms). */
+  quietSettleMs?: number;
+  /** True when the active thread is an orchestrator thread. */
+  isOrchestratorThread?: boolean;
+  /** Effective spoken verbosity for triage filtering (defaults to "full" when omitted). */
+  verbosity?: VoiceVerbosity;
+  /** Timestamp of the last unsolicited heads-up spoken in quiet mode (for orchestrator burst cooldown). */
+  lastHeadsUpAtMs?: number | null;
+  /** Orchestrator quiet-mode heads-up cooldown in ms (defaults to VOICE_ORCHESTRATOR_HEADSUP_COOLDOWN_MS = 60s). */
+  headsUpCooldownMs?: number;
   isBlocked: boolean;
   transcriptReady: boolean;
   suppressed: boolean;
@@ -2336,21 +2587,84 @@ export function planUnsolicitedWake(opts: {
     return { action: "none", nextSuppressed: true, nextBaseline: opts.baseline };
   }
 
-  if (
-    opts.awaitingReply ||
-    opts.voiceState !== "listening" ||
-    opts.transcribingOrSubmitting ||
-    opts.heardSpeech ||
-    opts.speechCandidate ||
-    opts.hasDraft
-  ) {
-    return { action: "none", nextSuppressed: false, nextBaseline: opts.baseline };
+  const verbosity: VoiceVerbosity = opts.verbosity ?? "full";
+  const isOrch = Boolean(opts.isOrchestratorThread);
+  const nowMs = opts.nowMs ?? Date.now();
+  const quietSettleMs = Math.max(0, opts.quietSettleMs ?? VOICE_QUIET_SETTLE_MS);
+  const headsUpCooldownMs = Math.max(0, opts.headsUpCooldownMs ?? VOICE_ORCHESTRATOR_HEADSUP_COOLDOWN_MS);
+
+  const { reconciled, newTail } = reconcileListeningBaseline(opts.baseline, opts.assistantMessages);
+
+  // Triage new tail bubbles against the active verbosity tier.
+  const screenOnlyIds = new Set<string>();
+  const speakableTail: Array<{ msg: VoiceAssistantMessage; priority: VoiceUpdatePriority }> = [];
+  for (const m of newTail) {
+    if (stripMarkdownForSpeech(m.text).length === 0) {
+      screenOnlyIds.add(m.id);
+      continue;
+    }
+    const cls = classifyVoiceUpdate({
+      text: m.text,
+      userInitiated: false,
+      isOrchestratorThread: isOrch,
+    });
+    const delivery = resolveVoiceUpdateDelivery(cls, verbosity);
+    if (delivery === "screen_only") {
+      screenOnlyIds.add(m.id);
+    } else {
+      speakableTail.push({ msg: m, priority: cls.priority });
+    }
   }
 
-  const { reconciled, hasSpeakableNewTail } = reconcileListeningBaseline(opts.baseline, opts.assistantMessages);
+  const speakableIds = speakableTail.map((entry) => entry.msg.id);
+  const highestPriority: VoiceUpdatePriority | undefined =
+    speakableTail.length > 0
+      ? (Math.min(...speakableTail.map((entry) => entry.priority)) as VoiceUpdatePriority)
+      : undefined;
+
+  const userActive = Boolean(
+    opts.awaitingReply ||
+      opts.voiceState !== "listening" ||
+      opts.transcribingOrSubmitting ||
+      opts.heardSpeech ||
+      opts.speechCandidate ||
+      opts.hasDraft,
+  );
+  if (userActive) {
+    return {
+      action: "none",
+      nextSuppressed: false,
+      nextBaseline: opts.baseline,
+      ...(speakableIds.length > 0 ? { deferredIds: speakableIds, deferReason: "user_active" as const } : {}),
+    };
+  }
+
+  // Respect quiet-settle grace window right after user speech stops so brief mid-thought pauses are never hijacked.
+  const settleRemainingMs =
+    typeof opts.lastUserSpeechAtMs === "number" && Number.isFinite(opts.lastUserSpeechAtMs)
+      ? Math.max(0, quietSettleMs - Math.max(0, nowMs - opts.lastUserSpeechAtMs))
+      : 0;
+  if (settleRemainingMs > 0) {
+    return {
+      action: "none",
+      nextSuppressed: false,
+      nextBaseline: reconciled,
+      ...(speakableIds.length > 0
+        ? {
+            deferredIds: speakableIds,
+            deferReason: "quiet_settle" as const,
+            retryAfterMs: settleRemainingMs,
+          }
+        : {}),
+    };
+  }
 
   // Path A: workspace session transitioned idle -> working on its own.
+  // In orchestrator quiet/summary modes, hold off on killing the mic until the actual reply lands so P2 chatter stays screen-only.
   if (!opts.prevIsChatActive && opts.isChatActive) {
+    if (isOrch && verbosity !== "full") {
+      return { action: "none", nextSuppressed: false, nextBaseline: reconciled };
+    }
     return {
       action: "arm",
       reason: "working_wake",
@@ -2360,14 +2674,53 @@ export function planUnsolicitedWake(opts: {
     };
   }
 
-  // Path B: fast wake / post-idle assistant bubble appended after baseline without observing working.
-  if (!opts.isChatActive && hasSpeakableNewTail) {
+  // Path B: fast wake / post-idle assistant bubble appended after baseline.
+  if (!opts.isChatActive && newTail.length > 0) {
+    if (speakableTail.length === 0) {
+      // Every new bubble was screen-only (e.g. routine chatter/heartbeat): advance baseline silently without arming TTS.
+      return {
+        action: "none",
+        nextSuppressed: false,
+        nextBaseline: createListeningBaseline(opts.assistantMessages),
+      };
+    }
+
+    // In quiet mode, throttle P1 bursts behind the orchestrator cooldown while letting P0 blockers/decisions bypass.
+    if (
+      verbosity === "quiet" &&
+      highestPriority !== 0 &&
+      typeof opts.lastHeadsUpAtMs === "number" &&
+      Number.isFinite(opts.lastHeadsUpAtMs)
+    ) {
+      const cooldownRemainingMs = Math.max(0, headsUpCooldownMs - Math.max(0, nowMs - opts.lastHeadsUpAtMs));
+      if (cooldownRemainingMs > 0) {
+        return {
+          action: "none",
+          nextSuppressed: false,
+          nextBaseline: reconciled,
+          deferredIds: speakableIds,
+          deferReason: "cooldown",
+          retryAfterMs: cooldownRemainingMs,
+        };
+      }
+    }
+
+    // Exclude any interleaved screen-only bubbles from trackerBaseline so stepReplyTracker speaks only triage-approved bubbles.
+    const trackerBaseline: VoiceListeningBaseline =
+      screenOnlyIds.size > 0
+        ? {
+            baselineIds: new Set([...reconciled.baselineIds, ...screenOnlyIds]),
+            baselineTexts: [...reconciled.baselineTexts],
+          }
+        : reconciled;
+
     return {
       action: "arm",
       reason: "tail_bubble",
-      trackerBaseline: reconciled,
+      trackerBaseline,
       nextSuppressed: false,
       nextBaseline: reconciled,
+      highestPriority,
     };
   }
 

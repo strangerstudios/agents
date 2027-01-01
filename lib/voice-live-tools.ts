@@ -16,7 +16,9 @@ import { resolveDecisionClient } from "./orchestrator/resolve-client";
 import {
   clampVoiceSpeechRate,
   normalizeVoiceTonePreset,
+  normalizeVoiceVerbosityPref,
   type VoiceTonePreset,
+  type VoiceVerbosityPref,
 } from "./voice";
 import { isStrictVoiceConfirmation } from "./voice-live";
 import {
@@ -126,6 +128,8 @@ export type AdjustVoiceSettingsArgs = {
   speedDelta?: "slower" | "faster" | "normal";
   speechRate?: number;
   tonePreset?: VoiceTonePreset;
+  verbosity?: VoiceVerbosityPref;
+  verbosityDelta?: "briefer" | "more_detail" | "normal";
   volumeDelta?: "quieter" | "louder" | "normal";
 };
 
@@ -515,6 +519,22 @@ export class LiveToolDispatcher {
         ) {
           cleanArgs.tonePreset = normalizeVoiceTonePreset(args.tonePreset);
         }
+        if (
+          typeof args.verbosity === "string" &&
+          (args.verbosity === "auto" ||
+            args.verbosity === "quiet" ||
+            args.verbosity === "summary" ||
+            args.verbosity === "full")
+        ) {
+          cleanArgs.verbosity = normalizeVoiceVerbosityPref(args.verbosity);
+        }
+        if (
+          args.verbosityDelta === "briefer" ||
+          args.verbosityDelta === "more_detail" ||
+          args.verbosityDelta === "normal"
+        ) {
+          cleanArgs.verbosityDelta = args.verbosityDelta;
+        }
         if (args.volumeDelta === "quieter" || args.volumeDelta === "louder" || args.volumeDelta === "normal") {
           cleanArgs.volumeDelta = args.volumeDelta;
         }
@@ -522,6 +542,8 @@ export class LiveToolDispatcher {
           !cleanArgs.speedDelta &&
           cleanArgs.speechRate === undefined &&
           !cleanArgs.tonePreset &&
+          !cleanArgs.verbosity &&
+          !cleanArgs.verbosityDelta &&
           !cleanArgs.volumeDelta
         ) {
           return { ok: false, error: "no_setting_specified" };

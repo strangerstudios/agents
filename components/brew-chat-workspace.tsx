@@ -5221,6 +5221,8 @@ export function BrewChatWorkspace() {
       }
     : undefined;
 
+  const activeThreadIsOrchestrator = activeInboxState ? activeOrchestratorMark : activeIsOrchestrator;
+
   const voice = useVoiceMode({
     enabled: voiceModeAllowed,
     activeThreadId,
@@ -5233,6 +5235,7 @@ export function BrewChatWorkspace() {
     isChatActive: activeSessionHarness ? activeSessionStatus === "working" : isActive,
     isTurnPending: voiceIsTurnPending,
     isWorkspaceSession: Boolean(activeSessionHarness || isPreSessionWorkspace),
+    isOrchestratorThread: activeThreadIsOrchestrator,
     blocked: voiceBlocked,
     pendingDecisionsCount: activeInboxState?.pendingDecisions ?? 0,
     onSubmitMessage: async (text) => {
@@ -5301,6 +5304,7 @@ export function BrewChatWorkspace() {
           ambientStandby: false,
           ambientFollowUpRemainingSec: 0,
           ambientPendingUpdatesCount: 0,
+          pendingUpdatesCount: 0,
         }
       : voice),
     [voice],

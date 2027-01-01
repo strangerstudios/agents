@@ -474,6 +474,65 @@ export class GptLiveTranscriptBuffer {
     return "";
   }
 
+  /** True when at least one unconsumed user turn exists strictly before the newest unconsumed user turn. */
+  hasEarlierFreshUserText(): boolean {
+    let seenLatestUnconsumed = false;
+    for (let i = this.turns.length - 1; i >= 0; i--) {
+      const t = this.turns[i];
+      if (t.role !== "user" || t.consumedChars >= t.text.length) continue;
+      const slice = t.text.slice(t.consumedChars).trim();
+      if (!slice) continue;
+      if (!seenLatestUnconsumed) {
+        seenLatestUnconsumed = true;
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /** Return the assistant utterance immediately preceding the newest unconsumed user turn (if any). */
+  getAssistantTextBeforeLatestUserTurn(): string {
+    let latestUserIdx = -1;
+    for (let i = this.turns.length - 1; i >= 0; i--) {
+      const t = this.turns[i];
+      if (t.role === "user" && t.consumedChars < t.text.length && t.text.slice(t.consumedChars).trim().length > 0) {
+        latestUserIdx = i;
+        break;
+      }
+    }
+    if (latestUserIdx <= 0) return "";
+    for (let i = latestUserIdx - 1; i >= 0; i--) {
+      const t = this.turns[i];
+      if (t.role === "user") break;
+      if (t.role === "assistant" && t.text.trim()) {
+        return t.text.trim();
+      }
+    }
+    return "";
+  }
+
+  /**
+   * Build a delegation payload from earlier unconsumed user turns (plus optional explicit prompt)
+   * while excluding and consuming the newest unconsumed user turn (e.g. a trailing "No, that's all." pause command).
+   */
+  buildDelegationPayloadExcludingLatestUserTurn(opts?: {
+    explicitPrompt?: string | null;
+    screenSharing?: boolean;
+    offsetMs?: number | null;
+  }): { prompt: string; userText: string } | null {
+    // Mark the newest unconsumed user turn consumed first so buildDelegationPayload only emits earlier unsent turns.
+    for (let i = this.turns.length - 1; i >= 0; i--) {
+      const t = this.turns[i];
+      if (t.role !== "user" || t.consumedChars >= t.text.length) continue;
+      if (t.text.slice(t.consumedChars).trim().length > 0) {
+        t.consumedChars = t.text.length;
+        break;
+      }
+    }
+    return this.buildDelegationPayload(opts);
+  }
+
   /**
    * Build the workspace-brain delegation payload when `session.delegation.created` fires.
    * Returns `{ prompt, userText }` where `userText` is strictly the fresh, unconsumed user speech

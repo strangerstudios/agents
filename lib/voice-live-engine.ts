@@ -12,9 +12,11 @@ import {
   ALLOWED_GPT_LIVE_VOICES,
   normalizeGptLiveVoiceOverride,
   normalizeVoiceTonePreset,
+  normalizeVoiceVerbosity,
   sanitizeVoiceCustomStyleNote,
   type VoiceCadence,
   type VoiceTonePreset,
+  type VoiceVerbosity,
 } from "./voice";
 import {
   buildLiveSessionInstructions,
@@ -68,6 +70,7 @@ export type LiveEngineSessionRequestInput = {
   pace?: VoiceCadence;
   voiceOverride?: string;
   tonePreset?: VoiceTonePreset;
+  verbosity?: VoiceVerbosity;
   customStyleNote?: string;
   ambientMode?: boolean;
   ambientWakeWord?: string;
@@ -148,6 +151,7 @@ export function validateLiveEngineSessionRequest(body: unknown): LiveEngineSessi
     const normalizedTone = normalizeVoiceTonePreset(obj.tonePreset);
     if (normalizedTone !== "default") tonePreset = normalizedTone;
   }
+  const verbosity = normalizeVoiceVerbosity(obj.verbosity) ?? undefined;
   const customStyleNote = sanitizeVoiceCustomStyleNote(obj.customStyleNote) || undefined;
   const ambientMode = typeof obj.ambientMode === "boolean" ? obj.ambientMode : undefined;
   const ambientWakeWord = sanitizeAmbientWakeWord(obj.ambientWakeWord);
@@ -158,6 +162,7 @@ export function validateLiveEngineSessionRequest(body: unknown): LiveEngineSessi
     ...(pace ? { pace } : {}),
     ...(voiceOverride ? { voiceOverride } : {}),
     ...(tonePreset ? { tonePreset } : {}),
+    ...(verbosity ? { verbosity } : {}),
     ...(customStyleNote ? { customStyleNote } : {}),
     ...(ambientMode !== undefined ? { ambientMode } : {}),
     ...(ambientWakeWord ? { ambientWakeWord } : {}),
@@ -337,6 +342,7 @@ export async function handleVoiceLiveSessionPost(
     ...resolved,
     ...(input.pace ? { livePace: input.pace } : {}),
     ...(input.tonePreset ? { tonePreset: input.tonePreset } : {}),
+    ...(input.verbosity ? { verbosity: input.verbosity } : {}),
     ...(input.customStyleNote ? { customStyleNote: input.customStyleNote } : {}),
     ...(input.ambientMode !== undefined ? { ambientMode: input.ambientMode } : {}),
     ...(input.ambientWakeWord ? { ambientWakeWord: input.ambientWakeWord } : {}),

@@ -26,6 +26,7 @@ import {
   LIVE_REALTIME_MAX_SPEECH_RATE,
   normalizeScreenShareFps,
   resolveAmbientWakePhrase,
+  resolveEffectiveVoiceVerbosity,
   shouldHandleAmbientWakeHotkey,
   shouldHandleVoiceMuteHotkey,
   VOICE_CUSTOM_STYLE_NOTE_MAX_CHARS,
@@ -35,6 +36,8 @@ import {
   type VoiceLiveSensitivity,
   type VoiceResponseStyle,
   type VoiceTonePreset,
+  type VoiceVerbosity,
+  type VoiceVerbosityPref,
 } from "@/lib/voice";
 import { SCREEN_SHARE_FPS_OPTIONS } from "@/lib/voice-screen-share";
 
@@ -126,6 +129,13 @@ const TONE_PRESET_OPTIONS: ReadonlyArray<{ id: VoiceTonePreset; label: string }>
   { id: "direct", label: "Direct" },
   { id: "conversational", label: "Conversational" },
   { id: "detailed", label: "Detailed" },
+];
+
+const VERBOSITY_OPTIONS: ReadonlyArray<{ id: VoiceVerbosityPref; label: string; title: string }> = [
+  { id: "auto", label: "Auto", title: "Orchestrator chats default to Quiet; normal chats default to Full (Dictate) / Summary (Live)" },
+  { id: "quiet", label: "Quiet", title: "1-sentence heads-up for updates; blockers and decisions prioritized" },
+  { id: "summary", label: "Summary", title: "2–3 sentence summaries; routine worker chatter stays on screen" },
+  { id: "full", label: "Full", title: "Fuller spoken walkthroughs and all updates" },
 ];
 
 function formatVoiceLabel(voiceId: string): string {
@@ -826,6 +836,18 @@ function VoiceOrbDockActive({
     : ALLOWED_VOICE_SPEECH_RATES;
   const effectiveVolume = clampVoiceOutputVolume(voice.prefs.outputVolume ?? 1.0);
   const effectiveTone: VoiceTonePreset = voice.prefs.tonePreset ?? "default";
+  const selectedVerbosity: VoiceVerbosityPref =
+    voice.sessionVerbosityOverride ?? voice.prefs.verbosity ?? "auto";
+  const effectiveVerbosity: VoiceVerbosity =
+    voice.effectiveVerbosity ??
+    resolveEffectiveVoiceVerbosity({
+      pref: voice.prefs.verbosity,
+      sessionOverride: voice.sessionVerbosityOverride,
+      isOrchestratorThread: voice.isOrchestratorThread,
+      mode: voice.prefs.mode,
+    });
+  const effectiveVerbosityLabel =
+    VERBOSITY_OPTIONS.find((opt) => opt.id === effectiveVerbosity)?.label ?? "Summary";
   const availableVoices: ReadonlyArray<string> = isLive
     ? isGptLiveActive
       ? ALLOWED_GPT_LIVE_VOICES
@@ -846,6 +868,7 @@ function VoiceOrbDockActive({
     effectiveVoiceOverride !== null ||
     effectiveSpeechRate !== 1.0 ||
     effectiveTone !== "default" ||
+    selectedVerbosity !== "auto" ||
     effectiveVolume < 1.0 ||
     effectiveStyleNote.length > 0;
   const outputOverrideParts: string[] = [];
@@ -855,6 +878,10 @@ function VoiceOrbDockActive({
   if (effectiveTone !== "default") {
     const toneOpt = TONE_PRESET_OPTIONS.find((t) => t.id === effectiveTone);
     if (toneOpt) outputOverrideParts.push(toneOpt.label);
+  }
+  if (selectedVerbosity !== "auto") {
+    const verbOpt = VERBOSITY_OPTIONS.find((v) => v.id === selectedVerbosity);
+    if (verbOpt) outputOverrideParts.push(verbOpt.label);
   }
   if (effectiveVolume < 1.0) outputOverrideParts.push(`${Math.round(effectiveVolume * 100)}%`);
   const outputOverrideChipLabel = outputOverrideParts.join(" · ") || (effectiveStyleNote ? "Custom style" : "");
@@ -868,10 +895,12 @@ function VoiceOrbDockActive({
   const resetVoiceOutputDefaults = () => {
     setStyleNoteFocused(false);
     setStyleNoteDraft("");
+    voice.setSessionVerbosity?.("auto");
     voice.updatePrefs({
       voiceOverride: DEFAULT_VOICE_PREFS.voiceOverride,
       speechRate: DEFAULT_VOICE_PREFS.speechRate,
       tonePreset: DEFAULT_VOICE_PREFS.tonePreset,
+      verbosity: DEFAULT_VOICE_PREFS.verbosity,
       customStyleNote: DEFAULT_VOICE_PREFS.customStyleNote,
       outputVolume: DEFAULT_VOICE_PREFS.outputVolume,
     });
@@ -1490,6 +1519,49 @@ function VoiceOrbDockActive({
                               ? { background: "var(--fg-accent)", borderColor: "var(--fg-accent)", color: "var(--fg-accent-text)" }
                               : { background: "var(--fg-panel)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
                           }
+                          type="button"
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-medium" style={{ color: "var(--fg-text-muted)" }}>
+                      Verbosity
+                    </span>
+                    <span className="text-[10px]" style={{ color: "var(--fg-text-dim)" }}>
+                      {selectedVerbosity === "auto"
+                        ? `${voice.isOrchestratorThread ? "Orchestrator" : "Normal"}: ${effectiveVerbosityLabel}`
+                        : voice.sessionVerbosityOverride
+                          ? "This chat"
+                          : effectiveVerbosityLabel}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1" role="group" aria-label="Voice verbosity">
+                    {VERBOSITY_OPTIONS.map((opt) => {
+                      const selected = selectedVerbosity === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          aria-pressed={selected}
+                          className="rounded-lg border px-1.5 py-1 text-[11px] font-medium transition hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                          onClick={() => {
+                            if (voice.setSessionVerbosity) {
+                              voice.setSessionVerbosity(opt.id);
+                            } else {
+                              voice.updatePrefs({ verbosity: opt.id });
+                            }
+                          }}
+                          style={
+                            selected
+                              ? { background: "var(--fg-accent)", borderColor: "var(--fg-accent)", color: "var(--fg-accent-text)" }
+                              : { background: "var(--fg-panel)", borderColor: "var(--fg-panel-border)", color: "var(--fg-text-secondary)" }
+                          }
+                          title={opt.title}
                           type="button"
                         >
                           {opt.label}
@@ -2133,6 +2205,21 @@ function VoiceOrbDockActive({
                   >
                     {voice.ambientPendingUpdatesCount}{" "}
                     {voice.ambientPendingUpdatesCount === 1 ? "update" : "updates"} waiting
+                  </span>
+                )}
+                {!ambientStandby && (voice.pendingUpdatesCount ?? 0) > 0 && (
+                  <span
+                    aria-label={`${voice.pendingUpdatesCount} ${voice.pendingUpdatesCount === 1 ? "update" : "updates"} queued`}
+                    className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none"
+                    style={{
+                      background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
+                      borderColor: "var(--fg-accent)",
+                      color: "var(--fg-accent)",
+                    }}
+                    title="Queued updates will be announced at the next quiet pause"
+                  >
+                    {voice.pendingUpdatesCount}{" "}
+                    {voice.pendingUpdatesCount === 1 ? "update" : "updates"} queued
                   </span>
                 )}
               </div>
