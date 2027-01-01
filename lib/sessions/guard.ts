@@ -43,11 +43,11 @@ export async function requireSessionsAdmin(request: Request, scope: ScopeRequire
   return { userId: caller.userId };
 }
 
-/** A plain shell (no agent) in the catalog: kind null, or a shell/ssh kind. Unknown ids count only when named "shell". */
+/** A plain shell (no agent), as the launcher decides it: any falsy catalog kind. Unknown ids count only when named "shell". */
 export function isShellLikeHarness(harness: string | null | undefined, catalog: Array<{ id: string; kind?: string | null }> = harnessCatalog()): boolean {
   const h = catalog.find((c) => c.id === harness);
   if (!h) return harness === "shell";
-  return h.kind == null || h.kind === "shell" || h.kind === "ssh";
+  return !h.kind;
 }
 
 /** 403 for a `sessions:start` key reaching a shell harness: the scope drives agents, never a raw shell. */

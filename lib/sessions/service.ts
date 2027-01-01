@@ -890,8 +890,11 @@ export async function deliverableMessage(threadId: string, text: string, server:
   return longMessageFile(threadId, text, what, owner);
 }
 
-/** Type a prompt into the session. `fromUserId` is who sent it: the text gets their sender tag. */
-export async function promptSession(threadId: string, text: string, clientId?: string | null, fromUserId?: number | null, attachmentIds: string[] = []) {
+/**
+ * Type a prompt into the session. `fromUserId` is who sent it: the text gets their sender tag.
+ * `agentOnly` refuses (409 no_agent) instead of running the text in a pane whose agent has exited.
+ */
+export async function promptSession(threadId: string, text: string, clientId?: string | null, fromUserId?: number | null, attachmentIds: string[] = [], { agentOnly = false }: { agentOnly?: boolean } = {}) {
   const s = openSession(threadId);
   await boundPane(s);
   if (!text.trim() && !attachmentIds.length) throw new SessionError("Empty prompt", 400, "empty_prompt");
@@ -906,7 +909,7 @@ export async function promptSession(threadId: string, text: string, clientId?: s
     : text;
   const typed = await deliverableMessage(threadId, fullText, server, { extra: wrapperOverhead(fullText, tag), workspace, shell: isShellHarness(s.harness) });
   // A pointer must reach an agent: herdr refuses it if the pane has dropped to a bare shell.
-  const out = await viaHerdr(() => herdr.promptPane(s.pane_id, tag(typed), clientId ?? null, s.herdr_server, { pointer: typed !== fullText }));
+  const out = await viaHerdr(() => herdr.promptPane(s.pane_id, tag(typed), clientId ?? null, s.herdr_server, { pointer: typed !== fullText, agentOnly }));
   publishInboxChange(threadId);
   return out;
 }

@@ -578,6 +578,12 @@ test("sessions:start: only admins mint it, and a scoped key can't mint keys", as
 });
 
 insertApiKey({ id: "ks1", userId: 1, name: "t", keyHash: hashApiKey("fg_start1"), keyPrefix: "fg_start", scopes: ["sessions:start"] });
+// The fake herdr starts panes with no agent; a real start reports the harness's agent once it runs.
+const agentRunning = (sock: string, agent: string | null = "claude") => {
+  const st = JSON.parse(readFileSync(`${sock}.json`, "utf8"));
+  for (const p of st.panes) { p.agent = agent; p.agent_status = agent ? "idle" : "unknown"; }
+  writeFileSync(`${sock}.json`, JSON.stringify(st));
+};
 const scoped = (url: string, init: { method?: string; body?: unknown } = {}) => new Request(`http://x${url}`, {
   method: init.method ?? "GET",
   headers: { authorization: "Bearer fg_start1", "content-type": "application/json" },
@@ -596,6 +602,7 @@ test("sessions:start: creates chats, lists workspaces and the catalog, starts an
   const started = await startRoute.POST(scoped("/api/sessions", { method: "POST", body: { threadId: t.id, harness: "claude", workspaceId: "ws-a" } }));
   assert.equal(started.status, 201, await started.clone().text());
   db.prepare("UPDATE agent_sessions SET pending_prompt = NULL WHERE thread_id = ?").run(t.id);
+  agentRunning(sockA);
   assert.equal((await promptRoute.POST(scoped(`/api/sessions/${t.id}/prompt`, { method: "POST", body: { text: "Summarize the README" } }), params({ threadId: t.id }))).status, 200);
 
   // Another user's chat stays 404, as for any caller.
@@ -645,7 +652,7 @@ test("sessions:start: no shell harness, the chat's own workspace only, no worker
   for (const [field, value] of [["orchestratorThreadId", "o-1"], ["taskId", "task-1"], ["roleLabel", "r"], ["agentId", "acme"], ["expectedMinutes", 5]] as const) {
     assert.deepEqual(await code(await startAs({ threadId: t, harness: "claude", [field]: value })), [400, "field_not_allowed"], field);
   }
-  for (const [field, value] of [["orchestratorThreadId", "o-1"], ["roleLabel", "r"], ["agentId", "acme"]] as const) {
+  for (const [field, value] of [["orchestratorThreadId", "o-1"], ["taskId", "task-1"], ["roleLabel", "r"], ["agentId", "acme"], ["expectedMinutes", 5]] as const) {
     const res = await threadsRoute.POST(scoped("/api/threads", { method: "POST", body: { title: "t", workspaceId: "ws-a", [field]: value } }));
     assert.deepEqual(await code(res), [400, "field_not_allowed"], field);
   }
@@ -667,9 +674,35 @@ test("sessions:start: no shell harness, the chat's own workspace only, no worker
   assert.equal((await promptRoute.POST(req(1, `/api/sessions/${sh}/prompt`, { method: "POST", body: { text: "ls" } }), params({ threadId: sh }))).status, 200);
 });
 
-test("isShellLikeHarness: kind null, shell, or ssh; agents aren't", () => {
-  const catalog = [{ id: "claude", kind: "claude" }, { id: "shell", kind: null }, { id: "bash", kind: "shell" }, { id: "remote", kind: "ssh" }];
-  assert.deepEqual(["claude", "shell", "bash", "remote", "nope"].map((h) => guard.isShellLikeHarness(h, catalog)), [false, true, true, true, false]);
+test("sessions:start: a prompt never falls back to running text in the shell an exited agent left", async () => {
+  const t = createThread({ userId: 1, title: "t", workspaceId: "ws-a" }).id;
+  assert.equal((await startRoute.POST(scoped("/api/sessions", { method: "POST", body: { threadId: t, harness: "claude" } }))).status, 201);
+  db.prepare("UPDATE agent_sessions SET pending_prompt = NULL WHERE thread_id = ?").run(t);
+  const paneId = (db.prepare("SELECT pane_id FROM agent_sessions WHERE thread_id = ?").get(t) as { pane_id: string }).pane_id;
+  const send = (as: "key" | "admin", text: string) => promptRoute.POST(as === "key"
+    ? scoped(`/api/sessions/${t}/prompt`, { method: "POST", body: { text } })
+    : req(1, `/api/sessions/${t}/prompt`, { method: "POST", body: { text } }), params({ threadId: t }));
+  const ran = () => did(sockA, "pane", "run");
+  const code = async (res: Response) => [res.status, (await res.json() as { code?: string }).code];
+
+  // The agent exited: herdr reports no agent on the pane.
+  agentRunning(sockA, null);
+  assert.deepEqual(await code(await send("key", "rm -rf ~")), [409, "no_agent"]);
+  assert.equal(ran(), false);
+  // herdr still lists an agent, but `agent prompt` finds none.
+  agentRunning(sockA);
+  const st = JSON.parse(readFileSync(`${sockA}.json`, "utf8"));
+  writeFileSync(`${sockA}.json`, JSON.stringify({ ...st, agent_not_found: [paneId] }));
+  assert.deepEqual(await code(await send("key", "rm -rf ~")), [409, "no_agent"]);
+  assert.equal(ran(), false);
+  // Other callers keep the fallback, as before.
+  assert.equal((await send("admin", "echo hi")).status, 200);
+  assert.equal(ran(), true);
+});
+
+test("isShellLikeHarness: any falsy kind, as the launcher reads it; agents aren't", () => {
+  const catalog = [{ id: "claude", kind: "claude" }, { id: "shell", kind: null }, { id: "blank", kind: "" }, { id: "nokind" }];
+  assert.deepEqual(["claude", "shell", "blank", "nokind", "nope"].map((h) => guard.isShellLikeHarness(h, catalog)), [false, true, true, true, false]);
   assert.equal(guard.isShellLikeHarness("shell", []), true, "an uncatalogued 'shell' still counts");
 });
 

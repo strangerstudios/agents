@@ -21,7 +21,8 @@ export async function POST(request: Request, ctx: { params: Promise<{ threadId: 
   try {
     const ids = parseAttachmentIds(body.attachmentIds);
     if (!body.text.trim() && !ids.length) return Response.json({ error: "text is required" }, { status: 400 });
-    const result = await promptSession(threadId, body.text, typeof body.clientId === "string" ? body.clientId : null, caller.userId, ids);
+    // A start key reaches agents only, never the shell an exited agent leaves behind.
+    const result = await promptSession(threadId, body.text, typeof body.clientId === "string" ? body.clientId : null, caller.userId, ids, { agentOnly: caller.startKey === true });
     retitle(threadId, body.text);
     if (decisionsEnabled() && threadServesDecisions(threadId)) {
       try { noteDecisionChatReply(threadId, caller.userId, body.text); } catch (err) { console.error("[orchestrator] chat reply mark failed:", err); }

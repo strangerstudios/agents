@@ -75,7 +75,7 @@ export const MULTILINE_PROMPT_HARNESSES: Set<string>;
 export function normalizePromptText(text: unknown, opts?: { multiline?: boolean }): string;
 export function promptAlreadySent(paneId: string, clientId: string | null | undefined, server?: ServerKey): boolean;
 /** `pointer`: the text points at a long message's file, so the pane must be running an agent. */
-export function promptPane(paneId: string, text: string, clientId?: string | null, server?: ServerKey, opts?: { pointer?: boolean }): Promise<Record<string, unknown>>;
+export function promptPane(paneId: string, text: string, clientId?: string | null, server?: ServerKey, opts?: { pointer?: boolean; agentOnly?: boolean }): Promise<Record<string, unknown>>;
 export function sendKeys(paneId: string, keys: string[], server?: ServerKey): Promise<unknown>;
 export type InputItem = string | { text: string };
 export type DialogInputStep = InputItem | { pauseMs: number };

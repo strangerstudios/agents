@@ -26,7 +26,7 @@ export async function POST(request: Request) {
   const body = await request.json();
   const startKey = isSessionsStartKey(session.scopes);
   if (startKey) {
-    const refused = sessionsStartRefusedField(body, ["orchestratorThreadId", "roleLabel", "agentId"]);
+    const refused = sessionsStartRefusedField(body);
     if (refused) return Response.json({ error: `A sessions:start key can't send ${refused}`, code: "field_not_allowed" }, { status: 400 });
   }
 

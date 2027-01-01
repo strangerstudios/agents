@@ -179,6 +179,10 @@ test("a sessions:start key starts a top orchestrator with the same briefing, env
   assert.ok(pinned(phone));
 
   db.prepare("UPDATE agent_sessions SET pending_prompt = NULL WHERE thread_id = ?").run(phone);
+  // The fake herdr starts panes with no agent; a real start reports the harness's agent once it runs.
+  const st = JSON.parse(readFileSync(`${sock}.json`, "utf8"));
+  for (const p of st.panes) { p.agent = "claude"; p.agent_status = "idle"; }
+  writeFileSync(`${sock}.json`, JSON.stringify(st));
   const prompted = await promptRoute.POST(scoped(`/api/sessions/${phone}/prompt`, { text: "Plan the release" }), { params: Promise.resolve({ threadId: phone }) });
   assert.equal(prompted.status, 200, await prompted.clone().text());
 });
