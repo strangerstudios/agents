@@ -136,3 +136,18 @@ Each preset entry:
 | `compressor.attackMs` | ms | `0` – `1000` | Attack time. |
 | `compressor.releaseMs` | ms | `0` – `1000` | Release time. |
 | `compressor.makeupDb` | dB | `-24` – `+24` | Post-compressor makeup gain. |
+
+## Voice UX End-to-End Tests (Real Chromium)
+
+Run the synthetic-human Voice UX browser suite locally:
+
+```bash
+# Ensure Playwright's Chromium binary is installed once (skipped if already cached)
+npm run browser:install
+
+# Run the offline real-Chromium Voice UX E2E harness
+npm run test:voice:e2e
+```
+
+The harness (`test/e2e/voice-ux.e2e.test.ts`) launches an isolated Next.js instance on an ephemeral localhost port with a temporary `DATA_DIR` SQLite database, feeds programmatically generated PCM WAV speech/silence clips through Chromium's real `AudioContext`, `AnalyserNode`, and `AudioWorklet`, and intercepts only external AI endpoints (`/api/transcribe`, `/api/voice/speak`, `/api/voice/realtime/session`, `/api/voice/live/session`, `/api/chat`). On failure, a screenshot and JSON orb-state timeline are saved to a temporary diagnostics directory (override via `VOICE_E2E_DIAG_DIR`).
+
