@@ -149,3 +149,19 @@ test("the prompt parts name the topic contexts they carry", () => {
   });
   assert.deepEqual(unmatched.topics, []);
 });
+
+test("thread history still drives the topic match when the turn sends it as messages", () => {
+  const history = [
+    { role: "user", content: "what's the status of the Acme ticket?" },
+    { role: "assistant", content: "Closed yesterday." },
+    ...Array.from({ length: 6 }, (_, i) => ({ role: "user", content: `note ${i + 1}` })),
+  ];
+  const parts = buildSystemPromptParts({
+    config: makeConfig(),
+    context: { ...context, threadId: "100.1" },
+    profile: {}, memories: [], history, skipThreadHistory: true,
+    text: "summarize it in one line",
+  });
+  assert.match(parts.dynamic, /Topic Context: Acme Verify-First/);
+  assert.doesNotMatch(parts.dynamic, /Closed yesterday/);
+});

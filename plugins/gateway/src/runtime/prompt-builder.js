@@ -593,7 +593,10 @@ export function buildSystemPromptParts({ config, context, profile, memories, acl
       })
     : [];
   const threadHistory = skipThreadHistory ? [] : (history?.length ? history : persistedThreadHistory);
-  const topicContexts = loadTopicContexts(config, text, threadHistory, context);
+  // skipThreadHistory only keeps the thread out of the system prompt (the turn
+  // sends it as messages); the topic match still needs it, or a follow-up in a
+  // thread is matched on its own text alone and loses the topic rules.
+  const topicContexts = loadTopicContexts(config, text, history?.length ? history : threadHistory, context);
   const replayed = skipThreadHistory && history?.length > 0;
   const threadBlock = isThread
     ? buildCurrentThreadBlock({ threadHistory, replayed, syncFailed: context.threadSyncFailed === true, timeZone })
