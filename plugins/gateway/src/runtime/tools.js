@@ -1466,12 +1466,16 @@ export function buildTools({ context, profile, deployment, acl, onToolEvent, tur
       }),
       execute: async ({ query, hook }) => {
         const accounts = getGistAccounts();
+        if (!accounts.length) {
+          return "search_gists is not configured (GATEWAY_GIST_ACCOUNTS is empty), so gists were NOT searched. Say so; don't report that no gist exists.";
+        }
         const queryLc = query.toLowerCase();
         const hookLc = hook ? hook.toLowerCase() : null;
         const results = [];
+        const failed = [];
         for (const user of accounts) {
           const r = await ghFetch(`/users/${encodeURIComponent(user)}/gists?per_page=100`);
-          if (!r.ok) continue;
+          if (!r.ok) { failed.push(`${user} (${r.error})`); continue; }
           for (const g of (r.data || [])) {
             const desc = String(g.description || "").toLowerCase();
             const fileNames = Object.keys(g.files || {});
@@ -1483,10 +1487,14 @@ export function buildTools({ context, profile, deployment, acl, onToolEvent, tur
             }
           }
         }
-        if (results.length === 0) {
-          return `No existing gists found for "${query}"${hook ? ` (hook: ${hook})` : ""} across accounts: ${accounts.join(", ")}. You may need to create a new one.`;
+        const gap = failed.length ? ` Could not read: ${failed.join(", ")}, so those accounts were NOT searched.` : "";
+        if (failed.length === accounts.length) {
+          return `Gist search failed for every account, so gists were NOT searched.${gap}`;
         }
-        let out = `Found ${results.length} existing snippet(s):\n\n`;
+        if (results.length === 0) {
+          return `No gist descriptions or file names matched "${query}"${hook ? ` (hook: ${hook})` : ""} in the newest 100 gists of: ${accounts.join(", ")}.${gap} Older gists and gist code were not searched.`;
+        }
+        let out = `Found ${results.length} existing snippet(s):${gap}\n\n`;
         for (const r of results) {
           out += `**[${r.source}]** ${r.description}\n  URL: ${r.url}\n  Files: ${r.files.join(", ")}\n\n`;
         }
