@@ -5,6 +5,7 @@
  * keeps mid-turn steers visible until the transcript catches up.
  */
 import { filterWaitingPendingSends, rebaseOnReset, type PendingSend } from "./sessions/pending-sends";
+import type { TurnMetadata } from "./turn-metadata";
 
 export type CachedSessionInfo = {
   harness: string;
@@ -21,6 +22,7 @@ export type CachedSessionItem = {
   tool?: unknown;
   ts?: string | null;
   from?: string | null;
+  meta?: TurnMetadata;
 };
 
 export type CachedTranscriptPayload = {

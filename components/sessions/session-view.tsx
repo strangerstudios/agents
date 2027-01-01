@@ -6,6 +6,8 @@ import { VoiceOrbDock } from "../voice-orb-dock";
 import type { ComposerVoice } from "@/lib/use-voice-mode";
 import { extractSessionAssistantMessages, type VoiceAssistantMessage, type VoiceBlockedState } from "@/lib/voice";
 import { Icons } from "../nav/icons";
+import { TurnHoverFooter } from "../turn-hover-footer";
+import type { TurnMetadata } from "@/lib/turn-metadata";
 import { AttachButton, RecordingBar } from "../attach-menu";
 import { useFeatures } from "@/lib/features-client";
 import type { ScreenRecorder } from "@/lib/use-screen-recorder";
@@ -56,7 +58,7 @@ type PaneState = {
 function withoutDialog(p: PaneState | null | undefined): PaneState | null {
   return p ? { ...p, dialog_text: null, dialog_active_tab: null, dialog_questions: null } : null;
 }
-type Item = { id: string; role: "user" | "assistant" | "tool" | "system"; text: string; tool?: ToolInfo; ts?: string | null; from?: string | null };
+type Item = { id: string; role: "user" | "assistant" | "tool" | "system"; text: string; tool?: ToolInfo; ts?: string | null; from?: string | null; meta?: TurnMetadata };
 type Transcript = { items: Item[]; before_cursor?: string | null; live_cursor?: string; reset?: boolean; reset_reason?: "file" | "rewrite" };
 export type SessionInfo = { harness: string; model: string | null; cwd: string; closed_at: string | null; pending_prompt?: string | null };
 
@@ -109,10 +111,15 @@ function toolActivityChanged(prev: Item[], next: Item[]): boolean {
   return next.some((it) => it.role === "tool" && before.get(it.id) !== toolKey(it));
 }
 
+function metaKey(meta?: TurnMetadata): string {
+  if (!meta) return "";
+  return `${meta.model ?? ""}\0${meta.reasoningLevel ?? ""}\0${meta.durationMs ?? ""}\0${meta.inputTokens ?? ""}\0${meta.outputTokens ?? ""}\0${meta.totalTokens ?? ""}\0${meta.costUsd ?? ""}`;
+}
+
 function sameTranscript(a: Item[], b: Item[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
-    if (a[i].id !== b[i].id || a[i].role !== b[i].role || a[i].text !== b[i].text || toolKey(a[i]) !== toolKey(b[i])) return false;
+    if (a[i].id !== b[i].id || a[i].role !== b[i].role || a[i].text !== b[i].text || toolKey(a[i]) !== toolKey(b[i]) || metaKey(a[i].meta) !== metaKey(b[i].meta)) return false;
   }
   return true;
 }
@@ -1344,46 +1351,18 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
                     </div>
                   );
                 }
-                const isReadingAloud = Boolean(voice?.readingMessageId && voice.readingMessageId === it.id);
-                const showReadAloud = Boolean(voice?.canReadAloud && voice?.readMessageAloud && it.text.trim());
+                const turnMeta: TurnMetadata | null = it.meta || info?.model
+                  ? { ...(it.meta ?? {}), model: it.meta?.model ?? info?.model ?? null }
+                  : null;
                 const reply = (
                   <article key={it.id} className="group/msg rounded-2xl border px-4 py-3" style={{ background: "var(--fg-assistant-bg)", borderColor: "var(--fg-assistant-border)", color: "var(--fg-text)", fontSize: "var(--fg-chat-font-size)" }}>
                     <MarkdownContent content={it.text} />
-                    {showReadAloud && (
-                      <div className={`mt-1.5 flex items-center gap-1 transition-opacity ${isReadingAloud ? "opacity-100" : "opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100"}`}>
-                        <button
-                          aria-label={isReadingAloud ? "Stop reading aloud" : "Read aloud"}
-                          aria-pressed={isReadingAloud}
-                          className={
-                            isReadingAloud
-                              ? "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium transition hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)]"
-                              : "rounded p-1 transition hover:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)]"
-                          }
-                          data-read-aloud={it.id}
-                          data-read-aloud-active={isReadingAloud ? "true" : undefined}
-                          onClick={() => voice?.readMessageAloud?.(it.id, it.text)}
-                          style={
-                            isReadingAloud
-                              ? {
-                                  borderColor: "var(--fg-accent-subtle-border)",
-                                  background: "var(--fg-accent-subtle)",
-                                  color: "var(--fg-accent-subtle-text)",
-                                }
-                              : { color: "var(--fg-text-muted)" }
-                          }
-                          title={isReadingAloud ? "Stop reading aloud" : "Read aloud"}
-                          type="button"
-                        >
-                          {isReadingAloud ? (
-                            <>
-                              {Icons.stop}
-                              <span>Stop</span>
-                            </>
-                          ) : (
-                            Icons.speaker
-                          )}
-                        </button>
-                      </div>
+                    {it.text.trim() && (
+                      <TurnHoverFooter
+                        copyText={it.text}
+                        messageId={it.id}
+                        metadata={turnMeta}
+                      />
                     )}
                   </article>
                 );

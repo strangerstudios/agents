@@ -10,6 +10,8 @@ import { normalizeWorkspaceRootPath } from "@/lib/workspace-file-links";
 import { HtmlContent, looksLikeHtmlFragment } from "./html-content";
 import { ArtifactPane, type PendingDiff } from "./artifact-pane";
 import { Icons } from "./nav/icons";
+import { TurnHoverFooter } from "./turn-hover-footer";
+import { formatTurnCost, formatTurnDuration, formatTurnReasoning, type TurnMetadata } from "@/lib/turn-metadata";
 import { Rail, AccountMenuItem, RAIL_WIDTH_ICONS, RAIL_WIDTH_LABELED, type RailItem } from "./nav/rail";
 import { InboxColumn } from "./nav/inbox-column";
 import { EndSessionDialog } from "./nav/end-session-dialog";
@@ -206,6 +208,9 @@ function discardEarlyUploads(files: PendingFile[]) {
 
 type MessageDebugMeta = {
   model?: string;
+  reasoningLevel?: string | null;
+  durationMs?: number;
+  costUsd?: number;
   inputTokens?: number;
   outputTokens?: number;
   cacheReadTokens?: number;
@@ -1978,6 +1983,9 @@ export function BrewChatWorkspace() {
             const entry = data.entries[i];
             map[assistantMsgs[i].id] = {
               model: entry.model,
+              reasoningLevel: entry.reasoningLevel,
+              durationMs: entry.durationMs,
+              costUsd: entry.costUsd,
               inputTokens: entry.inputTokens,
               outputTokens: entry.outputTokens,
               cacheReadTokens: entry.cacheReadTokens,
@@ -2299,6 +2307,9 @@ export function BrewChatWorkspace() {
                 const usage = JSON.parse(m.usage);
                 usageMapFromDb[m.id] = {
                   model: usage.model,
+                  reasoningLevel: usage.reasoningLevel,
+                  durationMs: usage.durationMs,
+                  costUsd: usage.costUsd,
                   inputTokens: usage.inputTokens,
                   outputTokens: usage.outputTokens,
                   cacheReadTokens: usage.cacheReadTokens,
@@ -6612,9 +6623,6 @@ export function BrewChatWorkspace() {
                     }}
                     onEditCancel={() => { setEditingMessageId(null); setEditingText(""); }}
                     attachments={attachments}
-                    canReadAloud={voice.canReadAloud}
-                    isReadingAloud={voice.readingMessageId === message.id}
-                    onToggleReadAloud={voice.canReadAloud ? (text) => voice.readMessageAloud?.(message.id, text) : undefined}
                     onArtifactClick={(path, toolCallId) => {
                       // Disk-workspace thread: open in Files (when available) or legacy Artifacts pane.
                       if (activeWorkspaceThreadId) {
@@ -7222,7 +7230,7 @@ function cleanAttachmentText(text: string): string {
   return text.replace(/\n*📎 Attached files:\n(- .+\n?)+/g, "").trim();
 }
 
-function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editText, onEditChange, onEditSubmit, onEditCancel, attachments, onArtifactClick, debugMeta, showDebug, timestamp, agentName, chatConfig, activityEvents, turnStartedAt, userLabel, canReadAloud, isReadingAloud, onToggleReadAloud }: {
+function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editText, onEditChange, onEditSubmit, onEditCancel, attachments, onArtifactClick, debugMeta, showDebug, timestamp, agentName, chatConfig, activityEvents, turnStartedAt, userLabel }: {
   message: UIMessage;
   /** Who wrote the prompts when it isn't the viewer (someone else's chat, read-only). */
   userLabel?: string;
@@ -7243,9 +7251,6 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
   chatConfig?: ChatConfig;
   activityEvents?: ActivityEvent[];
   turnStartedAt?: number | null;
-  canReadAloud?: boolean;
-  isReadingAloud?: boolean;
-  onToggleReadAloud?: (text: string) => void;
 }) {
   const branding = useBranding();
   const isUser = message.role === "user";
@@ -7335,6 +7340,23 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
   const hasCacheData = !!debugMeta && debugMeta.inputTokens != null && debugMeta.cacheReadTokens != null && debugMeta.inputTokens > 0;
   const cachePct = hasCacheData ? Math.round(((debugMeta?.cacheReadTokens || 0) / (debugMeta?.inputTokens || 1)) * 100) : null;
   const hasTokenData = !!debugMeta && (debugMeta.inputTokens != null || debugMeta.outputTokens != null);
+  const messageMetadata = (message as unknown as { metadata?: { resolvedModel?: string; suggestedMode?: string } }).metadata ?? null;
+  const assistantCopyText = !isUser
+    ? (passResult ? passResult.text : textParts.map((tp) => (tp.part as { text: string }).text).join("\n").trim())
+    : "";
+  const assistantTurnMeta: TurnMetadata | null = !isUser
+    ? {
+        model: debugMeta?.model ?? messageMetadata?.resolvedModel ?? null,
+        reasoningLevel: debugMeta?.reasoningLevel ?? null,
+        durationMs: debugMeta?.durationMs ?? null,
+        inputTokens: debugMeta?.inputTokens ?? null,
+        outputTokens: debugMeta?.outputTokens ?? null,
+        costUsd: debugMeta?.costUsd ?? null,
+      }
+    : null;
+  const debugReasoningLabel = formatTurnReasoning(debugMeta?.reasoningLevel);
+  const debugDurationLabel = formatTurnDuration(debugMeta?.durationMs);
+  const debugCostLabel = formatTurnCost(debugMeta?.costUsd);
 
   return (
     <article className={`group/msg rounded-2xl border px-4 py-3 ${isUser ? "ml-auto max-w-3xl" : "max-w-3xl"}`} style={style}>
@@ -7479,93 +7501,76 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
           {onRetry && <button className="rounded p-1 hover:opacity-70" onClick={onRetry} style={{ color: "var(--fg-text-muted)" }} title="Retry" type="button">{Icons.retry}</button>}
         </div>
       )}
-      {!isUser && (
-        <div className={`mt-1.5 flex items-center gap-1 transition-opacity ${showDebug || isReadingAloud ? "opacity-100" : "opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100"}`}>
-          {(hasText || hasPassResult) && !isStreaming && (
-            <>
-              <button className="rounded p-1 hover:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)]" onClick={handleCopy} style={{ color: "var(--fg-text-muted)" }} title={copied ? "Copied!" : "Copy"} type="button">{copied ? Icons.check : Icons.copy}</button>
-              {canReadAloud && onToggleReadAloud && (
-                <button
-                  aria-label={isReadingAloud ? "Stop reading aloud" : "Read aloud"}
-                  aria-pressed={Boolean(isReadingAloud)}
-                  className={
-                    isReadingAloud
-                      ? "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium transition hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)]"
-                      : "rounded p-1 transition hover:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)]"
-                  }
-                  data-read-aloud={message.id}
-                  data-read-aloud-active={isReadingAloud ? "true" : undefined}
-                  onClick={() => {
-                    const readableText = passResult
-                      ? passResult.text
-                      : textParts.map((tp) => (tp.part as { text: string }).text).join("\n").trim();
-                    if (readableText) onToggleReadAloud(readableText);
-                  }}
-                  style={
-                    isReadingAloud
-                      ? {
-                          borderColor: "var(--fg-accent-subtle-border)",
-                          background: "var(--fg-accent-subtle)",
-                          color: "var(--fg-accent-subtle-text)",
-                        }
-                      : { color: "var(--fg-text-muted)" }
-                  }
-                  title={isReadingAloud ? "Stop reading aloud" : "Read aloud"}
-                  type="button"
-                >
-                  {isReadingAloud ? (
-                    <>
-                      {Icons.stop}
-                      <span>Stop</span>
-                    </>
+      {!isUser && !isStreaming && (hasText || hasPassResult) && (
+        <TurnHoverFooter
+          actions={
+            onRetry ? (
+              <button
+                aria-label="Retry"
+                className="rounded-md p-1 transition hover:bg-[var(--fg-elevated)] hover:text-[var(--fg-text)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)]"
+                onClick={onRetry}
+                style={{ color: "var(--fg-text-muted)" }}
+                title="Retry"
+                type="button"
+              >
+                {Icons.retry}
+              </button>
+            ) : undefined
+          }
+          alwaysVisible={Boolean(showDebug)}
+          copyText={assistantCopyText}
+          debugContent={
+            showDebug ? (
+              <span className="ml-auto flex flex-wrap items-center gap-1.5 text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
+                {debugMeta?.model ? <span>{debugMeta.model}</span> : null}
+                {debugReasoningLabel ? <span>{debugReasoningLabel}</span> : null}
+                {debugDurationLabel ? <span>{debugDurationLabel}</span> : null}
+                {hasCacheData ? <span style={{ color: "var(--fg-accent)" }}>⚡{cachePct}%</span> : null}
+                {!hasCacheData && debugMeta?.model ? <span>cache n/a</span> : null}
+                {hasTokenData ? (
+                  <span>{debugMeta?.inputTokens?.toLocaleString() ?? "n/a"}→{debugMeta?.outputTokens?.toLocaleString() ?? "n/a"}</span>
+                ) : null}
+                {debugCostLabel ? <span>{debugCostLabel}</span> : null}
+                {debugMeta?.contextPressure != null ? (
+                  <span title={`est ${debugMeta.contextEstimatedTokens?.toLocaleString() ?? "unknown"}${debugMeta.contextPostCompactionTokens != null ? ` → ${debugMeta.contextPostCompactionTokens.toLocaleString()} tokens after compaction` : " tokens"}${debugMeta.contextWindowTokens != null ? ` of a ${Math.round(debugMeta.contextWindowTokens / 1000)}k window` : ""}${debugMeta.contextCompacted ? `; compacted (${debugMeta.contextCompactionTrigger || "automatic"})` : ""}`}>
+                    ctx {debugMeta.contextPressure}%{debugMeta.contextWindowTokens != null ? ` · ${Math.round(debugMeta.contextWindowTokens / 1000)}k` : ""}{debugMeta.contextCompacted ? " compacted" : ""}
+                  </span>
+                ) : null}
+                {!hasTokenData && debugMeta?.model ? <span>usage n/a</span> : null}
+                {finishInfo ? (
+                  <span
+                    style={{ color: "#d97706" }}
+                    title={finishInfo.reason === "token-limit"
+                      ? `Output hit the ${finishInfo.maxTokens?.toLocaleString()} token limit — the reply may be truncated`
+                      : `Tool-loop cap reached (${finishInfo.stepCount}/${finishInfo.maxToolLoops} steps) — the model was told to wrap up instead of continuing to investigate`}
+                  >
+                    ⚠ {finishInfo.reason === "token-limit" ? `token limit (${finishInfo.maxTokens?.toLocaleString()})` : `step cap (${finishInfo.stepCount}/${finishInfo.maxToolLoops})`}
+                  </span>
+                ) : null}
+                {verifyInfo ? (
+                  verifyInfo.outcome === "revised" ? (
+                    <span style={{ color: "var(--fg-accent)" }} title={`Verification pass found ${verifyInfo.issues} issue${verifyInfo.issues !== 1 ? "s" : ""} (${verifyInfo.blockIssues} blocking) and revised the reply`}>✓ revised</span>
+                  ) : verifyInfo.outcome === "clean" ? (
+                    <span style={{ color: "var(--fg-accent)" }} title={verifyInfo.issues ? `Reviewed — ${verifyInfo.issues} non-blocking warning${verifyInfo.issues !== 1 ? "s" : ""}, reply unchanged` : "Reviewed — no issues found"}>✓ verified</span>
+                  ) : verifyInfo.outcome === "skipped" ? (
+                    <span title="Classifier found no testable claims — full verification not needed">verify: skipped</span>
                   ) : (
-                    Icons.speaker
-                  )}
-                </button>
-              )}
-              {onRetry && <button className="rounded p-1 hover:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)]" onClick={onRetry} style={{ color: "var(--fg-text-muted)" }} title="Retry" type="button">{Icons.retry}</button>}
-            </>
-          )}
-          {showDebug ? (
-            <span className="ml-auto flex items-center gap-1.5 text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
-              {debugMeta?.model ? <span>{debugMeta.model}</span> : null}
-              {!isStreaming && hasCacheData ? <span style={{ color: "var(--fg-accent)" }}>⚡{cachePct}%</span> : null}
-              {!isStreaming && !hasCacheData && debugMeta?.model ? <span>cache n/a</span> : null}
-              {!isStreaming && hasTokenData ? (
-                <span>{debugMeta?.inputTokens?.toLocaleString() ?? "n/a"}→{debugMeta?.outputTokens?.toLocaleString() ?? "n/a"}</span>
-              ) : null}
-              {!isStreaming && debugMeta?.contextPressure != null ? (
-                <span title={`est ${debugMeta.contextEstimatedTokens?.toLocaleString() ?? "unknown"}${debugMeta.contextPostCompactionTokens != null ? ` → ${debugMeta.contextPostCompactionTokens.toLocaleString()} tokens after compaction` : " tokens"}${debugMeta.contextWindowTokens != null ? ` of a ${Math.round(debugMeta.contextWindowTokens / 1000)}k window` : ""}${debugMeta.contextCompacted ? `; compacted (${debugMeta.contextCompactionTrigger || "automatic"})` : ""}`}>
-                  ctx {debugMeta.contextPressure}%{debugMeta.contextWindowTokens != null ? ` · ${Math.round(debugMeta.contextWindowTokens / 1000)}k` : ""}{debugMeta.contextCompacted ? " compacted" : ""}
-                </span>
-              ) : null}
-              {!isStreaming && !hasTokenData && debugMeta?.model ? <span>usage n/a</span> : null}
-              {!isStreaming && finishInfo ? (
-                <span
-                  style={{ color: "#d97706" }}
-                  title={finishInfo.reason === "token-limit"
-                    ? `Output hit the ${finishInfo.maxTokens?.toLocaleString()} token limit — the reply may be truncated`
-                    : `Tool-loop cap reached (${finishInfo.stepCount}/${finishInfo.maxToolLoops} steps) — the model was told to wrap up instead of continuing to investigate`}
-                >
-                  ⚠ {finishInfo.reason === "token-limit" ? `token limit (${finishInfo.maxTokens?.toLocaleString()})` : `step cap (${finishInfo.stepCount}/${finishInfo.maxToolLoops})`}
-                </span>
-              ) : null}
-              {!isStreaming && verifyInfo ? (
-                verifyInfo.outcome === "revised" ? (
-                  <span style={{ color: "var(--fg-accent)" }} title={`Verification pass found ${verifyInfo.issues} issue${verifyInfo.issues !== 1 ? "s" : ""} (${verifyInfo.blockIssues} blocking) and revised the reply`}>✓ revised</span>
-                ) : verifyInfo.outcome === "clean" ? (
-                  <span style={{ color: "var(--fg-accent)" }} title={verifyInfo.issues ? `Reviewed — ${verifyInfo.issues} non-blocking warning${verifyInfo.issues !== 1 ? "s" : ""}, reply unchanged` : "Reviewed — no issues found"}>✓ verified</span>
-                ) : verifyInfo.outcome === "skipped" ? (
-                  <span title="Classifier found no testable claims — full verification not needed">verify: skipped</span>
-                ) : (
-                  <span style={{ color: "#d97706" }} title="Verification pass errored — original reply shipped unchanged">verify: error</span>
-                )
-              ) : null}
-              {!isStreaming && htmlFormat ? (
-                <span title="Reply was written as HTML (Agent Message Format)">html</span>
-              ) : null}
-            </span>
-          ) : null}
+                    <span style={{ color: "#d97706" }} title="Verification pass errored — original reply shipped unchanged">verify: error</span>
+                  )
+                ) : null}
+                {htmlFormat ? (
+                  <span title="Reply was written as HTML (Agent Message Format)">html</span>
+                ) : null}
+              </span>
+            ) : undefined
+          }
+          messageId={message.id}
+          metadata={assistantTurnMeta}
+        />
+      )}
+      {!isUser && isStreaming && showDebug && debugMeta?.model && (
+        <div className="mt-1.5 flex items-center justify-end gap-1.5 text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
+          <span>{debugMeta.model}</span>
         </div>
       )}
     </article>

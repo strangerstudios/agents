@@ -81,6 +81,7 @@ import {
 import { getCompactionConfig, resolveCompactionModelId } from "@/lib/compaction-config";
 import { createConversationCheckpoint } from "@/lib/context-checkpoint";
 import { orchestratorEnabled, threadTakesDecisionFences } from "@/lib/orchestrator/enabled";
+import { extractProviderCostUsd } from "@/lib/turn-metadata";
 
 export const maxDuration = 120;
 
@@ -95,6 +96,9 @@ type UsageEntry = {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   model?: string;
+  reasoningLevel?: string | null;
+  durationMs?: number;
+  costUsd?: number;
   contextEstimatedTokens?: number;
   contextPostCompactionTokens?: number;
   contextWindowTokens?: number;
@@ -1022,6 +1026,7 @@ export async function POST(request: Request) {
 
     // Open the mid-loop nudge channel for the lifetime of this stream.
     if (threadId) openSteerChannel(threadId);
+    const turnStartedMs = Date.now();
 
     const result = streamText({
       model: languageModel,
@@ -1092,22 +1097,29 @@ export async function POST(request: Request) {
           details: formatError(error),
         });
       },
-      onFinish: ({ text, totalUsage }) => {
+      onFinish: ({ text, totalUsage, steps, providerMetadata }) => {
         if (threadId) closeSteerChannel(threadId);
+        const durationMs = Math.max(1, Date.now() - turnStartedMs);
+        const costUsd = extractProviderCostUsd(steps, providerMetadata);
         // Stash usage for the UI-stream onFinish (which knows the message id).
-        capturedUsage = totalUsage ? {
-          inputTokens: totalUsage.inputTokens,
-          outputTokens: totalUsage.outputTokens,
-          cacheReadTokens: totalUsage.inputTokenDetails?.cacheReadTokens,
-          cacheWriteTokens: totalUsage.inputTokenDetails?.cacheWriteTokens,
+        capturedUsage = {
+          ...(totalUsage ? {
+            inputTokens: totalUsage.inputTokens,
+            outputTokens: totalUsage.outputTokens,
+            cacheReadTokens: totalUsage.inputTokenDetails?.cacheReadTokens,
+            cacheWriteTokens: totalUsage.inputTokenDetails?.cacheWriteTokens,
+          } : {}),
           model: modelId,
+          ...(reasoningLevel ? { reasoningLevel } : {}),
+          durationMs,
+          ...(costUsd != null ? { costUsd } : {}),
           contextEstimatedTokens: contextDebug.estimatedTokens,
           contextPostCompactionTokens: contextDebug.postCompactionTokens,
           contextWindowTokens: contextBudget.contextWindow,
           contextPressure: contextDebug.pressure,
           contextCompacted: contextDebug.compacted,
           contextCompactionTrigger: contextDebug.trigger,
-        } : undefined;
+        };
         // Message persistence happens in the UI-stream onFinish below (rich
         // parts + shared id). These side effects only need the final text.
         if (threadId && text) {
@@ -1215,10 +1227,17 @@ export async function POST(request: Request) {
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
               ...(reasoningProviderOptions && { providerOptions: reasoningProviderOptions as any }),
               onError: (error) => console.error("[chat] fake-write retry error", formatError(error)),
-              onFinish: ({ totalUsage }) => {
-                if (!capturedUsage || !totalUsage) return;
-                capturedUsage.inputTokens = (capturedUsage.inputTokens ?? 0) + (totalUsage.inputTokens ?? 0);
-                capturedUsage.outputTokens = (capturedUsage.outputTokens ?? 0) + (totalUsage.outputTokens ?? 0);
+              onFinish: ({ totalUsage, steps, providerMetadata }) => {
+                if (!capturedUsage) return;
+                capturedUsage.durationMs = Math.max(1, Date.now() - turnStartedMs);
+                if (totalUsage) {
+                  capturedUsage.inputTokens = (capturedUsage.inputTokens ?? 0) + (totalUsage.inputTokens ?? 0);
+                  capturedUsage.outputTokens = (capturedUsage.outputTokens ?? 0) + (totalUsage.outputTokens ?? 0);
+                }
+                const retryCost = extractProviderCostUsd(steps, providerMetadata);
+                if (retryCost != null) {
+                  capturedUsage.costUsd = (capturedUsage.costUsd ?? 0) + retryCost;
+                }
               },
             });
             heldFinish = null;
@@ -1333,6 +1352,9 @@ export async function POST(request: Request) {
             cacheReadTokens: capturedUsage.cacheReadTokens,
             cacheWriteTokens: capturedUsage.cacheWriteTokens,
             model: modelId,
+            reasoningLevel: capturedUsage.reasoningLevel,
+            durationMs: capturedUsage.durationMs,
+            costUsd: capturedUsage.costUsd,
             contextEstimatedTokens: capturedUsage.contextEstimatedTokens,
             contextPostCompactionTokens: capturedUsage.contextPostCompactionTokens,
             contextWindowTokens: capturedUsage.contextWindowTokens,
