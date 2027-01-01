@@ -12,6 +12,7 @@ Stranger Agents is an open-source, self-hosted AI chat workspace, and we welcome
 - [Pull requests follow the template, top to bottom](#pull-requests-follow-the-template-top-to-bottom)
 - [Changelog entries follow the house format](#changelog-entries-follow-the-house-format)
 - [AI-assisted contributions](#ai-assisted-contributions)
+- [Everything you write here is public](#everything-you-write-here-is-public)
 - [The rules bot comments, then closes outside pull requests after 7 days](#the-rules-bot-comments-then-closes-outside-pull-requests-after-7-days)
 - [What we don't accept](#what-we-dont-accept)
 - [Security](#security)
@@ -141,6 +142,10 @@ AI-assisted contributions are welcome and held to the same standard as any other
 * **No autonomous contribution agents.** Don't give an agent standing permission to pick issues and open pull requests, and don't ask one to scan the repository for things to fix.
 * **Sign agent-written review comments.** A review or reply an agent wrote, posted from a person's account, ends with `~ 🤖 Agent name (model)`. Comments from an identifiable bot account don't need the signature.
 * **Agents read [`AGENTS.md`](AGENTS.md)**, which lists repository conventions and these rules in short form. [`CLAUDE.md`](CLAUDE.md) loads it for Claude Code.
+
+## Everything you write here is public
+
+This repository is public, and that covers your commits, branch names, pull request descriptions, comments, issues, and attachments as well as the code. GitHub keeps the edit history of descriptions and comments, so editing something out doesn't remove it. Leave out secrets, real hostnames, IPs and paths, the names of the agents, workspaces, organizations and people from your own install, and quoted conversations. Describe the failure and the conditions that cause it, not the incident. Details and examples: [`docs/working-in-public.md`](docs/working-in-public.md).
 
 ## The rules bot comments, then closes outside pull requests after 7 days
 
