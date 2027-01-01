@@ -76,22 +76,32 @@ function makeActions(over: Partial<ThreadMenuActions> = {}): ThreadMenuActions {
   };
 }
 
-async function renderInbox(item: InboxItem, actions: ThreadMenuActions, onOpen = () => {}) {
+async function renderInbox(
+  items: InboxItem | InboxItem[],
+  actions: ThreadMenuActions,
+  opts: { onOpen?: () => void; activeThreadId?: string | null; focusedId?: string | null } = {},
+) {
+  const list = Array.isArray(items) ? items : [items];
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
-  const sections: InboxSection[] = [{ id: "recent", label: "Recent", items: [item] }];
+  const sections: InboxSection[] = [{ id: "recent", label: "Recent", items: list }];
   await act(async () => {
     root.render(
       React.createElement(InboxColumn, {
         sections,
-        allCount: 1,
-        counts: { all: 1, unread: 0, starred: item.starred ? 1 : 0, archived: item.archived ? 1 : 0 },
+        allCount: list.length,
+        counts: {
+          all: list.length,
+          unread: list.filter((i) => i.unread).length,
+          starred: list.filter((i) => i.starred).length,
+          archived: list.filter((i) => i.archived).length,
+        },
         filter: {},
         onFilterChange: () => {},
-        activeThreadId: null,
-        focusedId: null,
-        onOpen,
+        activeThreadId: opts.activeThreadId ?? null,
+        focusedId: opts.focusedId ?? null,
+        onOpen: opts.onOpen ?? (() => {}),
         actionsFor: () => actions,
         projects: [],
         agents: [],
@@ -197,6 +207,52 @@ test("Star remains available in the row menu and invokes onStar", async () => {
     assert.equal(starCalls, 1);
     assert.equal(pinCalls, 0);
   } finally {
+    await cleanup();
+  }
+});
+
+test("stale Recent rows carry data-stale only when neither active nor focused, and match opt-in blur selector only when enabled", async () => {
+  const { applyBlurOlderRecent, BLUR_OLDER_RECENT_ATTR } = await import("../lib/display-settings" + ".ts");
+  const now = Date.now();
+  const staleTime = new Date(now - 3 * 60 * 60 * 1000).toISOString();
+  const freshTime = new Date(now - 10 * 60 * 1000).toISOString();
+
+  const items = [
+    makeItem({ id: "t-stale", title: "Older Recent", updatedAt: staleTime }),
+    makeItem({ id: "t-active", title: "Active Older Recent", updatedAt: staleTime }),
+    makeItem({ id: "t-focused", title: "Focused Older Recent", updatedAt: staleTime }),
+    makeItem({ id: "t-starred", title: "Starred Older Recent", updatedAt: staleTime, starred: true }),
+    makeItem({ id: "t-fresh", title: "Fresh Recent", updatedAt: freshTime }),
+  ];
+
+  document.documentElement.removeAttribute(BLUR_OLDER_RECENT_ATTR);
+  const { container, cleanup } = await renderInbox(items, makeActions(), {
+    activeThreadId: "t-active",
+    focusedId: "t-focused",
+  });
+
+  try {
+    const row = (id: string) => container.querySelector<HTMLDivElement>(`[data-inbox-row="${id}"]`);
+    assert.equal(row("t-stale")?.hasAttribute("data-stale"), true);
+    assert.equal(row("t-active")?.hasAttribute("data-stale"), false, "active row stays crisp without data-stale");
+    assert.equal(row("t-focused")?.hasAttribute("data-stale"), false, "keyboard-focused row stays crisp without data-stale");
+    assert.equal(row("t-starred")?.hasAttribute("data-stale"), false, "starred row stays crisp without data-stale");
+    assert.equal(row("t-fresh")?.hasAttribute("data-stale"), false, "fresh row (<2h) stays crisp without data-stale");
+
+    // When setting is OFF (default), root attribute is absent and no row matches the opt-in blur selector.
+    assert.equal(document.documentElement.getAttribute(BLUR_OLDER_RECENT_ATTR), null);
+    assert.equal(
+      document.querySelectorAll('[data-blur-older-recent="true"] [data-inbox-row][data-stale] > button').length,
+      0,
+    );
+
+    // When setting is ON, only the unstarred, inactive, unfocused >2h Recent row matches the opt-in blur selector.
+    applyBlurOlderRecent(true);
+    const blurred = [...document.querySelectorAll<HTMLButtonElement>('[data-blur-older-recent="true"] [data-inbox-row][data-stale] > button')];
+    assert.equal(blurred.length, 1);
+    assert.equal(blurred[0].closest("[data-inbox-row]")?.getAttribute("data-inbox-row"), "t-stale");
+  } finally {
+    applyBlurOlderRecent(false);
     await cleanup();
   }
 });

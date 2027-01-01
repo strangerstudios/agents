@@ -717,7 +717,8 @@ body {
   --fg-chat-font-size: 14px;
   --fg-editor-font: system-ui, sans-serif;
   --fg-editor-font-size: 14px;
-  --fg-inbox-stale-opacity: 0.8;
+  --fg-inbox-stale-blur: 1.5px;
+  --fg-inbox-stale-opacity: 0.65;
 }
 
 * {
@@ -753,12 +754,15 @@ label,
   }
 }
 
-/* Inbox rows untouched for a while fade until hovered or focused */
-[data-inbox-row][data-stale] {
-  opacity: var(--fg-inbox-stale-opacity, 0.8);
+/* Opt-in Display setting: blur and dim stale Recent row content until hovered or focused */
+[data-blur-older-recent="true"] [data-inbox-row][data-stale] > button {
+  filter: blur(var(--fg-inbox-stale-blur, 1.5px));
+  opacity: var(--fg-inbox-stale-opacity, 0.65);
+  transition: filter 150ms ease, opacity 150ms ease;
 }
-[data-inbox-row][data-stale]:hover,
-[data-inbox-row][data-stale]:focus-within {
+[data-blur-older-recent="true"] [data-inbox-row][data-stale]:hover > button,
+[data-blur-older-recent="true"] [data-inbox-row][data-stale]:focus-within > button {
+  filter: none;
   opacity: 1;
 }
 
@@ -942,5 +946,8 @@ textarea::placeholder {
   .fg-voice-orb-pulse,
   .fg-voice-dot-pulse {
     animation: none;
+  }
+  [data-blur-older-recent="true"] [data-inbox-row][data-stale] > button {
+    transition: none;
   }
 }

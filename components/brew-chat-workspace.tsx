@@ -81,6 +81,7 @@ import {
   type Artifact,
 } from "@/lib/artifacts";
 import { setStorageUser, userGet, userSet } from "@/lib/user-storage";
+import { applyBlurOlderRecent, readBlurOlderRecent } from "@/lib/display-settings";
 import { loadDraft, loadDraftPastes, saveDraft, clearDraft, draftThreadIds, sessionDraftKey } from "@/lib/composer-drafts";
 import { withDecisionReply } from "@/lib/decision-reply";
 import { beginSend, discardUnsent, sendFailed, sendSucceeded } from "@/lib/unsent-messages";
@@ -1334,6 +1335,7 @@ export function BrewChatWorkspace() {
       if (ef) document.documentElement.style.setProperty("--fg-editor-font", ef);
       const es = userGet("agents-editor-font-size");
       if (es) document.documentElement.style.setProperty("--fg-editor-font-size", es + "px");
+      applyBlurOlderRecent(readBlurOlderRecent());
       const compactDashboard = userGet("agents-dashboard-compact-widgets");
       if (compactDashboard) {
         const parsed = JSON.parse(compactDashboard);
