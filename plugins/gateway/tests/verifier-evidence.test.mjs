@@ -195,5 +195,5 @@ test("regen feedback lets the model keep a flagged claim its evidence states", (
   assert.match(feedback, /recalled memories and conversation and channel history in your context/);
   assert.match(feedback, /If an unverified_claim or fabricated_reference item is directly stated in that evidence, keep the claim as written\./);
   assert.match(feedback, /Always apply deployment_rule and contradicts_evidence fixes\./);
-  assert.match(feedback, /Tools are unavailable during revision/);
+  assert.match(feedback, /No tool can be called during this revision/);
 });

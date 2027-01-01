@@ -237,7 +237,8 @@ test("reviewer feedback formats issues with fix hints", () => {
   assert.match(feedback, /1\. \[BLOCK\] fabricated_reference/);
   assert.match(feedback, /Fix: Search the docs before linking\./);
   assert.match(feedback, /2\. \[warn\] unverified_claim/);
-  assert.match(feedback, /Tools are unavailable during revision/);
+  assert.match(feedback, /No tool can be called during this revision/);
+  assert.match(feedback, /limit of this revision step, not of the assistant/);
   assert.match(feedback, /must never be repeated/);
   assert.equal(formatVerifierFeedback([]), "");
 });
@@ -362,4 +363,30 @@ test("verifyDraft forwards the tool inventory to the verifier prompt", async () 
   });
   assert.match(seen, /--- Tools available this turn \(not necessarily used\) ---\nTools: store_memory/);
   assert.match(seen, /\(no tools were used this turn\)/);
+});
+
+test("verifier feedback tells the reviser which tools the assistant has", () => {
+  const issues = [{
+    type: "deployment_rule",
+    severity: "block",
+    claim: "I can save it.",
+    description: "Nothing was saved this turn.",
+    fix_hint: "Say the write tool is not available.",
+  }];
+  const listed = formatVerifierFeedback(issues, {
+    availableTools: "Tools: save_document, search_documents",
+  });
+  assert.match(listed, /Tools: save_document, search_documents/);
+  assert.match(listed, /Never say that a listed one.*is missing, disabled.*even when an item above, whatever its type, says it is not available/);
+  // A real restriction on a listed tool is not an availability claim.
+  assert.match(listed, /Only when an item states a rule against using a listed one in this situation .* say that rule and do not offer the action/);
+  assert.doesNotMatch(listed, /too long/);
+  // A tool that is really missing must still be reported as missing.
+  assert.match(listed, /One that is absent from the list is really unavailable: say so/);
+  assert.match(listed, /If no listed tool can do it, say plainly.*do not suggest asking again/);
+
+  // No list (a turn without tools): nothing is claimed about the tool surface.
+  const unlisted = formatVerifierFeedback(issues);
+  assert.doesNotMatch(unlisted, /listed tool/);
+  assert.match(unlisted, /do not promise to do it now or later/);
 });

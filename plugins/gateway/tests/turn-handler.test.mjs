@@ -18,6 +18,7 @@ import {
   MAX_TURN_TIMEOUT_MS,
   MIN_FOLLOWUP_TIMEOUT_MS,
   preserveUploadMarkers,
+  describeReviserTools,
   resolveCompactedTools,
   remainingTurnTimeoutMs,
   resolveTurnTimeoutMs,
@@ -635,6 +636,41 @@ test("verification regen reuses completed tool evidence without replaying action
   assert.match(messages[2].content, /Do not repeat any action/);
   assert.equal(Object.hasOwn(request, "tools"), false);
   assert.equal(Object.hasOwn(request, "stopWhen"), false);
+});
+
+test("verification regen names the tools the assistant has without making them callable", () => {
+  const request = buildVerificationRegenRequest({
+    model: "test-model",
+    messages: [{ role: "user", content: "Save this note." }],
+    draft: "I need an owner before saving.",
+    issues: [{ type: "deployment_rule", severity: "block", claim: "I need an owner", description: "Nothing was saved.", fix_hint: "Save it." }],
+    toolSummary: "",
+    availableTools: summarizeAvailableTools({ save_document: {}, search_documents: {} }),
+  });
+  const content = request.messages.at(-1).content;
+  assert.match(content, /Tools: save_document, search_documents/);
+  assert.match(content, /limit of this revision step/);
+  assert.equal(Object.hasOwn(request, "tools"), false);
+});
+
+test("tools dropped by context compaction are not reported as missing to the reviser", () => {
+  const grantedTools = { save_document: {}, search_documents: {} };
+  const feedback = (activeTools) => buildVerificationRegenRequest({
+    draft: "Saved.",
+    issues: [{ type: "unverified_claim", severity: "block", description: "Nothing was saved." }],
+    ...describeReviserTools({ grantedTools, activeTools, skillNames: ["weekly-report"] }),
+  }).messages.at(-1).content;
+
+  const partial = feedback({ search_documents: {} });
+  assert.match(partial, /Tools: save_document, search_documents/);
+  assert.match(partial, /removed for this turn only: save_document\. .*retry in a new thread/);
+
+  // Every schema dropped while skills stay visible.
+  const full = feedback(undefined);
+  assert.match(full, /Tools: save_document, search_documents\nSkills this user can run: weekly-report/);
+  assert.match(full, /removed for this turn only: save_document, search_documents\./);
+
+  assert.doesNotMatch(feedback(grantedTools), /removed for this turn/);
 });
 
 test("countStillPresentClaims flags claims that survived a regen", () => {
