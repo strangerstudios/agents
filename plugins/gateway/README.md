@@ -245,6 +245,39 @@ other than a bare `${AUTOMEM_*}` reference to the injected variables.
 Such an entry ignores the scoped env, so drop the `env` values and let the
 server inherit them. See [docs/memory.md](../../docs/memory.md#skill-runs).
 
+**Setting up the AutoMem MCP server for skill runs.** Leave the endpoint and
+key out of the worker's Claude config so the server picks up the proxy values
+from the skill env:
+
+```json
+"mcpServers": {
+  "memory": {
+    "command": "npx",
+    "args": ["-y", "@verygoodplugins/mcp-automem"],
+    "env": { "AUTOMEM_PROCESS_TAG": "my-agent" }
+  }
+}
+```
+
+Don't hardcode `AUTOMEM_ENDPOINT` / `AUTOMEM_API_KEY` there. `mcp-automem`
+prefers the injected `AUTOMEM_API_URL` (the proxy) over a configured
+`AUTOMEM_ENDPOINT`, so a hardcoded key gets sent to the proxy. The proxy
+accepts the gateway's own key (still scoped) and logs a warning; any other
+key gets a 401 on every recall and store.
+
+If the same config also serves interactive or cron `claude` sessions that
+need a key, point `command` at a small launcher that keeps the caller's
+`AUTOMEM_*` values and only falls back to a key file when none were passed:
+
+```bash
+#!/bin/bash
+if [ -z "${AUTOMEM_API_KEY:-}${AUTOMEM_API_TOKEN:-}" ] && [ -f "$HOME/.env" ]; then
+  export AUTOMEM_API_KEY="$(grep -m1 '^AUTOMEM_API_KEY=' "$HOME/.env" | cut -d= -f2-)"
+  [ -z "${AUTOMEM_ENDPOINT:-}${AUTOMEM_API_URL:-}" ] && export AUTOMEM_ENDPOINT=http://127.0.0.1:8001
+fi
+exec npx -y @verygoodplugins/mcp-automem "$@"
+```
+
 ### Skill workspaces
 
 A background skill can ask for a disposable, per-job workspace (a scratch
