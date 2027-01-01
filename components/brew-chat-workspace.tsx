@@ -50,7 +50,7 @@ import { ContextFileEditor } from "./context-panel";
 import { WorkspacePane, WorkspaceTerminal, WorkspacesView } from "./workspace-pane";
 import { BrowserView } from "./workspace/browser-view";
 import { browserProfileFor } from "@/lib/browser/profile";
-import { WorkspacePanel, WorkspaceViewMenu, closeView, normalizeLayout, openView, useWorkspaceLayoutStore, type WorkspaceViewSpec } from "./workspace/workspace-panel";
+import { WORKSPACE_PANE_FULLSCREEN, WorkspaceFullscreenIcon, WorkspacePanel, WorkspaceViewMenu, closeView, normalizeLayout, openView, resolveFullscreenView, shouldIgnoreFullscreenEscape, useWorkspaceLayoutStore, type WorkspaceViewSpec } from "./workspace/workspace-panel";
 import { VoiceDebugPanel } from "./workspace/voice-debug-panel";
 import { DecisionsPanel, type DecisionFocusTarget } from "./orchestrator/decisions-panel";
 import { FOCUS_DECISION_EVENT } from "./orchestrator/decision-chip";
@@ -963,8 +963,26 @@ export function BrewChatWorkspace() {
   const decisionsOn = orchestratorOn || sessionDecisionsOn;
   const wsStack = wsViewsOn && !isMobile;
   const wsLayoutStore = useWorkspaceLayoutStore(activeThreadId || "none", wsStack, "changed");
+  // Transient full-viewport overlay state for any 3rd-column panel (never persisted across reloads).
+  const wsFullscreenScope = `${activeThreadId ?? ""}|${centerView}|${layout.artifactOpen ? 1 : 0}|${contextEditTarget ? "ctx" : skillEditTarget ? "sk" : ""}`;
+  const [wsFullscreen, setWsFullscreen] = useState<{ scope: string; view: string } | null>(null);
+  const wsFullscreenView = wsFullscreen && wsFullscreen.scope === wsFullscreenScope ? wsFullscreen.view : null;
+  const setWsFullscreenView = useCallback(
+    (next: string | null | ((cur: string | null) => string | null)) => {
+      setWsFullscreen((prev) => {
+        const cur = prev && prev.scope === wsFullscreenScope ? prev.view : null;
+        const resolved = typeof next === "function" ? next(cur) : next;
+        return resolved ? { scope: wsFullscreenScope, view: resolved } : null;
+      });
+    },
+    [wsFullscreenScope],
+  );
+  const wsFullscreenBlockedRef = useRef(false);
   // Switch the single-view pane, and open the same view in the stacked panel (workspace.views).
   const showWsView = (id: "decisions" | "changed" | "artifacts" | "files" | "browser") => {
+    if (wsFullscreenView && wsFullscreenView !== id && wsFullscreenView !== WORKSPACE_PANE_FULLSCREEN) {
+      setWsFullscreen(null);
+    }
     if (id === "browser") {
       if (browserViewOn) wsLayoutStore.show("browser");
       return;
@@ -1894,11 +1912,19 @@ export function BrewChatWorkspace() {
     }
   }, [isActive, stop, setMessages, activeThreadId]);
 
-  // Esc cancels an in-progress response or active voice speech from anywhere, not just the composer.
+  // Esc exits workspace fullscreen first, otherwise cancels an in-progress response or active voice speech.
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       // Menus, the palette, and search claim their own Escape with preventDefault.
       if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (wsFullscreenView) {
+        if (wsFullscreenBlockedRef.current || shouldIgnoreFullscreenEscape(e.target, document.activeElement, document)) {
+          return;
+        }
+        e.preventDefault();
+        setWsFullscreenView(null);
+        return;
+      }
       if (isActive) {
         e.preventDefault();
         handleInterrupt();
@@ -1912,7 +1938,7 @@ export function BrewChatWorkspace() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isActive, handleInterrupt]);
+  }, [isActive, handleInterrupt, wsFullscreenView]);
 
   // Drain the queue one message at a time on the active→idle transition (sent
   // via handleSendRef so this effect doesn't depend on handleSend's identity).
@@ -3482,6 +3508,11 @@ export function BrewChatWorkspace() {
     if (legacy && applyLegacyChatsSearch(legacy)) pendingLegacyChatsRef.current = null;
   }, [projects, agents]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Keep Escape fullscreen exit paused while any top-level modal overlay is open.
+  useEffect(() => {
+    wsFullscreenBlockedRef.current = paletteOpen || shortcutsOpen || !!endSessionFor || !!resumePicker;
+  }, [paletteOpen, shortcutsOpen, endSessionFor, resumePicker]);
+
   // Keyboard accelerators. Every one of these also has a visible control.
   const inboxKeyRef = useRef<(e: KeyboardEvent) => void>(() => {});
   useEffect(() => {
@@ -3489,7 +3520,7 @@ export function BrewChatWorkspace() {
       // Keys a focused surface already consumed (the shared browser stage forwards and prevents every key) aren't shortcuts.
       if (e.defaultPrevented) return;
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); setPaletteOpen((o) => !o); return; }
-      if (e.metaKey || e.ctrlKey || e.altKey || paletteOpen || shortcutsOpen) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || paletteOpen || shortcutsOpen || wsFullscreenView) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.closest("[data-key-capture]"))) return;
       const flat = inboxSections.flatMap((sec) => {
@@ -4028,6 +4059,7 @@ export function BrewChatWorkspace() {
     // Switching mid-response is fine (the server turn keeps running and is
     // rejoined on return), but queued follow-ups would fire into the new chat.
     if (isActive && queued.length > 0) return;
+    setWsFullscreen(null);
     if (tid === activeThreadId) { setCenterView("chat"); pushNav({ view: "chat", threadId: tid }); return; }
     pruneIfEmpty(activeThreadId);
     setActiveThreadId(tid);
@@ -5332,6 +5364,11 @@ export function BrewChatWorkspace() {
     />
   );
   const chatHasDecisions = decisionsViewOn && ((activeInboxState?.pendingDecisions ?? 0) > 0 || (activeInboxState?.managedWorkers ?? 0) > 0);
+  const canStackViews = wsHasPanel && wsViewsOn && wsStack && !contextEditTarget && !skillEditTarget;
+  const toggleWorkspaceFullscreen = (viewId?: string) => {
+    const target = canStackViews && viewId ? viewId : WORKSPACE_PANE_FULLSCREEN;
+    setWsFullscreenView((cur) => (cur === target ? null : target));
+  };
   const wsViewSpecs: WorkspaceViewSpec[] = [];
   if (wsHasPanel && decisionsViewOn) {
     wsViewSpecs.push({
@@ -5392,6 +5429,7 @@ export function BrewChatWorkspace() {
           focusDirs={projectFocusOn && projectFocus.focused ? projectFocus.dirs : undefined}
           headerInCard={wsStack}
           isAdmin={wsIsAdmin}
+          isFullscreen={wsFullscreenView === (canStackViews ? "files" : WORKSPACE_PANE_FULLSCREEN)}
           onBreadcrumb={(dir) => {
             // The Files crumb returns to the Changed list a file came from; a folder crumb means All.
             // With stacked views Changed stays open beside Files, so crumbs just navigate.
@@ -5402,6 +5440,7 @@ export function BrewChatWorkspace() {
           onDirtyChange={handleWsFilesDirtyChange}
           onRefreshingChange={setWsFilesRefreshing}
           onShowAllFiles={projectFocus.showAll}
+          onToggleFullscreen={() => toggleWorkspaceFullscreen("files")}
           onWorkspaceChange={handleSetWorkspace}
           openPath={wsOpenPath}
           readOnly
@@ -5437,6 +5476,8 @@ export function BrewChatWorkspace() {
         currentUserId={currentUser?.userId}
         agentName={activeAgent ? getAgentLabel(activeAgent.name) : null}
         canLinkPublished={featureEnabled("artifacts.published_links")}
+        isFullscreen={wsFullscreenView === (canStackViews ? "artifacts" : WORKSPACE_PANE_FULLSCREEN)}
+        onToggleFullscreen={() => toggleWorkspaceFullscreen("artifacts")}
         visible={wsArtifactsPaneOpen}
       />
     ) });
@@ -5477,6 +5518,21 @@ export function BrewChatWorkspace() {
     }
   }
   const wsLayout = normalizeLayout(wsLayoutStore.raw, wsViewSpecs.map((v) => v.id), wsDefaultView, wsStack);
+  const effectiveFullscreenView = resolveFullscreenView(wsFullscreenView, {
+    openIds: wsLayout.open,
+    rightPaneOpen,
+    stack: canStackViews,
+    dashboardDetailOpen,
+    editorOpen: Boolean(contextEditTarget || skillEditTarget),
+  });
+  const isWorkspaceFullscreen = effectiveFullscreenView !== null;
+  const isPaneFullscreen = effectiveFullscreenView === WORKSPACE_PANE_FULLSCREEN;
+  const handleWsLayoutChange = (next: typeof wsLayout) => {
+    if (wsFullscreenView && wsFullscreenView !== WORKSPACE_PANE_FULLSCREEN && !next.open.includes(wsFullscreenView)) {
+      setWsFullscreenView(null);
+    }
+    wsLayoutStore.update(next);
+  };
   // The single-view switcher (flag off) shows Files only to admins and listed session users; others get Artifacts.
   const wsLegacyId = wsView === "files" && !wsCanFiles ? "artifacts" : wsView === "artifacts" && wsCanFiles ? "files" : wsView;
   const wsLegacySpec = wsViewSpecs.find((v) => v.id === wsLegacyId) ?? null;
@@ -5485,6 +5541,7 @@ export function BrewChatWorkspace() {
   // --- Navigation: rail destinations (built-ins + plugin items) ---
   const isAdminUser = currentUser?.role === "admin";
   const goTo = (view: CenterView, before?: () => void) => {
+    setWsFullscreen(null);
     before?.();
     setCenterView(view);
     pushNav({ view });
@@ -5725,6 +5782,7 @@ export function BrewChatWorkspace() {
     ? agents.find((a) => a.id === pinnedVoiceThread.agentId)?.name
     : activeAgent?.name;
   const returnToVoiceChat = () => {
+    setWsFullscreenView(null);
     if (voice.voiceThreadId && voice.voiceThreadId !== activeThreadId) {
       handleSelectThread(voice.voiceThreadId);
     } else {
@@ -5732,8 +5790,8 @@ export function BrewChatWorkspace() {
       pushNav({ view: "chat", threadId: activeThreadId });
     }
   };
-  const showInlinePausedVoice = voice.active && voice.pausedAway && centerView === "chat" && !(isMobile && inboxShown);
-  const showFixedVoicePill = voice.active && (centerView !== "chat" || (isMobile && inboxShown));
+  const showInlinePausedVoice = voice.active && voice.pausedAway && centerView === "chat" && !(isMobile && inboxShown) && !isWorkspaceFullscreen;
+  const showFixedVoicePill = voice.active && (centerView !== "chat" || (isMobile && inboxShown) || isWorkspaceFullscreen);
   const inlinePausedVoiceBanner = showInlinePausedVoice ? (
     <FloatingVoicePill
       agentName={pinnedVoiceAgentName}
@@ -6625,7 +6683,9 @@ export function BrewChatWorkspace() {
           ) : (
           <div className="shrink-0 px-2 py-2 md:px-4 md:py-3" style={{ background: "var(--fg-composer-bg)", paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }} onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}>
             {inlinePausedVoiceBanner}
-            <VoiceOrbDock agentName={activeAgent?.name ?? (isPreSessionWorkspace ? runHarness.label : undefined)} voice={composerVoice} />
+            {!isWorkspaceFullscreen && (
+              <VoiceOrbDock agentName={activeAgent?.name ?? (isPreSessionWorkspace ? runHarness.label : undefined)} voice={composerVoice} />
+            )}
             <div className="mx-auto max-w-3xl rounded-2xl border p-2 transition-colors md:p-3" style={{ borderColor: dragOver ? "var(--fg-accent)" : "var(--fg-panel-border)", background: dragOver ? "var(--fg-accent-subtle-bg)" : "var(--fg-input-bg)" }}>
               {/* Hidden file input */}
               <input ref={fileInputRef} type="file" multiple className="hidden" onChange={(e) => { if (e.target.files?.length) handleFilesSelected(e.target.files); e.target.value = ""; }} />
@@ -6688,21 +6748,30 @@ export function BrewChatWorkspace() {
         {/* ===== RIGHT PANE (dashboard detail or artifact files) ===== */}
         <aside
           aria-hidden={!rightPaneOpen ? true : undefined}
-          className={`flex flex-col overflow-hidden ${isMobile ? "absolute top-0 right-0 z-40 transition-transform" : "relative transition-[width]"}`}
+          className={
+            isPaneFullscreen
+              ? "fixed inset-0 z-[52] flex flex-col overflow-hidden"
+              : `flex flex-col overflow-hidden ${isMobile ? "absolute top-0 right-0 z-40 transition-transform" : "relative transition-[width]"}`
+          }
+          data-workspace-fullscreen={isPaneFullscreen ? WORKSPACE_PANE_FULLSCREEN : undefined}
           inert={!rightPaneOpen ? true : undefined}
-          style={{
-            ...S.panel,
-            ...(isMobile
-              ? {
-                  bottom: mobileTabsShown ? `calc(${MOBILE_TABS_HEIGHT}px + env(safe-area-inset-bottom))` : 0,
-                  width: mobileRightPaneWidth,
-                  transform: rightPaneOpen ? "translateX(0)" : "translateX(100%)",
+          style={
+            isPaneFullscreen
+              ? S.panel
+              : {
+                  ...S.panel,
+                  ...(isMobile
+                    ? {
+                        bottom: mobileTabsShown ? `calc(${MOBILE_TABS_HEIGHT}px + env(safe-area-inset-bottom))` : 0,
+                        width: mobileRightPaneWidth,
+                        transform: rightPaneOpen ? "translateX(0)" : "translateX(100%)",
+                      }
+                    : { width: rightPaneOpen ? rightPaneWidth : 0, minWidth: 0, maxWidth: "100%" }),
                 }
-              : { width: rightPaneOpen ? rightPaneWidth : 0, minWidth: 0, maxWidth: "100%" }),
-          }}
+          }
         >
           {/* Drag handle on the left edge (desktop only) */}
-          {rightPaneOpen && !isMobile && (
+          {rightPaneOpen && !isMobile && !isPaneFullscreen && (
             <div
               aria-label="Resize workspace pane"
               aria-orientation="vertical"
@@ -6746,8 +6815,8 @@ export function BrewChatWorkspace() {
               {wsHasPanel && wsViewsOn && !contextEditTarget && !skillEditTarget && (
                 <WorkspaceViewMenu
                   layout={wsLayout}
-                  onOpen={(id) => wsLayoutStore.update(openView(wsLayout, id, wsStack))}
-                  onClose={(id) => wsLayoutStore.update(closeView(wsLayout, id))}
+                  onOpen={(id) => handleWsLayoutChange(openView(wsLayout, id, wsStack))}
+                  onClose={(id) => handleWsLayoutChange(closeView(wsLayout, id))}
                   stack={wsStack}
                   views={wsViewSpecs}
                 />
@@ -6798,7 +6867,45 @@ export function BrewChatWorkspace() {
                   })}
                 </div>
               )}
-              <button aria-label={(contextEditTarget || skillEditTarget) ? "Close editor" : "Hide workspace pane"} className="flex h-11 w-11 items-center justify-center rounded-lg transition hover:opacity-70 [&>svg]:h-6 [&>svg]:w-6 md:h-auto md:w-auto md:rounded md:p-1.5 md:[&>svg]:h-4 md:[&>svg]:w-4" onClick={() => { if (contextEditTarget) setContextEditTarget(null); else if (skillEditTarget) setSkillEditTarget(null); else layout.toggleArtifact(); }} style={{ color: "var(--fg-text-muted)" }} title={(contextEditTarget || skillEditTarget) ? "Close editor" : "Hide workspace pane"} type="button">{(contextEditTarget || skillEditTarget) ? Icons.close : Icons.panelRight}</button>
+              {(!canStackViews || contextEditTarget || skillEditTarget) && (
+                isPaneFullscreen ? (
+                  <button
+                    aria-label="Exit full screen"
+                    aria-pressed
+                    className="flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)] md:h-7"
+                    onClick={() => setWsFullscreenView(null)}
+                    style={{
+                      background: "var(--fg-elevated)",
+                      borderColor: "var(--fg-elevated-border)",
+                      color: "var(--fg-text)",
+                    }}
+                    title="Exit full screen (Esc)"
+                    type="button"
+                  >
+                    <WorkspaceFullscreenIcon active />
+                    <span>Exit full screen</span>
+                    <kbd
+                      className="hidden rounded border px-1 py-0.5 font-mono text-[10px] leading-none sm:inline"
+                      style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-dim)" }}
+                    >
+                      Esc
+                    </kbd>
+                  </button>
+                ) : (
+                  <button
+                    aria-label="Full screen workspace pane"
+                    aria-pressed={false}
+                    className="flex h-11 w-11 items-center justify-center rounded-lg transition hover:opacity-70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)] md:h-auto md:w-auto md:rounded md:p-1.5"
+                    onClick={() => setWsFullscreenView(WORKSPACE_PANE_FULLSCREEN)}
+                    style={{ color: "var(--fg-text-muted)" }}
+                    title="Full screen"
+                    type="button"
+                  >
+                    <WorkspaceFullscreenIcon active={false} />
+                  </button>
+                )
+              )}
+              <button aria-label={(contextEditTarget || skillEditTarget) ? "Close editor" : "Hide workspace pane"} className="flex h-11 w-11 items-center justify-center rounded-lg transition hover:opacity-70 [&>svg]:h-6 [&>svg]:w-6 md:h-auto md:w-auto md:rounded md:p-1.5 md:[&>svg]:h-4 md:[&>svg]:w-4" onClick={() => { setWsFullscreenView(null); if (contextEditTarget) setContextEditTarget(null); else if (skillEditTarget) setSkillEditTarget(null); else layout.toggleArtifact(); }} style={{ color: "var(--fg-text-muted)" }} title={(contextEditTarget || skillEditTarget) ? "Close editor" : "Hide workspace pane"} type="button">{(contextEditTarget || skillEditTarget) ? Icons.close : Icons.panelRight}</button>
             </div>
           </div>
           {/* Context/Skill editor takes over the pane when active */}
@@ -6821,8 +6928,10 @@ export function BrewChatWorkspace() {
           ) : wsHasPanel && wsViewsOn ? (
             // Wait for the saved layout so the default view doesn't mount and fetch first.
             !wsLayoutStore.loaded ? <div className="flex-1" /> : <WorkspacePanel
+              fullscreenView={effectiveFullscreenView}
               layout={wsLayout}
-              onLayoutChange={wsLayoutStore.update}
+              onFullscreenChange={setWsFullscreenView}
+              onLayoutChange={handleWsLayoutChange}
               stack={wsStack}
               views={wsViewSpecs}
             />
@@ -6864,6 +6973,8 @@ export function BrewChatWorkspace() {
             currentUserId={currentUser?.userId}
             agentName={activeAgent ? getAgentLabel(activeAgent.name) : null}
             canLinkPublished={featureEnabled("artifacts.published_links")}
+            isFullscreen={isPaneFullscreen}
+            onToggleFullscreen={() => toggleWorkspaceFullscreen()}
             visible={layout.artifactOpen && centerView === "chat" && !contextEditTarget && !skillEditTarget}
           />
           </>)}
@@ -6875,6 +6986,7 @@ export function BrewChatWorkspace() {
           agentName={pinnedVoiceAgentName}
           bottomOffset={mobileTabsShown ? `calc(${MOBILE_TABS_HEIGHT}px + env(safe-area-inset-bottom, 0px) + 0.75rem)` : undefined}
           onReturnToChat={returnToVoiceChat}
+          overFullscreen={isWorkspaceFullscreen}
           threadTitle={pinnedVoiceTitle}
           voice={voice}
         />

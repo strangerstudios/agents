@@ -9,6 +9,8 @@ export type WorkspaceLayout = {
 
 /** Smallest height a resize leaves an expanded view, in px. */
 export const MIN_VIEW_PX = 80;
+/** Sentinel fullscreen id for the whole right pane when stacked view cards are not active. */
+export const WORKSPACE_PANE_FULLSCREEN = "__pane__";
 
 const LAYOUT_PREFIX = "agents-ws-layout:";
 const LAST_LAYOUT_KEY = "agents-ws-layout:last";
@@ -159,4 +161,51 @@ export function resizeViews(layout: WorkspaceLayout, heights: Record<string, num
   const nextA = Math.max(MIN_VIEW_PX, Math.min(total - MIN_VIEW_PX, a + dy));
   // Keep saved weights for views that weren't measured (collapsed ones).
   return { ...layout, sizes: { ...layout.sizes, ...heights, [above]: nextA, [below]: total - nextA } };
+}
+
+/** Resolve transient fullscreen state against the currently visible pane and open views. */
+export function resolveFullscreenView(
+  fullscreenView: string | null,
+  opts: {
+    openIds: readonly string[];
+    rightPaneOpen: boolean;
+    stack: boolean;
+    dashboardDetailOpen?: boolean;
+    editorOpen?: boolean;
+  },
+): string | null {
+  if (!fullscreenView || !opts.rightPaneOpen || opts.dashboardDetailOpen) return null;
+  if (fullscreenView === WORKSPACE_PANE_FULLSCREEN) return WORKSPACE_PANE_FULLSCREEN;
+  if (opts.editorOpen) return null;
+  return opts.stack && opts.openIds.includes(fullscreenView) ? fullscreenView : null;
+}
+
+const FULLSCREEN_ESCAPE_TERMINAL_SELECTOR = ".agents-terminal, .xterm, [data-workspace-terminal], [aria-label*='terminal' i]";
+const FULLSCREEN_ESCAPE_POPOVER_SELECTOR = "[role='dialog'], [role='alertdialog'], [role='menu'], [role='listbox'], [aria-modal='true']";
+
+function elementBlocksFullscreenEscape(el: Element | null): boolean {
+  if (!el) return false;
+  if (el.closest(FULLSCREEN_ESCAPE_TERMINAL_SELECTOR)) return true;
+  if (el.closest("[data-key-capture]")) return true;
+  if (el.closest(FULLSCREEN_ESCAPE_POPOVER_SELECTOR)) return true;
+  const tag = el.tagName?.toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if ((el as HTMLElement).isContentEditable) return true;
+  return false;
+}
+
+/** True when Escape belongs to a terminal, input, or open modal/popover instead of exiting fullscreen. */
+export function shouldIgnoreFullscreenEscape(
+  target: EventTarget | null,
+  activeElement: Element | null,
+  doc?: Pick<Document, "querySelector"> | null,
+): boolean {
+  const targetEl = target && typeof (target as Element).closest === "function" ? (target as Element) : null;
+  if (elementBlocksFullscreenEscape(targetEl) || elementBlocksFullscreenEscape(activeElement)) {
+    return true;
+  }
+  if (doc?.querySelector(FULLSCREEN_ESCAPE_POPOVER_SELECTOR)) {
+    return true;
+  }
+  return false;
 }

@@ -37,6 +37,7 @@ import { computeDiff } from "@/lib/diff";
 import { FRAME_RELOAD_MESSAGE, publishedViewerSrc } from "@/lib/published-links-core";
 import { usePublishedLinks } from "./use-published-links";
 import { userGet, userSet } from "@/lib/user-storage";
+import { WorkspaceFullscreenIcon } from "./workspace/workspace-panel";
 
 const openPublishedKey = (threadId: string) => `agents-published-open:${threadId}`;
 const noopSubscribe = () => () => {};
@@ -108,6 +109,10 @@ type ArtifactPaneProps = {
   canLinkPublished?: boolean;
   /** Whether the pane is currently visible; hides raw media requests while closed/collapsed. */
   visible?: boolean;
+  /** Whether this pane's host panel is currently full screen. */
+  isFullscreen?: boolean;
+  /** Toggle full-viewport fullscreen on the host panel. */
+  onToggleFullscreen?: () => void;
 };
 
 // --- Icons ---
@@ -823,6 +828,8 @@ function PublishedViewer({
   canUnlink,
   onBack,
   onChanged,
+  isFullscreen = false,
+  onToggleFullscreen,
 }: {
   link: PublishedLink;
   threadId: string;
@@ -830,6 +837,8 @@ function PublishedViewer({
   canUnlink: boolean;
   onBack: () => void;
   onChanged?: () => void;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [flash, setFlash] = useState<string | null>(null);
@@ -932,6 +941,19 @@ function PublishedViewer({
             <button className="rounded p-1 transition hover:opacity-70" onClick={reloadFrame} style={{ color: "var(--fg-text-dim)" }} title="Reload (Ctrl+R while over the artifact)" type="button">
               {I.reload}
             </button>
+            {onToggleFullscreen && (
+              <button
+                aria-label={isFullscreen ? "Exit full screen" : "Full screen"}
+                aria-pressed={isFullscreen}
+                className="rounded p-1 transition hover:opacity-70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                onClick={onToggleFullscreen}
+                style={{ color: isFullscreen ? "var(--fg-accent)" : "var(--fg-text-dim)" }}
+                title={isFullscreen ? "Exit full screen (Esc)" : "Full screen"}
+                type="button"
+              >
+                <WorkspaceFullscreenIcon active={isFullscreen} />
+              </button>
+            )}
             <button
               className="rounded p-1 transition hover:opacity-70"
               onClick={() => { copyToClipboard(absoluteUrl); setFlash("Link copied"); setTimeout(() => setFlash(null), 1500); }}
@@ -1136,6 +1158,8 @@ export function ArtifactPane({
   externalPersistence = false,
   canLinkPublished = false,
   visible = true,
+  isFullscreen = false,
+  onToggleFullscreen,
 }: ArtifactPaneProps) {
   const branding = useBranding();
   const { isEnabled: featureEnabled } = useFeatures();
@@ -1617,9 +1641,11 @@ export function ArtifactPane({
       <PublishedViewer
         canManage={Boolean(allowPublish && (isAdmin || (currentUserId != null && activePublished.createdBy === currentUserId)))}
         canUnlink={!readOnly}
+        isFullscreen={isFullscreen}
         link={activePublished}
         onBack={() => setActivePublishedCode(null)}
         onChanged={onPublishedChanged}
+        onToggleFullscreen={isFullscreen ? undefined : onToggleFullscreen}
         threadId={threadId}
       />
     );
@@ -2445,6 +2471,20 @@ export function ArtifactPane({
               </div>
             )}
           </div>
+        )}
+        {onToggleFullscreen && !isFullscreen && (
+          <button
+            aria-label="Full screen"
+            aria-pressed={false}
+            className={`${artifact.versions.length > 0 ? "" : "ml-auto "}flex items-center gap-1 rounded px-2 py-1 text-xs transition hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]`}
+            onClick={onToggleFullscreen}
+            style={{ color: "var(--fg-text-muted)" }}
+            title="Full screen"
+            type="button"
+          >
+            <WorkspaceFullscreenIcon active={false} />
+            <span className="hidden sm:inline">Full screen</span>
+          </button>
         )}
       </div>
 

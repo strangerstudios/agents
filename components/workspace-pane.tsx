@@ -21,6 +21,7 @@ import { workspaceInspectorTabs, type WorkspaceInspectorTab } from "@/lib/worksp
 import { batchInput, coalesceInput, keyToInput, type InputItem } from "@/lib/sessions/key-input";
 import { Icons } from "./nav/icons";
 import { useSmartFiles } from "./workspace/use-smart-files";
+import { WorkspaceFullscreenIcon } from "./workspace/workspace-panel";
 import {
   FilesGridBrowser,
   GRID_VIEW_ICONS,
@@ -617,6 +618,8 @@ function WorkspaceFiles({
   isAdmin = false,
   onRefreshingChange,
   onDirtyChange,
+  isFullscreen = false,
+  onToggleFullscreen,
 }: {
   workspace: Workspace;
   refreshNonce: number;
@@ -633,6 +636,8 @@ function WorkspaceFiles({
   isAdmin?: boolean;
   onRefreshingChange?: (refreshing: boolean) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
 }) {
   const [filePath, setFilePath] = useState<string | null>(null);
   const [openPublished, setOpenPublished] = useState<SmartPublishedItem | null>(null);
@@ -810,17 +815,33 @@ function WorkspaceFiles({
     return (
       <div className="flex items-center justify-between gap-2 border-b px-4 py-2" style={{ borderColor: "var(--fg-elevated-border)" }}>
         <FilePathBreadcrumbs onNavigate={navigateToDir} path={path} />
-        <a
-          aria-label={`Download ${fileName}`}
-          className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition hover:opacity-80"
-          download={fileName}
-          href={downloadUrlFor(path)}
-          style={btnStyle}
-          title={dirty ? "Download last saved version" : `Download ${fileName}`}
-        >
-          {fileTreeIcons.download}
-          <span>Download</span>
-        </a>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {onToggleFullscreen && !isFullscreen && (
+            <button
+              aria-label="Full screen"
+              aria-pressed={false}
+              className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+              onClick={onToggleFullscreen}
+              style={btnStyle}
+              title="Full screen"
+              type="button"
+            >
+              <WorkspaceFullscreenIcon active={false} />
+              <span>Full screen</span>
+            </button>
+          )}
+          <a
+            aria-label={`Download ${fileName}`}
+            className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition hover:opacity-80"
+            download={fileName}
+            href={downloadUrlFor(path)}
+            style={btnStyle}
+            title={dirty ? "Download last saved version" : `Download ${fileName}`}
+          >
+            {fileTreeIcons.download}
+            <span>Download</span>
+          </a>
+        </div>
       </div>
     );
   }
@@ -958,6 +979,7 @@ function WorkspaceFiles({
 
       {currentPublished ? (
         <PublishedArtifactPreview
+          isFullscreen={isFullscreen}
           item={currentPublished}
           onChanged={smartFiles.refresh}
           onNavigatePublished={() => {
@@ -968,6 +990,7 @@ function WorkspaceFiles({
             setOpenPublished(null);
             if (viewMode === "grid") setGridCwd("");
           }}
+          onToggleFullscreen={isFullscreen ? undefined : onToggleFullscreen}
           readOnly={readOnly}
           threadId={threadId}
         />
@@ -2259,6 +2282,8 @@ export function WorkspacePane({
   isAdmin = false,
   onRefreshingChange,
   onDirtyChange,
+  isFullscreen = false,
+  onToggleFullscreen,
 }: {
   workspaceId: string | null;
   onWorkspaceChange: (id: string | null) => void;
@@ -2283,6 +2308,8 @@ export function WorkspacePane({
   onRefreshingChange?: (refreshing: boolean) => void;
   /** Reports whether the file editor inside this pane currently has unsaved changes. */
   onDirtyChange?: (dirty: boolean) => void;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
 }) {
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -2336,10 +2363,12 @@ export function WorkspacePane({
           focusDirs={focusDirs}
           headerInCard={headerInCard}
           isAdmin={isAdmin}
+          isFullscreen={isFullscreen}
           onBreadcrumb={onBreadcrumb}
           onDirtyChange={onDirtyChange}
           onRefreshingChange={onRefreshingChange}
           onShowAllFiles={onShowAllFiles}
+          onToggleFullscreen={onToggleFullscreen}
           openPath={openPath}
           readOnly={threadReadOnly}
           refreshNonce={refreshNonce}

@@ -2042,7 +2042,7 @@ function VoiceOrbDockActive({
 
 /**
  * Compact floating Voice Mode indicator shown at the bottom of the app while voice
- * stays live on a non-chat view or paused while browsing another chat thread.
+ * stays live on a non-chat view, hovering over a fullscreen workspace panel, or paused while browsing another chat thread.
  */
 export function FloatingVoicePill({
   voice,
@@ -2051,6 +2051,7 @@ export function FloatingVoicePill({
   onReturnToChat,
   inline = false,
   bottomOffset,
+  overFullscreen = false,
 }: {
   voice: ComposerVoice;
   threadTitle: string;
@@ -2060,12 +2061,41 @@ export function FloatingVoicePill({
   inline?: boolean;
   /** Custom fixed `bottom` CSS value to clear MobileTabs on mobile viewports. */
   bottomOffset?: string;
+  /** Hover above a full-viewport workspace panel with live dictate/barge-in controls. */
+  overFullscreen?: boolean;
 }) {
   if (!voice.active) return null;
 
   const isPaused = voice.pausedAway;
-  const statusText = isPaused ? "Voice paused" : pillStatusLabel(voice.state, voice.muted, voice.draftPaused, agentName);
-  const pulseDot = !isPaused && !voice.muted && !voice.draftPaused && voice.state !== "blocked";
+  const isLive = voice.prefs.mode === "live";
+  const resolvedWakePhrase =
+    voice.ambientWakePhrase !== undefined
+      ? voice.ambientWakePhrase
+      : resolveAmbientWakePhrase(voice.prefs.ambientWakeWord, agentName);
+  const ambientGatingActive = Boolean(voice.prefs.ambientMode && voice.prefs.cadence !== "manual" && resolvedWakePhrase !== null);
+  const ambientStandby = Boolean(ambientGatingActive && voice.ambientStandby);
+  const wakeDisplayName = resolvedWakePhrase ?? (isAmbientAgentNameSupported(agentName) ? getAmbientWakeDisplayName(agentName) : "Assistant");
+  const statusText = isPaused
+    ? "Voice paused"
+    : ambientGatingActive && !voice.muted && voice.state === "listening" && !voice.draftPaused && ambientStandby
+      ? `Say "${wakeDisplayName}"`
+      : pillStatusLabel(voice.state, voice.muted, voice.draftPaused, agentName);
+  const pulseDot = !isPaused && !voice.muted && !voice.draftPaused && !ambientStandby && voice.state !== "blocked";
+  const hasDraftOrInterim = !isLive && Boolean(voice.draftText || voice.interimText || voice.transcribingDraft || voice.draftPaused);
+  const canSendNow =
+    overFullscreen &&
+    !isPaused &&
+    !ambientStandby &&
+    voice.state === "listening" &&
+    (isLive
+      ? voice.prefs.cadence === "manual" && Boolean(voice.liveConnected) && !voice.liveSuspended && !voice.muted
+      : (!voice.muted || hasDraftOrInterim) && (voice.prefs.cadence === "manual" || voice.heardSpeech || hasDraftOrInterim));
+  const canBargeIn = overFullscreen && !isPaused && (voice.state === "speaking" || voice.state === "thinking");
+  const canWake = overFullscreen && !isPaused && ambientGatingActive && !voice.muted && ambientStandby && voice.state === "listening";
+  const liveSnippet = overFullscreen && !isPaused
+    ? ((!isLive ? (voice.interimText || voice.draftText) : (voice.liveUserTranscript || voice.liveAssistantTranscript)) || voice.caption || "").trim()
+    : "";
+  const secondaryText = liveSnippet || threadTitle;
 
   return (
     <div
@@ -2073,11 +2103,12 @@ export function FloatingVoicePill({
       className={
         inline
           ? "mx-auto mb-2 flex max-w-3xl items-center justify-between gap-2.5 rounded-2xl border px-3.5 py-2 shadow-sm"
-          : "fixed left-1/2 z-[44] flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-2.5 rounded-full border px-3.5 py-2 shadow-lg"
+          : `fixed left-1/2 ${overFullscreen ? "z-[54]" : "z-[44]"} flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-2.5 rounded-full border px-3.5 py-2 shadow-lg`
       }
+      data-voice-over-fullscreen={overFullscreen ? "true" : undefined}
       role="region"
       style={{
-        ...(inline ? {} : { bottom: bottomOffset ?? "1rem" }),
+        ...(inline ? {} : { bottom: overFullscreen ? "1rem" : (bottomOffset ?? "1rem") }),
         background: "var(--fg-panel)",
         borderColor: isPaused ? "var(--fg-panel-border)" : "var(--fg-accent-subtle-border, var(--fg-panel-border))",
       }}
@@ -2087,7 +2118,7 @@ export function FloatingVoicePill({
           aria-hidden="true"
           className={`h-2.5 w-2.5 shrink-0 rounded-full ${pulseDot ? "fg-voice-dot-pulse" : ""}`}
           style={{
-            background: isPaused || voice.muted || voice.state === "blocked" ? "var(--fg-text-dim)" : "var(--fg-accent)",
+            background: isPaused || voice.muted || ambientStandby || voice.state === "blocked" ? "var(--fg-text-dim)" : "var(--fg-accent)",
           }}
         />
         <div className="flex min-w-0 items-center gap-1.5 text-xs">
@@ -2095,23 +2126,74 @@ export function FloatingVoicePill({
             {statusText}
           </span>
           <span aria-hidden="true" style={{ color: "var(--fg-text-dim)" }}>·</span>
-          <span className={inline ? "truncate" : "max-w-[14rem] truncate"} style={{ color: "var(--fg-text-muted)" }} title={threadTitle}>
-            {threadTitle}
+          <span className={inline ? "truncate" : "max-w-[14rem] truncate"} style={{ color: "var(--fg-text-muted)" }} title={secondaryText}>
+            {secondaryText}
           </span>
         </div>
       </div>
 
       <div className="flex shrink-0 items-center gap-1">
+        {canWake && (
+          <button
+            aria-label={`Wake ${wakeDisplayName}`}
+            className="flex h-7 items-center rounded-full px-2.5 text-xs font-semibold transition hover:opacity-85"
+            onClick={() => voice.wakeAmbient()}
+            style={{
+              background: "var(--fg-accent)",
+              color: "var(--fg-accent-text)",
+            }}
+            type="button"
+          >
+            Wake
+          </button>
+        )}
+
+        {canSendNow && (
+          <button
+            aria-label="Send voice turn now"
+            className="flex h-7 items-center gap-1 rounded-full px-2.5 text-xs font-semibold transition hover:opacity-85"
+            onClick={voice.sendNow}
+            style={{
+              background: "var(--fg-accent)",
+              color: "var(--fg-accent-text)",
+            }}
+            title="Send now"
+            type="button"
+          >
+            {sendArrowIcon}
+            <span>Send</span>
+          </button>
+        )}
+
+        {canBargeIn && (
+          <button
+            aria-label={voice.state === "speaking" ? "Stop speaking" : "Stop response"}
+            className="flex h-7 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition hover:opacity-85"
+            onClick={() => voice.bargeIn()}
+            style={{
+              background: "var(--fg-stop-bg)",
+              borderColor: "var(--fg-stop-border)",
+              color: "var(--fg-stop-text)",
+            }}
+            title={voice.state === "speaking" ? "Stop speaking and listen" : "Stop and listen"}
+            type="button"
+          >
+            {Icons.stop}
+            <span>Stop</span>
+          </button>
+        )}
+
         <button
           className="flex h-7 items-center rounded-full px-2.5 text-xs font-medium transition hover:opacity-85"
           onClick={onReturnToChat}
-          style={{
-            background: "var(--fg-accent)",
-            color: "var(--fg-accent-text)",
-          }}
+          style={
+            canSendNow || canWake
+              ? { background: "var(--fg-elevated)", border: "1px solid var(--fg-panel-border)", color: "var(--fg-text)" }
+              : { background: "var(--fg-accent)", color: "var(--fg-accent-text)" }
+          }
           type="button"
         >
-          {isPaused ? "Return" : "Return to chat"}
+          {isPaused ? "Return" : overFullscreen ? "Back to chat" : "Return to chat"}
         </button>
 
         {!isPaused && (
