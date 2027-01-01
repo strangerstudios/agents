@@ -221,6 +221,94 @@ export function scopeAlreadyTitled(state: ScopeTitleState | undefined, gen: numb
   return !!state && state.gen === gen && state.titledSig === sig;
 }
 
+/** Minimum distinct work units required before suggesting a project for an orchestrator chat. */
+export const MIN_ORCHESTRATOR_SCOPE_UNITS = 2;
+
+/** What an orchestrator chat coordinates for project classification (never its first message). */
+export type OrchestratorProjectScope = {
+  /** Newest objectives first. */
+  objectives: string[];
+  /** Non-cancelled, non-suggested top-level tasks (including done tasks in the sprint). */
+  tasks: Array<{
+    title: string;
+    status: string;
+    project?: string | null;
+    workerThreadId?: string | null;
+  }>;
+  /** Active (unarchived) linked workers with their workspace and explicit project (if any). */
+  workers: Array<{
+    id: string;
+    title: string;
+    workspace?: string | null;
+    projectId?: string | null;
+    projectName?: string | null;
+    /** True when projectId exists and belongs to the orchestrator's owner. */
+    projectOwned?: boolean;
+  }>;
+};
+
+/** Normalize a free-text task project label or project name for case/whitespace-insensitive comparison. */
+export function normalizeProjectLabel(value: string | null | undefined): string {
+  return (value ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+/** Distinct work units: active workers plus counted tasks not attached to one of those active workers. */
+export function orchestratorWorkUnitCount(scope: OrchestratorProjectScope): number {
+  const activeWorkerIds = new Set(scope.workers.map((w) => w.id));
+  const unattachedTasks = scope.tasks.filter((t) => !t.workerThreadId || !activeWorkerIds.has(t.workerThreadId));
+  return scope.workers.length + unattachedTasks.length;
+}
+
+/** True when active workers span 2+ distinct project IDs or counted tasks span 2+ distinct project names. */
+export function isMultiProjectScope(scope: OrchestratorProjectScope): boolean {
+  const workerProjectIds = new Set(scope.workers.map((w) => w.projectId).filter((id): id is string => Boolean(id)));
+  if (workerProjectIds.size >= 2) return true;
+  const taskProjects = new Set(scope.tasks.map((t) => normalizeProjectLabel(t.project)).filter(Boolean));
+  return taskProjects.size >= 2;
+}
+
+/**
+ * Unanimous explicit worker project ID when >= 2 active workers account for every work unit,
+ * share one owned project ID, and no counted task carries a conflicting project name.
+ */
+export function unanimousWorkerProjectId(scope: OrchestratorProjectScope): string | null {
+  if (scope.workers.length < MIN_ORCHESTRATOR_SCOPE_UNITS) return null;
+  const activeWorkerIds = new Set(scope.workers.map((w) => w.id));
+  if (scope.tasks.some((t) => !t.workerThreadId || !activeWorkerIds.has(t.workerThreadId))) return null;
+  const first = scope.workers[0];
+  if (!first.projectId || !first.projectOwned || !first.projectName) return null;
+  if (!scope.workers.every((w) => w.projectId === first.projectId && w.projectOwned)) return null;
+  const targetName = normalizeProjectLabel(first.projectName);
+  for (const task of scope.tasks) {
+    const label = normalizeProjectLabel(task.project);
+    if (label && label !== targetName) return null;
+  }
+  return first.projectId;
+}
+
+/** Order-insensitive fingerprint of an orchestrator's project scope; skips task status churn. */
+export function projectScopeSignature(scope: OrchestratorProjectScope): string {
+  const norm = (v: string | null | undefined) => (v ?? "").trim().toLowerCase();
+  return JSON.stringify([
+    [...scope.objectives].map(norm).sort(),
+    scope.tasks.map((t) => `${norm(t.title)}|${normalizeProjectLabel(t.project)}|${t.workerThreadId ?? ""}`).sort(),
+    scope.workers.map((w) => `${w.id}|${norm(w.title)}|${norm(w.workspace)}|${w.projectId ?? ""}|${normalizeProjectLabel(w.projectName)}|${w.projectOwned ? "1" : "0"}`).sort(),
+  ]);
+}
+
+/** Per-orchestrator scope-project bookkeeping within one title generation. */
+export type ScopeProjectState = { gen: number; attemptAt: number | null; checkedSig: string | null };
+
+/** True while the last classifier attempt in this generation is younger than SCOPE_TITLE_MIN_INTERVAL_MS. */
+export function scopeProjectCooldownActive(state: ScopeProjectState | undefined, gen: number, now: number): boolean {
+  return !!state && state.gen === gen && state.attemptAt !== null && now - state.attemptAt < SCOPE_TITLE_MIN_INTERVAL_MS;
+}
+
+/** True when this generation already evaluated exactly this project scope. */
+export function scopeProjectAlreadyChecked(state: ScopeProjectState | undefined, gen: number, sig: string): boolean {
+  return !!state && state.gen === gen && state.checkedSig === sig;
+}
+
 /**
  * Prompt to name an orchestrator chat after everything it coordinates. Orchestrators span many
  * projects, so the title lists the main ones instead of describing the first message.
@@ -337,6 +425,86 @@ export function buildProjectChatPrompt({
     "",
     'Respond with JSON only: {"project": "<id>", "confidence": 0.0}',
     "confidence is 0..1: how sure you are this chat belongs in that project.",
+  ].filter((line, i, all) => line !== "" || all[i - 1] !== "").join("\n");
+}
+
+/** Decisions request for an orchestrator's scope (never its first message). */
+export function buildScopeProjectDecisionRequest({
+  scope,
+  title,
+  candidates,
+}: {
+  scope: OrchestratorProjectScope;
+  title?: string | null;
+  candidates: ProjectCandidate[];
+}): { state: Record<string, unknown>; questions: Record<string, DecisionQuestion> } {
+  const cap = <T>(list: T[]) => list.slice(0, SCOPE_MAX_ITEMS);
+  const criteria: Record<string, string> = Object.fromEntries(
+    candidates.map((p) => [p.id, `Every work item in this orchestrator clearly belongs in ${describeProject(p)}`]),
+  );
+  criteria[NO_PROJECT] = "The orchestrator spans multiple projects, is mixed or ambiguous, or does not clearly belong to one single project.";
+  return {
+    state: {
+      task: "Decide whether ALL work coordinated by this orchestrator chat belongs to one single project. Orchestrator chats usually coordinate work across multiple projects; choose a project ONLY when every objective, task, and worker clearly belongs to that single project.",
+      current_project: "none",
+      orchestrator: {
+        title: title && title !== "New chat" ? title : null,
+        objectives: cap(scope.objectives),
+        tasks: cap(scope.tasks).map((t) => ({
+          title: t.title,
+          ...(t.project ? { project: t.project } : {}),
+        })),
+        workers: cap(scope.workers).map((w) => ({
+          title: w.title && w.title !== "New chat" ? w.title : null,
+          ...(w.workspace ? { workspace: w.workspace } : {}),
+          ...(w.projectName ? { project: w.projectName } : {}),
+        })),
+      },
+    },
+    questions: {
+      project: {
+        type: "choice",
+        instructions: `Does EVERY work item in this orchestrator clearly belong to one single project? Orchestrators usually span multiple projects — choose ${NO_PROJECT} unless all items clearly fit one project.`,
+        criteria,
+      },
+    },
+  };
+}
+
+/** Chat-classifier prompt for an orchestrator's scope (never its first message). */
+export function buildScopeProjectChatPrompt({
+  scope,
+  title,
+  candidates,
+}: {
+  scope: OrchestratorProjectScope;
+  title?: string | null;
+  candidates: ProjectCandidate[];
+}): string {
+  const cap = <T>(list: T[]) => list.slice(0, SCOPE_MAX_ITEMS);
+  const formatTask = (t: OrchestratorProjectScope["tasks"][number]) =>
+    `- ${t.title}${t.project ? ` (project: ${t.project})` : ""}`;
+  const formatWorker = (w: OrchestratorProjectScope["workers"][number]) => {
+    const label = w.title && w.title !== "New chat" ? w.title : "(untitled worker)";
+    const where = [w.workspace && `workspace: ${w.workspace}`, w.projectName && `project: ${w.projectName}`].filter(Boolean).join(", ");
+    return `- ${label}${where ? ` (${where})` : ""}`;
+  };
+  return [
+    "Decide whether ALL work coordinated by this orchestrator chat belongs to one single project.",
+    "Orchestrator chats usually coordinate work across multiple projects. Judge by subject across every objective, task, and worker below.",
+    `Choose ${NO_PROJECT} unless EVERY work item clearly belongs to one single project.`,
+    "",
+    "Projects:",
+    ...candidates.map((p) => `- id ${p.id}: ${describeProject(p)}`),
+    `- id ${NO_PROJECT}: spans multiple projects, is mixed or ambiguous, or none of these fit every item.`,
+    "",
+    title && title !== "New chat" ? `Orchestrator title: ${title}` : "",
+    scope.objectives.length ? `Objectives (newest first):\n${cap(scope.objectives).map((o) => `- ${o}`).join("\n")}` : "",
+    scope.tasks.length ? `Tasks:\n${cap(scope.tasks).map(formatTask).join("\n")}` : "",
+    scope.workers.length ? `Active workers:\n${cap(scope.workers).map(formatWorker).join("\n")}` : "",
+    "",
+    'Respond with JSON only: {"project": "<id>", "confidence": 0.0}',
+    `confidence is 0..1: how sure you are that EVERY work item belongs in that single project (use ${NO_PROJECT} if mixed or unsure).`,
   ].filter((line, i, all) => line !== "" || all[i - 1] !== "").join("\n");
 }
 

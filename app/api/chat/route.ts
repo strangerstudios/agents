@@ -60,7 +60,7 @@ import {
 } from "@/lib/workspaces";
 import { CLEAR_MARKER } from "@/lib/session-commands";
 import { isFirstRealTurn } from "@/lib/smart-titles";
-import { runOrchestratorScopeTitlePass, runSmartTitlesPass, runTitleRefinePass } from "@/lib/smart-titles-pass";
+import { runOrchestratorScopeProjectPass, runOrchestratorScopeTitlePass, runSmartTitlesPass, runTitleRefinePass } from "@/lib/smart-titles-pass";
 import { rehydrateHistoryStubs } from "@/lib/chat-history-stubs";
 import { TOOL_RECORD_HEADER, WRITE_TOOL_NAMES, fakeWriteNotice, fakeWriteRetryPrompt, findUnbackedWriteClaims, formatToolRecord, splitMessageParts, type TurnStep } from "@/lib/file-write-claims";
 import { DELEGATION_GUIDANCE } from "@/lib/delegate/guidance";
@@ -1323,6 +1323,7 @@ export async function POST(request: Request) {
           if (reply) runTitleRefinePass(threadId, firstTurnPrompt, reply);
         }
         runOrchestratorScopeTitlePass(threadId);
+        runOrchestratorScopeProjectPass(threadId);
         if (capturedUsage) {
           const entries = threadUsageMap.get(threadId) || [];
           entries.push({

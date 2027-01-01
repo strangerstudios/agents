@@ -12,7 +12,7 @@ import { messagePreview } from "@/lib/inbox-state";
 import { flushPendingPrompt, resetPendingPromptRefusals, getSession, groupByServer, listOpenSessions, markSessionGone, noteNativeSession, paneMatches, rememberSessionFile, retitleFromSessionFile, sessionTranscript, type AgentSession } from "@/lib/sessions/service";
 import * as herdr from "./herdr.js";
 import { cleanPromptForTitle } from "@/lib/smart-titles";
-import { runOrchestratorScopeTitlePass, runTitleRefinePass } from "@/lib/smart-titles-pass";
+import { runOrchestratorScopeProjectPass, runOrchestratorScopeTitlePass, runTitleRefinePass } from "@/lib/smart-titles-pass";
 import { completePendingWorkerArchive, syncDecisionsFromText } from "@/lib/orchestrator/store";
 import { noteOrchestratorTurn } from "@/lib/orchestrator/nudges";
 import { isDismissalOnly } from "@/lib/orchestrator/unfiled-ask";
@@ -127,8 +127,9 @@ async function recordReply(s: AgentSession): Promise<{ preview: string | null; r
       }
     }
     refineAfterFirstReply(s.thread_id, items, last?.text ?? null);
-    // Orchestrators are named from what they coordinate; the pass skips other chats and unchanged scopes.
+    // Orchestrators are named and scope-filed from what they coordinate; both passes skip other chats and unchanged scopes.
     runOrchestratorScopeTitlePass(s.thread_id);
+    runOrchestratorScopeProjectPass(s.thread_id);
     const wrap = orchestratorOn ? wrapUpReply(
       items.map((it, idx) => ({ id: it.id ?? String(idx), role: it.role ?? "", text: it.text ?? "", tool: it.tool as { name?: string; summary?: string } | string | null | undefined })),
     ) : null;
