@@ -4,7 +4,7 @@ export const MAX_THREAD_TEXT_FILE_BYTES = 64 * 1024;
 export const MAX_THREAD_TEXT_TOTAL_BYTES = 128 * 1024;
 export const MAX_THREAD_TEXT_FILES = 8;
 export const MAX_THREAD_TEXT_DOWNLOAD_BYTES = 5 * 1024 * 1024;
-// PDFs and Word documents are binary: they are downloaded whole (up to this
+// PDFs, Word documents and Excel workbooks are binary: they are downloaded whole (up to this
 // size) and only their extracted text counts against the text budgets.
 export const MAX_THREAD_DOCUMENT_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 const THREAD_TEXT_DOWNLOAD_TIMEOUT_MS = 30000;
@@ -37,11 +37,12 @@ export function isThreadTextFile(file, {
 const DOCUMENT_KINDS = [
   { kind: "PDF", ext: "pdf", mime: "application/pdf", magic: Buffer.from("%PDF-") },
   { kind: "DOCX", ext: "docx", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", magic: Buffer.from([0x50, 0x4b, 0x03, 0x04]) },
+  { kind: "XLSX", ext: "xlsx", mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", magic: Buffer.from([0x50, 0x4b, 0x03, 0x04]) },
   { kind: "DOC", ext: "doc", mime: "application/msword", magic: Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]), altMagic: Buffer.from([0x50, 0x4b, 0x03, 0x04]) },
 ];
 
 /**
- * The document kind ("PDF" / "DOCX" / "DOC") of a thread attachment, or null
+ * The document kind ("PDF" / "DOCX" / "XLSX" / "DOC") of a thread attachment, or null
  * when it is not a document whose text can be extracted.
  *
  * @param {{ name?: string, mimetype?: string }} file

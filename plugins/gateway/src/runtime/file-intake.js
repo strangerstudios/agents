@@ -3,8 +3,8 @@
  *
  * Per file: text-shaped files are inlined into the user message; images are
  * downscaled and returned as buffers for a vision model (oversized or excess
- * images degrade to a note); PDF, DOCX, DOC and PPTX files are text-extracted and inlined
- * for every user; everything else becomes a note. Files are saved to disk for
+ * images degrade to a note); PDF, DOCX, DOC, PPTX and XLSX files are text-extracted and
+ * inlined for every user; everything else becomes a note. Files are saved to disk for
  * save-allowed users so skills can pass paths around; audio is always saved so
  * any user's voice note can be transcribed via transcribe_audio(file_path).
  *
@@ -22,7 +22,7 @@
 import { mkdir, readFile, writeFile } from "fs/promises";
 import { join, resolve } from "path";
 import { downscaleImage } from "./image-utils.js";
-import { extractDocumentText, isDocxDocument, isLegacyDocDocument, isPptxDocument } from "./document-extract.js";
+import { extractDocumentText, isDocxDocument, isLegacyDocDocument, isPptxDocument, isXlsxDocument } from "./document-extract.js";
 import { TEXT_MIMETYPE_PREFIXES, TEXT_EXTENSIONS } from "./thread-attachments.js";
 
 const MAX_TEXT_FILE_SIZE = 200 * 1024;       // 200 KB per file inlined
@@ -79,6 +79,10 @@ function isDocxFile(file) {
 
 function isLegacyDocFile(file) {
   return isLegacyDocDocument({ mimeType: file.mimetype || "", filename: file.name || "" });
+}
+
+function isXlsxFile(file) {
+  return isXlsxDocument({ mimeType: file.mimetype || "", filename: file.name || "" });
 }
 
 function isAudioFile(file) {
@@ -195,7 +199,7 @@ function newIngestState() {
 }
 
 /**
- * Classify one attachment whose bytes are in hand: inline text/PDF/DOCX/DOC
+ * Classify one attachment whose bytes are in hand: inline text/PDF/DOCX/DOC/PPTX/XLSX
  * content, collect vision images, and note audio/binaries for the model.
  *
  * @param {object} args.file - { name, size, mimetype, imageMime }
@@ -223,8 +227,8 @@ async function ingestFileBuffer({ file, buffer, state, saveAllowed = false, down
       const ds = await downscaleImage(buffer, imageMime, downscaleFactor);
       state.images.push({ name, mediaType: ds.mediaType, buffer: ds.buffer });
     }
-  } else if (isPdfFile(file) || isDocxFile(file) || isLegacyDocFile(file) || isPptxDocument({ mimeType: mimetype, filename: name })) {
-    const kind = isPdfFile(file) ? "PDF" : isDocxFile(file) ? "DOCX" : isLegacyDocFile(file) ? "DOC" : "PPTX";
+  } else if (isPdfFile(file) || isDocxFile(file) || isLegacyDocFile(file) || isXlsxFile(file) || isPptxDocument({ mimeType: mimetype, filename: name })) {
+    const kind = isPdfFile(file) ? "PDF" : isDocxFile(file) ? "DOCX" : isLegacyDocFile(file) ? "DOC" : isXlsxFile(file) ? "XLSX" : "PPTX";
     const remaining = MAX_TOTAL_INLINE_SIZE - state.totalInline;
     const tail = notInlinedTail(saveAllowed);
     if (remaining <= 0) {

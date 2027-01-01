@@ -472,8 +472,9 @@ platforms:
   thirty seconds, and includes room files beside the thread starter or reply.
   The newest four unique files are retained, prioritizing files on the current
   message. These reads also work without configuring background `rooms` ingestion.
-  PDF, DOCX, DOC and PPTX attachments are text-extracted; XLSX stays a binary
-  attachment. PPTX reads slide text in numeric filename order with an 8 MB
+  PDF, DOCX, DOC, PPTX and XLSX attachments are text-extracted. XLSX gives one
+  section of table rows per sheet, hidden sheets included, with the formula
+  values cached in the file. PPTX reads slide text in numeric filename order with an 8 MB
   aggregate XML budget and a 256-slide cap.
 
 ### X (Twitter)

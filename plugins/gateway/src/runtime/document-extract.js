@@ -8,6 +8,8 @@
  * `.docx` that is not a ZIP (encrypted, or a renamed legacy `.doc`) reports an
  * error instead of falling back.
  * PPTX files use the same ZIP reader for slide text, with a shared XML budget.
+ * XLSX workbooks use it too: every sheet becomes a `## name` section of
+ * `| a | b |` rows, see xlsx-extract.js.
  * Legacy binary Word files (`.doc`, Word 97-2003) are read in-process too, see
  * legacy-doc-extract.js; a `.doc` that is really a DOCX goes down the DOCX path
  * and any other content reports an error.
@@ -19,6 +21,9 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import { inflateRaw } from "zlib";
 import { extractLegacyDoc, isOleBuffer } from "./legacy-doc-extract.js";
+import { extractXlsxText, isXlsxDocument } from "./xlsx-extract.js";
+
+export { isXlsxDocument };
 
 const inflateRawAsync = promisify(inflateRaw);
 
@@ -335,6 +340,21 @@ export async function extractDocumentText({ buffer, mimeType = "", filename = ""
       if (!isZipBuffer(buffer)) throw new Error("not a ZIP-based PowerPoint document");
       const text = await extractPptxText(buffer, maxChars);
       return { text: text.slice(0, maxChars), metadata: { truncated: text.length > maxChars, chars: text.length } };
+    } catch (error) {
+      return { text: "", metadata: {}, error: error.message };
+    }
+  }
+
+  if (isXlsxDocument({ mimeType, filename })) {
+    if (!isZipBuffer(buffer)) {
+      return { text: "", metadata: {}, error: "not a ZIP-based Excel workbook (encrypted or legacy .xls?)" };
+    }
+    try {
+      const { text, truncated, chars, sheets } = await extractXlsxText({ buffer, filename, maxChars }, readZipEntry);
+      return {
+        text: text.length > maxChars ? text.slice(0, maxChars) : text,
+        metadata: { truncated, chars, sheets },
+      };
     } catch (error) {
       return { text: "", metadata: {}, error: error.message };
     }
