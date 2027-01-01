@@ -3321,7 +3321,7 @@ test("matchAmbientSpeechStop and matchAmbientSpeechStopWithTtsBleed handle vocat
   assert.equal(voice.matchAmbientSpeechStop("stop pulling, Flint", { wakePhrase: "Flint" }), false);
   assert.equal(voice.matchAmbientSpeechStop("don't stop, Flint", { wakePhrase: "Flint" }), false);
 
-  // TTS bleed + user stop (trailing and leading) must match when the stop word is absent from TTS
+  // TTS bleed + user stop (trailing, and leading ONLY after sentence break [.!?] + 3-token contiguous run)
   const tts = ["The tests passed across all three modules in staging."];
   for (const bleedStop of [
     "The tests passed across all three modules. Stop.",
@@ -3329,7 +3329,6 @@ test("matchAmbientSpeechStop and matchAmbientSpeechStopWithTtsBleed handle vocat
     "all three modules, stop, Flint",
     "tests passed across all three modules hey Flint stop",
     "Stop. The tests passed across all three modules.",
-    "Stop, the tests passed across all three modules",
   ]) {
     assert.equal(
       voice.matchAmbientSpeechStopWithTtsBleed(bleedStop, tts, { wakePhrase: "Flint" }),
@@ -3337,6 +3336,48 @@ test("matchAmbientSpeechStop and matchAmbientSpeechStopWithTtsBleed handle vocat
       `expected bleed stop match for: ${bleedStop}`,
     );
   }
+
+  // M1: Leading "stop..." commands without a sentence break or without a contiguous 3+ token TTS run MUST NOT be swallowed!
+  const cmdTts = ["I started the build for the docs site and checked the staging server deploy."];
+  for (const realCommand of [
+    "Flint, stop the build",
+    "stop the deploy",
+    "Wait, stop the deploy",
+    "Stop, use the staging server",
+    "Hey Flint, stop the build for the docs site",
+    "Stop, the tests passed across all three modules",
+    "Stop. Staging tests build.",
+  ]) {
+    assert.equal(
+      voice.matchAmbientSpeechStopWithTtsBleed(realCommand, [...cmdTts, ...tts], { wakePhrase: "Flint" }),
+      false,
+      `real command must NOT be swallowed as leading stop+bleed: ${realCommand}`,
+    );
+  }
+
+  // Minor 1: Standalone stop sentence in recent TTS must NOT self-interrupt without a wake word,
+  // while the same stop phrase WITH a wake word MUST still stop playback!
+  const standaloneStopTts = ["All done with the checks. That's enough.", "Okay, you can stop now."];
+  assert.equal(
+    voice.matchAmbientSpeechStopWithTtsBleed("That's enough.", standaloneStopTts, { wakePhrase: "Flint" }),
+    false,
+    "standalone TTS stop sentence bleeding back without wake word must be rejected",
+  );
+  assert.equal(
+    voice.matchAmbientSpeechStopWithTtsBleed("You can stop now.", standaloneStopTts, { wakePhrase: "Flint" }),
+    false,
+    "standalone TTS stop clause bleeding back without wake word must be rejected",
+  );
+  assert.equal(
+    voice.matchAmbientSpeechStopWithTtsBleed("Flint, that's enough", standaloneStopTts, { wakePhrase: "Flint" }),
+    true,
+    "explicit wake + stop must still match even when TTS spoke that standalone stop sentence",
+  );
+  assert.equal(
+    voice.matchAmbientSpeechStopWithTtsBleed("That's enough, Flint", standaloneStopTts, { wakePhrase: "Flint" }),
+    true,
+    "stop + trailing wake vocative must still match even when TTS spoke that standalone stop sentence",
+  );
 
   // Self-echo protection: TTS containing "stop" / "stop talking" must NOT self-interrupt
   assert.equal(
@@ -3367,7 +3408,7 @@ test("matchAmbientSpeechStop and matchAmbientSpeechStopWithTtsBleed handle vocat
   );
 });
 
-test("Ambient Dictate stop-word hardening: crisp 180ms stop, 4s continuous-noise cap, TTS bleed stop, trailing vocative, and queued TTS fetch abort", async (t) => {
+test("Ambient Dictate stop-word hardening: crisp 180ms stop, 6s speaking cap & 5s command, TTS bleed stop, M1 stop-commands, Minor 1 self-echo guard, trailing vocative, and queued TTS fetch abort", async (t) => {
   const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
@@ -3466,14 +3507,100 @@ test("Ambient Dictate stop-word hardening: crisp 180ms stop, 4s continuous-noise
     assert.equal(latestVoice.state, "listening");
     assert.equal(latestVoice.ambientStandby, true);
 
-    // 2. Continuous loud audio (speaker bleed / game noise, NO 650ms quiet gap) still commits at the 4s speaking maxTurnMs cap!
+    // 2. Continuous loud audio (speaker bleed / game noise, NO 650ms quiet gap) still commits at the 6s speaking maxTurnMs cap!
     const pbContinuous = await startSpeaking("Hey Flint, summarize the raid", "c2", "Boss pulled smoothly across every phase of the encounter.", msgs);
     transcribeQueue.push("Boss pulled smoothly across every phase. Stop.");
     fakeMicByteValue = 210;
-    await advanceClock(t, act, 4_200);
+    await advanceClock(t, act, 6_200);
     fakeMicByteValue = 128;
     await flushTicks(6);
-    assert.equal(pbContinuous.stopped, true, "continuous noise + TTS bleed 'stop' must commit at 4s cap and stop TTS");
+    assert.equal(pbContinuous.stopped, true, "continuous noise + TTS bleed 'stop' must commit at 6s cap and stop TTS");
+    assert.equal(latestVoice.state, "listening");
+
+    // 2b. Minor 3: A ~5s wake-word command spoken continuously during playback is NOT truncated at 4s and submits whole on pause!
+    const pbLongCmd = await startSpeaking("Hey Flint, check staging status", "c2b", "Staging deploy completed and workers are checking migration health.", msgs);
+    const longCmd = "switch the deploy to staging and rerun the migration tests";
+    transcribeQueue.push(`Hey Flint, ${longCmd}`);
+    fakeMicByteValue = 215;
+    await advanceClock(t, act, 5_000);
+    assert.equal(pbLongCmd.stopped, false, "5s wake-word command must NOT prematurely force-commit at 4s");
+    fakeMicByteValue = 128;
+    await advanceClock(t, act, 750);
+    await flushTicks(8);
+    assert.equal(pbLongCmd.stopped, true, "5s wake-word command must cancel playback once committed");
+    assert.equal(submitted.at(-1), longCmd, "full 5s wake-word command must submit intact");
+
+    // 2c. M1: Real wake commands starting with "stop" over matching TTS words must NOT be swallowed as stop+bleed!
+    // Deliver the reply to 2b's submitted turn (voice is already armed in "thinking").
+    await render({ isChatActive: true, assistantMessages: msgs });
+    await render({
+      isChatActive: false,
+      assistantMessages: [...msgs, { id: "c2c", text: "I started the build for the docs site and checked the staging server deploy." }],
+    });
+    await flushTicks(8);
+    msgs.push({ id: "c2c", text: "I started the build for the docs site and checked the staging server deploy." });
+    assert.equal(latestVoice.state, "speaking");
+    const pbM1a = activePlaybacks.at(-1)!;
+    transcribeQueue.push("Flint, stop the build");
+    fakeMicByteValue = 215;
+    await advanceClock(t, act, 300);
+    fakeMicByteValue = 128;
+    await advanceClock(t, act, 750);
+    await flushTicks(8);
+    assert.equal(pbM1a.stopped, true, "'Flint, stop the build' cancels old playback before submitting");
+    assert.equal(submitted.at(-1), "stop the build", "M1: 'Flint, stop the build' must submit instead of being swallowed");
+
+    await render({ isChatActive: true, assistantMessages: msgs });
+    await render({
+      isChatActive: false,
+      assistantMessages: [...msgs, { id: "c2d", text: "I started the build for the docs site and checked the staging server deploy." }],
+    });
+    await flushTicks(8);
+    msgs.push({ id: "c2d", text: "I started the build for the docs site and checked the staging server deploy." });
+    assert.equal(latestVoice.state, "speaking");
+    const pbM1b = activePlaybacks.at(-1)!;
+    transcribeQueue.push("Hey Flint, stop the build for the docs site");
+    fakeMicByteValue = 215;
+    await advanceClock(t, act, 360);
+    fakeMicByteValue = 128;
+    await advanceClock(t, act, 750);
+    await flushTicks(8);
+    assert.equal(pbM1b.stopped, true);
+    assert.equal(submitted.at(-1), "stop the build for the docs site", "M1: 'Hey Flint, stop the build for the docs site' must submit instead of being swallowed");
+
+    // 2d. Minor 1: Standalone stop sentence in recent TTS ("That's enough.") bleeding back without a wake word
+    // MUST NOT self-interrupt, while "Flint, that's enough" DOES stop playback!
+    await render({ isChatActive: true, assistantMessages: msgs });
+    await render({
+      isChatActive: false,
+      assistantMessages: [...msgs, { id: "c2e", text: "All checks passed. That's enough." }],
+    });
+    await flushTicks(8);
+    msgs.push({ id: "c2e", text: "All checks passed. That's enough." });
+    assert.equal(latestVoice.state, "speaking");
+    // Finish Chunk 1 ("All checks passed.") so Chunk 2 ("That's enough.") is actively speaking.
+    await act(async () => { activePlaybacks.at(-1)!.resolve(); });
+    await flushTicks(8);
+    assert.equal(latestVoice.state, "speaking");
+    const pbSelfEcho = activePlaybacks.at(-1)!;
+    const submittedBeforeSelfEcho = submitted.length;
+    transcribeQueue.push("That's enough.");
+    fakeMicByteValue = 215;
+    await advanceClock(t, act, 240);
+    fakeMicByteValue = 128;
+    await advanceClock(t, act, 750);
+    await flushTicks(6);
+    assert.equal(pbSelfEcho.stopped, false, "Minor 1: standalone TTS sentence 'That's enough.' bleeding back without wake word must NOT self-interrupt");
+    assert.equal(latestVoice.state, "speaking");
+
+    transcribeQueue.push("Flint, that's enough");
+    fakeMicByteValue = 215;
+    await advanceClock(t, act, 240);
+    fakeMicByteValue = 128;
+    await advanceClock(t, act, 750);
+    await flushTicks(6);
+    assert.equal(pbSelfEcho.stopped, true, "Minor 1: 'Flint, that's enough' with wake word must stop playback");
+    assert.equal(submitted.length, submittedBeforeSelfEcho, "'Flint, that's enough' must not submit to chat");
     assert.equal(latestVoice.state, "listening");
 
     // 3. Trailing vocative ("Stop, Flint") while speaking stops TTS cleanly without submitting to chat!
@@ -3804,20 +3931,28 @@ test("Non-Ambient Dictate post-barge-in stop command stays quiet instead of subm
     await flushTicks(6);
     assert.deepEqual(submitted, ["summarize the PR", "stop"], "idle 'stop' in non-ambient Dictate must still submit");
 
-    // 3. Barge-in with a real follow-up command STILL submits that command!
-    await render({ isChatActive: true, assistantMessages: msgs });
-    await render({ isChatActive: false, assistantMessages: [...msgs, { id: "na2", text: "Another long explanation of the deploy." }] });
-    await flushTicks(8);
-    msgs.push({ id: "na2", text: "Another long explanation of the deploy." });
-    assert.equal(latestVoice.state, "speaking");
-    await advanceClock(t, act, 300);
-    transcribeQueue.push("actually check staging instead");
-    fakeMicByteValue = 230;
-    await advanceClock(t, act, 420);
-    fakeMicByteValue = 128;
-    await advanceClock(t, act, 1_600);
-    await flushTicks(8);
-    assert.equal(submitted.at(-1), "actually check staging instead");
+    // 3. Barge-in with a real follow-up command STILL submits that command — including commands starting with "stop"
+    // that share words with recent TTS (M1)!
+    for (const [id, ttsText, cmd] of [
+      ["na2", "Another long explanation of the deploy.", "actually check staging instead"],
+      ["na3", "Starting the staging server deploy now.", "stop the deploy"],
+      ["na4", "Starting the staging server deploy now.", "Wait, stop the deploy"],
+      ["na5", "I can use the staging server for the build.", "Stop, use the staging server"],
+    ] as const) {
+      await render({ isChatActive: true, assistantMessages: msgs });
+      await render({ isChatActive: false, assistantMessages: [...msgs, { id, text: ttsText }] });
+      await flushTicks(8);
+      msgs.push({ id, text: ttsText });
+      assert.equal(latestVoice.state, "speaking");
+      await advanceClock(t, act, 300);
+      transcribeQueue.push(cmd);
+      fakeMicByteValue = 230;
+      await advanceClock(t, act, 420);
+      fakeMicByteValue = 128;
+      await advanceClock(t, act, 1_600);
+      await flushTicks(8);
+      assert.equal(submitted.at(-1), cmd, `post-barge-in real command must submit: ${cmd}`);
+    }
   } finally {
     autoFinishPlayback = true;
     fakeMicByteValue = 128;
