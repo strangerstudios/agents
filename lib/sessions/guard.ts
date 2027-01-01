@@ -127,8 +127,8 @@ export function sessionThreadAllowed(
 }
 
 /** Sessions checks + the chat belongs to the caller (+ workspace access for non-admins). Returns the thread id and caller. */
-export async function requireOwnedSessionThreadCaller(request: Request, params: Promise<{ threadId: string }>): Promise<{ threadId: string; caller: SessionsCaller } | Response> {
-  const caller = await requireSessionsUser(request);
+export async function requireOwnedSessionThreadCaller(request: Request, params: Promise<{ threadId: string }>, scope: ScopeRequirement = {}): Promise<{ threadId: string; caller: SessionsCaller } | Response> {
+  const caller = await requireSessionsUser(request, scope);
   if (caller instanceof Response) return caller;
   const { threadId } = await params;
   const { getThread } = await import("@/lib/db");

@@ -18,8 +18,9 @@ export async function GET(request: Request) {
   return compressedJson(request, threads);
 }
 
+/** Create a chat. A key with the `sessions:start` scope may call this (and not GET). */
 export async function POST(request: Request) {
-  const session = await getApiSession(request);
+  const session = await getApiSession(request, { scope: "sessions:start" });
   if (!session) return Response.json({ error: "Not authenticated" }, { status: 401 });
   const body = await request.json();
 

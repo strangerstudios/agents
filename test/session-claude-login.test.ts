@@ -136,6 +136,26 @@ test("admins need their own token too: no fallback to the server's login", async
   assert.deepEqual(envOf(createCalls(sockB)[0]), [`CLAUDE_CODE_OAUTH_TOKEN=${TOKEN_1}`, "ANTHROPIC_API_KEY="]);
 });
 
+test("a sessions:start key resolves to its admin's own Claude login, like the browser", async () => {
+  insertApiKey({ id: "ks1", userId: 1, name: "phone", keyHash: hashApiKey("fg_start1"), keyPrefix: "fg_start", scopes: ["sessions:start"] });
+  const startScoped = () => {
+    const threadId = createThread({ userId: 1, title: "t", workspaceId: "ws-all" }).id;
+    return startRoute.POST(new Request("http://x/api/sessions", {
+      method: "POST",
+      headers: { authorization: "Bearer fg_start1", "content-type": "application/json" },
+      body: JSON.stringify({ threadId, harness: "claude", workspaceId: "ws-all" }),
+    }));
+  };
+  const refused = await startScoped();
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).code, "claude_account_required");
+  assert.equal(createCalls(sockB).length, 0);
+  account.saveClaudeAccountToken(1, TOKEN_1);
+  const res = await startScoped();
+  assert.equal(res.status, 201, await res.clone().text());
+  assert.deepEqual(envOf(createCalls(sockB)[0]), [`CLAUDE_CODE_OAUTH_TOKEN=${TOKEN_1}`, "ANTHROPIC_API_KEY="]);
+});
+
 test("a failed tab create never echoes the token back", async () => {
   account.saveClaudeAccountToken(8, TOKEN_8);
   const st = JSON.parse(readFileSync(`${sockB}.json`, "utf8"));

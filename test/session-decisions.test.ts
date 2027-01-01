@@ -147,6 +147,42 @@ test("orchestrator flag only: plain session chats behave as before; orchestrator
   for (const name of ["ORCHESTRATOR_THREAD_ID", "STRANGER_AGENTS_ASK_CHECK", "STRANGER_AGENTS_COMPACT_HOOK"]) assert.ok(envNames().includes(name), name);
 });
 
+test("a sessions:start key starts a top orchestrator with the same briefing, env, and pin as an unscoped start", async () => {
+  flags(ORCH_ONLY);
+  insertApiKey({ id: "ks1", userId: 1, name: "phone", keyHash: hashApiKey("fg_start1"), keyPrefix: "fg_start", scopes: ["sessions:start"] });
+  const scoped = (url: string, body: unknown) => new Request(`http://x${url}`, {
+    method: "POST",
+    headers: { authorization: "Bearer fg_start1", "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const launch = () => {
+    const c = startCall();
+    const i = c.indexOf("--append-system-prompt");
+    return { env: envOf(createCall()), brief: i >= 0 ? c[i + 1] : "" };
+  };
+  const browser = await start("claude", "ws-orch", { threadId: createThread({ id: "orch-from-browser", userId: 1, title: "t", workspaceId: "ws-orch" }).id });
+  const expected = launch();
+  writeFileSync(`${sock}.log`, "");
+
+  const created = await threadsRoute.POST(scoped("/api/threads", { title: "From the phone", workspaceId: "ws-orch" }));
+  assert.equal(created.status, 201, await created.clone().text());
+  const phone = (await created.json() as { id: string; workspace_id: string }).id;
+  const started = await startRoute.POST(scoped("/api/sessions", { threadId: phone, harness: "claude", workspaceId: "ws-orch" }));
+  assert.equal(started.status, 201, await started.clone().text());
+  const got = launch();
+  assert.ok(got.brief.includes(`orchestrator threadId: "${phone}"`));
+  assert.equal(got.brief, expected.brief.replaceAll(browser, phone));
+  assert.deepEqual(got.env, expected.env.map((e) => e.replaceAll(browser, phone)));
+  assert.ok(got.env.includes(`ORCHESTRATOR_THREAD_ID=${phone}`));
+  assert.ok(got.env.some((e) => e.startsWith("STRANGER_AGENTS_API_BASE=")));
+  assert.ok(!got.env.some((e) => e.startsWith("STRANGER_AGENTS_API_KEY=")), "the app never injects the caller's key");
+  assert.ok(pinned(phone));
+
+  db.prepare("UPDATE agent_sessions SET pending_prompt = NULL WHERE thread_id = ?").run(phone);
+  const prompted = await promptRoute.POST(scoped(`/api/sessions/${phone}/prompt`, { text: "Plan the release" }), { params: Promise.resolve({ threadId: phone }) });
+  assert.equal(prompted.status, 200, await prompted.clone().text());
+});
+
 test("session flag only: agent chats get the decisions briefing, env, and cards; no orchestrator features", async () => {
   flags(SESSION_ONLY);
   const t = await start("claude");

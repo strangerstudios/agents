@@ -8,9 +8,9 @@ import { parseAttachmentIds } from "@/lib/sessions/attachments";
 import { noteDecisionChatReply } from "@/lib/orchestrator/store";
 import { decisionsEnabled, threadServesDecisions } from "@/lib/orchestrator/enabled";
 
-/** Type a prompt into the session (steers if the harness is mid-turn). */
+/** Type a prompt into the session (steers if the harness is mid-turn). A `sessions:start` key may call this. */
 export async function POST(request: Request, ctx: { params: Promise<{ threadId: string }> }) {
-  const owned = await requireOwnedSessionThreadCaller(request, ctx.params);
+  const owned = await requireOwnedSessionThreadCaller(request, ctx.params, { scope: "sessions:start" });
   if (owned instanceof Response) return owned;
   const { threadId, caller } = owned;
   let body: { text?: unknown; clientId?: unknown; attachmentIds?: unknown };

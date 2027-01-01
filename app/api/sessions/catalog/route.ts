@@ -7,10 +7,10 @@ import { listWorkspaces } from "@/lib/workspaces";
 /**
  * Harnesses and models; each workspace narrows them (lib/sessions/workspace-config.ts).
  * Admins also get the herdr server's live folders (`cwds`) and the servers that run as their own user (`runAsServers`). Others get the harness
- * names and models only, and only once some workspace lists them.
+ * names and models only, and only once some workspace lists them. A `sessions:start` key may call this.
  */
 export async function GET(request: Request) {
-  const guard = await requireSessionsUser(request);
+  const guard = await requireSessionsUser(request, { scope: "sessions:start" });
   if (guard instanceof Response) return guard;
   if (!guard.isAdmin) {
     if (!listWorkspaces().some((w) => w.status === "ready" && canUseSessions(w, guard))) return Response.json({ error: "Not found" }, { status: 404 });

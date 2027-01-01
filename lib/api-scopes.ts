@@ -14,8 +14,10 @@ export type ScopeRequirement = {
   requireScope?: boolean;
 };
 
-export const KNOWN_SCOPES = ["jobs", "jobs:worker", "sessions:adopt", "inbox:read", "inbox:write", "feeds:reading-list", "artifacts:publish", "browser:extension", "browser:agent"] as const;
+export const KNOWN_SCOPES = ["jobs", "jobs:worker", "sessions:adopt", "sessions:start", "inbox:read", "inbox:write", "feeds:reading-list", "artifacts:publish", "browser:extension", "browser:agent"] as const;
 const ENFORCED_SCOPES = new Set<string>(KNOWN_SCOPES);
+/** Scopes only an admin may put on a new key. */
+export const ADMIN_ONLY_SCOPES: readonly string[] = ["jobs:worker", "sessions:adopt", "sessions:start"];
 
 export function parseScopes(raw: string | null | undefined): string[] {
   if (!raw) return [];

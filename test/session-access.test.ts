@@ -69,7 +69,7 @@ const cfg: typeof ConfigModule = await import("../lib/sessions/workspace-config"
 const guard = await import("../lib/sessions/guard" + ".ts");
 const terminal = await import("../lib/sessions/terminal" + ".ts");
 const runas = await import("../lib/workspace-files-runas" + ".ts");
-const { getDb, createThread, insertApiKey } = await import("../lib/db" + ".ts");
+const { getDb, createThread, getThread: getThreadRow, insertApiKey } = await import("../lib/db" + ".ts");
 const { hashApiKey } = await import("../lib/api-auth" + ".ts");
 const startRoute = await import("../app/api/sessions/route" + ".ts");
 const savedRoute = await import("../app/api/sessions/saved/route" + ".ts");
@@ -83,6 +83,12 @@ const wsRoute = await import("../app/api/workspaces/[id]/route" + ".ts");
 const listRoute = await import("../app/api/sessions/workspaces/route" + ".ts");
 const threadsRoute = await import("../app/api/threads/route" + ".ts");
 const threadPatch = await import("../app/api/threads/[id]/route" + ".ts");
+const promptRoute = await import("../app/api/sessions/[threadId]/prompt/route" + ".ts");
+const inputRoute = await import("../app/api/sessions/[threadId]/input/route" + ".ts");
+const messagesRoute = await import("../app/api/threads/[id]/messages/route" + ".ts");
+const inboxRoute = await import("../app/api/inbox/route" + ".ts");
+const apiKeysRoute = await import("../app/api/auth/api-keys/route" + ".ts");
+const { KNOWN_SCOPES, apiKeyScopeAllows } = await import("../lib/api-scopes" + ".ts");
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
 const db = getDb();
@@ -554,6 +560,72 @@ test("threads: a non-admin binds a chat only to a workspace that lists them", as
   assert.equal(await mk(8, "ws-a"), null);
   assert.equal(await mk(9, "ws-b"), null);
   assert.equal(await mk(1, "ws-a"), "ws-a");
+});
+
+// ── sessions:start scoped keys ──────────────────────────────────
+
+test("sessions:start: only admins mint it, and a scoped key can't mint keys", async () => {
+  const mint = (token: string, scopes: string[]) => apiKeysRoute.POST(new Request("http://x/api/auth/api-keys", {
+    method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ name: "phone", scopes }),
+  }));
+  assert.equal((await mint("fg_key8", ["sessions:start"])).status, 403);
+  const made = await mint("fg_key1", ["sessions:start"]);
+  assert.equal(made.status, 200);
+  const { key } = await made.json() as { key: string };
+  assert.equal((await mint(key, [])).status, 401, "a scoped key can't widen itself");
+  assert.equal((await mint(key, ["sessions:start"])).status, 401);
+  db.prepare("DELETE FROM api_keys WHERE name = 'phone'").run();
+});
+
+test("sessions:start: creates chats, lists workspaces and the catalog, starts and prompts sessions; nothing else", async () => {
+  insertApiKey({ id: "ks1", userId: 1, name: "t", keyHash: hashApiKey("fg_start1"), keyPrefix: "fg_start", scopes: ["sessions:start"] });
+  const scoped = (url: string, init: { method?: string; body?: unknown } = {}) => new Request(`http://x${url}`, {
+    method: init.method ?? "GET",
+    headers: { authorization: "Bearer fg_start1", "content-type": "application/json" },
+    body: init.body === undefined ? undefined : JSON.stringify(init.body),
+  });
+  const created = await threadsRoute.POST(scoped("/api/threads", { method: "POST", body: { title: "From the phone", workspaceId: "ws-a" } }));
+  assert.equal(created.status, 201);
+  const t = (await created.json() as { id: string; workspace_id: string; user_id: number });
+  assert.deepEqual([t.workspace_id, t.user_id], ["ws-a", 1]);
+  assert.equal((await catalogRoute.GET(scoped("/api/sessions/catalog?cwds=0"))).status, 200);
+  const listed = await listRoute.GET(scoped("/api/sessions/workspaces"));
+  assert.equal(listed.status, 200);
+  assert.ok((await listed.json() as { workspaces: Array<{ id: string }> }).workspaces.some((w) => w.id === "ws-a"));
+  const started = await startRoute.POST(scoped("/api/sessions", { method: "POST", body: { threadId: t.id, harness: "shell", workspaceId: "ws-a" } }));
+  assert.equal(started.status, 201, await started.clone().text());
+  db.prepare("UPDATE agent_sessions SET pending_prompt = NULL WHERE thread_id = ?").run(t.id);
+  assert.equal((await promptRoute.POST(scoped(`/api/sessions/${t.id}/prompt`, { method: "POST", body: { text: "ls" } }), params({ threadId: t.id }))).status, 200);
+
+  // Another user's chat stays 404, as for any caller.
+  const theirs = createThread({ userId: 8, title: "t", workspaceId: "ws-b" }).id;
+  assert.equal((await startRoute.POST(scoped("/api/sessions", { method: "POST", body: { threadId: theirs, harness: "shell", workspaceId: "ws-b" } }))).status, 404);
+  assert.equal((await promptRoute.POST(scoped(`/api/sessions/${theirs}/prompt`, { method: "POST", body: { text: "hi" } }), params({ threadId: theirs }))).status, 404);
+
+  // Every other route treats the key as unauthenticated, even on its own chat.
+  const refused: Array<[string, Promise<Response>]> = [
+    ["GET /api/threads", threadsRoute.GET(scoped("/api/threads"))],
+    ["GET /api/threads/:id", threadPatch.GET(scoped(`/api/threads/${t.id}`), params({ id: t.id }))],
+    ["PATCH /api/threads/:id", threadPatch.PATCH(scoped(`/api/threads/${t.id}`, { method: "PATCH", body: { title: "x" } }), params({ id: t.id }))],
+    ["DELETE /api/threads/:id", threadPatch.DELETE(scoped(`/api/threads/${t.id}`, { method: "DELETE" }), params({ id: t.id }))],
+    ["POST /api/threads/:id/messages", messagesRoute.POST(scoped(`/api/threads/${t.id}/messages`, { method: "POST", body: { role: "user", content: "x" } }), params({ id: t.id }))],
+    ["GET /api/sessions/:id", threadRoute.GET(scoped(`/api/sessions/${t.id}`), params({ threadId: t.id }))],
+    ["DELETE /api/sessions/:id", threadRoute.DELETE(scoped(`/api/sessions/${t.id}`, { method: "DELETE" }), params({ threadId: t.id }))],
+    ["POST /api/sessions/:id/input", inputRoute.POST(scoped(`/api/sessions/${t.id}/input`, { method: "POST", body: { text: "x" } }), params({ threadId: t.id }))],
+    ["POST /api/sessions/:id/resume", resumeRoute.POST(scoped(`/api/sessions/${t.id}/resume`, { method: "POST", body: {} }), params({ threadId: t.id }))],
+    ["GET /api/sessions/saved", savedRoute.GET(scoped("/api/sessions/saved?workspaceId=ws-a"))],
+    ["POST /api/sessions/adopt", adoptRoute.POST(scoped("/api/sessions/adopt", { method: "POST", body: { paneId: "w1:p1" } }))],
+    ["GET /api/workspaces/:id", wsRoute.GET(scoped("/api/workspaces/ws-a"), params({ id: "ws-a" }))],
+    ["GET /api/inbox", inboxRoute.GET(scoped("/api/inbox"))],
+    ["GET /api/auth/api-keys", apiKeysRoute.GET(scoped("/api/auth/api-keys"))],
+  ];
+  for (const [name, res] of refused) assert.equal((await res).status, 401, name);
+  assert.ok(getThreadRow(t.id), "the chat survived the refused DELETE");
+  // And no other scope's routes (jobs, worker, adopt, inbox, ...) accept it.
+  for (const other of (KNOWN_SCOPES as readonly string[]).filter((sc: string) => sc !== "sessions:start")) {
+    assert.equal(apiKeyScopeAllows(["sessions:start"], { scope: other }), false, other);
+  }
+  assert.equal(apiKeyScopeAllows(["sessions:start"], { scope: "sessions:start", requireScope: true }), true);
 });
 
 // ── terminal ─────────────────────────────────────────────────────

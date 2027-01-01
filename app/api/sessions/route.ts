@@ -17,9 +17,9 @@ import { attachWorkerToTask, taskAttachRefusal } from "@/lib/orchestrator/tasks"
 import { parseExpectedMinutes, setWorkerExpectedMinutes } from "@/lib/orchestrator/heartbeat";
 import { managedWorkerPinRefusal } from "@/lib/orchestrator/pinning";
 
-/** Start a harness session for a chat the caller owns, in a workspace they may run sessions in. */
+/** Start a harness session for a chat the caller owns, in a workspace they may run sessions in. A `sessions:start` key may call this. */
 export async function POST(request: Request) {
-  const guard = await requireSessionsUser(request);
+  const guard = await requireSessionsUser(request, { scope: "sessions:start" });
   if (guard instanceof Response) return guard;
   let body: Record<string, unknown>;
   try { body = await request.json(); } catch { return Response.json({ error: "Invalid JSON" }, { status: 400 }); }

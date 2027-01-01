@@ -8,7 +8,7 @@
 
 import { getApiSession, generateApiKey } from "@/lib/api-auth";
 import { listApiKeysForUser, deleteApiKey } from "@/lib/db";
-import { KNOWN_SCOPES } from "@/lib/api-scopes";
+import { ADMIN_ONLY_SCOPES, KNOWN_SCOPES } from "@/lib/api-scopes";
 
 export async function GET(request: Request) {
   const session = await getApiSession(request);
@@ -37,7 +37,7 @@ export async function POST(request: Request) {
   if (unknown.length) {
     return Response.json({ error: `Unknown scopes: ${unknown.join(", ")}`, known: KNOWN_SCOPES }, { status: 400 });
   }
-  if ((scopes.includes("jobs:worker") || scopes.includes("sessions:adopt")) && session.role !== "admin") {
+  if (ADMIN_ONLY_SCOPES.some((s) => scopes.includes(s)) && session.role !== "admin") {
     return Response.json({ error: "Only admins can create worker or session keys" }, { status: 403 });
   }
   // A scoped key can't mint keys (this route accepts no scope), so it can't widen itself.
