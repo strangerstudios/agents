@@ -27,7 +27,7 @@ import { appBadgeSupported, isInstalledApp, useAppBadge } from "./nav/app-badge"
 import { shouldKeepArtifactInApp, shouldOpenArtifactInSameTab } from "@/lib/artifact-nav";
 import { dropPushSubscription, reportPresence, useWebPush } from "./nav/web-push";
 import { fetchThread, forgetThread, getCachedThread, prefetchThread, wasDenied, type ThreadPayload } from "./nav/thread-cache";
-import { prefetchSession, setSessionCacheUser } from "@/lib/session-cache";
+import { forgetSession, prefetchSession, setSessionCacheUser } from "@/lib/session-cache";
 import { setDecisionsCacheUser } from "@/lib/decisions-cache";
 import { shouldAttachChatTurn } from "@/lib/chat-turn-attach";
 import { ThreadSkeleton } from "./nav/thread-skeleton";
@@ -4517,6 +4517,8 @@ export function BrewChatWorkspace() {
     saveThreads(stored.filter((t) => t.id !== tid));
     deleteArtifactsForThread(tid);
     clearDraft(tid);
+    clearDraft(sessionDraftKey(tid));
+    forgetSession(tid);
     // Remove from DB
     fetch(`/api/threads/${tid}`, { method: "DELETE" }).catch(() => {});
     // Update React state

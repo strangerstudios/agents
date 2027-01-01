@@ -3,7 +3,7 @@
  * `ahead` the sends still waiting before it: it waits until `ahead + 1` user turns follow that row. Without
  * an anchor (or once a reset drops it) it waits until the transcript holds `need` user turns.
  */
-export type PendingSend = { id: string; text: string; need: number; after?: string | null; ahead?: number };
+export type PendingSend = { id: string; text: string; need: number; after?: string | null; ahead?: number; sentAt?: number };
 
 type Row = { id: string; role: string };
 

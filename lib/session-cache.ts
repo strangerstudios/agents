@@ -1,8 +1,10 @@
 /**
  * Client-side LRU cache for harness session chats (SessionView): stores the
- * last fetched session info, pane snapshot, transcript items, and cursors per
- * thread so switching back renders immediately and catches up via `?after=`.
+ * last fetched session info, pane snapshot, transcript items, cursors, and
+ * in-flight pending sends per thread so switching chats or reloading the tab
+ * keeps mid-turn steers visible until the transcript catches up.
  */
+import { filterWaitingPendingSends, rebaseOnReset, type PendingSend } from "./sessions/pending-sends";
 
 export type CachedSessionInfo = {
   harness: string;
@@ -38,6 +40,7 @@ export type SessionCacheEntry<P = unknown> = {
   noTranscript: boolean;
   fetchedAt: number;
   infoFetchedAt: number;
+  pendingSends: PendingSend[];
 };
 
 export type FetchSessionInfoResult = {
@@ -61,12 +64,269 @@ export type FetchSessionTranscriptResult = {
 export const SESSION_CACHE_MAX_ENTRIES = 20;
 const PREFETCH_FRESH_MS = 15_000;
 
+export const PENDING_SENDS_STORAGE_KEY = "agents-session-pending-sends";
+export const PENDING_SENDS_TTL_MS = 2 * 60 * 60 * 1000;
+export const PENDING_SENDS_MAX_THREADS = 30;
+export const PENDING_SENDS_MAX_PER_THREAD = 20;
+export const PENDING_SENDS_MAX_CHARS = 100_000;
+
+type StoredPendingThread = {
+  sends: PendingSend[];
+  updatedAt: number;
+};
+
+type StoredPendingMap = {
+  v: 1;
+  user: string | null;
+  threads: Record<string, StoredPendingThread>;
+};
+
 const cache = new Map<string, SessionCacheEntry>();
+const pendingSendsMap = new Map<string, StoredPendingThread>();
 const threadGen = new Map<string, number>();
 const inflightInfo = new Map<string, Promise<FetchSessionInfoResult>>();
 const inflightTranscript = new Map<string, Promise<FetchSessionTranscriptResult>>();
 let activeUserKey: string | null = null;
 let generation = 0;
+
+function userOfScope(scopeKey: string | null): string | null {
+  if (!scopeKey) return null;
+  const idx = scopeKey.indexOf("|");
+  return idx === -1 ? scopeKey : scopeKey.slice(0, idx);
+}
+
+function getSessionStorage(): Storage | null {
+  try {
+    if (typeof window === "undefined" || !window.sessionStorage) return null;
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+function normalizePendingSend(raw: unknown): PendingSend | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.id !== "string" || !obj.id) return null;
+  if (typeof obj.text !== "string") return null;
+  if (typeof obj.need !== "number" || !Number.isFinite(obj.need) || obj.need < 1) return null;
+  if (obj.after !== undefined && obj.after !== null && typeof obj.after !== "string") return null;
+  if (obj.ahead !== undefined && (typeof obj.ahead !== "number" || !Number.isFinite(obj.ahead) || obj.ahead < 0)) return null;
+  if (obj.sentAt !== undefined && (typeof obj.sentAt !== "number" || !Number.isFinite(obj.sentAt))) return null;
+  const out: PendingSend = { id: obj.id, text: obj.text, need: obj.need };
+  if (obj.after !== undefined) out.after = obj.after as string | null;
+  if (obj.ahead !== undefined) out.ahead = obj.ahead as number;
+  if (obj.sentAt !== undefined) out.sentAt = obj.sentAt as number;
+  return out;
+}
+
+function isPendingExpired(p: PendingSend, updatedAt: number, now: number): boolean {
+  const ts = p.sentAt ?? updatedAt;
+  if (!Number.isFinite(ts)) return true;
+  return now - ts >= PENDING_SENDS_TTL_MS;
+}
+
+function prunePendingList(sends: ReadonlyArray<PendingSend>, updatedAt: number, now: number): PendingSend[] {
+  const kept: PendingSend[] = [];
+  for (const raw of sends) {
+    const p = normalizePendingSend(raw);
+    if (p && !isPendingExpired(p, updatedAt, now)) kept.push(p);
+  }
+  return kept.slice(-PENDING_SENDS_MAX_PER_THREAD);
+}
+
+function totalPendingChars(entries: Array<[string, StoredPendingThread]>): number {
+  let total = 0;
+  for (const [, entry] of entries) {
+    for (const p of entry.sends) total += p.text.length;
+  }
+  return total;
+}
+
+function trimThreadsForStorage(
+  threads: Record<string, StoredPendingThread>,
+  now: number,
+): Record<string, StoredPendingThread> {
+  // Keep valid unexpired entries, newest threads first, bounded by thread/send/char caps.
+  const valid: Array<[string, StoredPendingThread]> = [];
+  for (const [tid, entry] of Object.entries(threads)) {
+    if (!tid || !entry || !Array.isArray(entry.sends) || !Number.isFinite(entry.updatedAt)) continue;
+    const sends = prunePendingList(entry.sends, entry.updatedAt, now);
+    if (sends.length > 0) valid.push([tid, { sends, updatedAt: entry.updatedAt }]);
+  }
+  valid.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+  const kept = valid.slice(0, PENDING_SENDS_MAX_THREADS);
+  while (kept.length > 1 && totalPendingChars(kept) > PENDING_SENDS_MAX_CHARS) {
+    kept.pop();
+  }
+  if (kept.length === 1 && totalPendingChars(kept) > PENDING_SENDS_MAX_CHARS) {
+    const [tid, entry] = kept[0];
+    const trimmed = [...entry.sends];
+    let chars = trimmed.reduce((n, p) => n + p.text.length, 0);
+    while (trimmed.length > 1 && chars > PENDING_SENDS_MAX_CHARS) {
+      chars -= trimmed.shift()!.text.length;
+    }
+    kept[0] = [tid, { sends: trimmed, updatedAt: entry.updatedAt }];
+  }
+  return Object.fromEntries(kept);
+}
+
+function removeStoredPendingMap(): void {
+  const storage = getSessionStorage();
+  if (!storage) return;
+  try {
+    storage.removeItem(PENDING_SENDS_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors (sandboxed/private contexts).
+  }
+}
+
+function readStoredPendingMap(now: number): { map: StoredPendingMap; dirty: boolean } | null {
+  const storage = getSessionStorage();
+  if (!storage) return null;
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(PENDING_SENDS_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    removeStoredPendingMap();
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    removeStoredPendingMap();
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.v !== 1 || (obj.user !== null && typeof obj.user !== "string") || !obj.threads || typeof obj.threads !== "object" || Array.isArray(obj.threads)) {
+    removeStoredPendingMap();
+    return null;
+  }
+  const rawThreads = obj.threads as Record<string, StoredPendingThread>;
+  const cleaned = trimThreadsForStorage(rawThreads, now);
+  const rawCount = Object.keys(rawThreads).length;
+  const cleanedCount = Object.keys(cleaned).length;
+  let dirty = rawCount !== cleanedCount;
+  if (!dirty) {
+    for (const [tid, entry] of Object.entries(cleaned)) {
+      const orig = rawThreads[tid];
+      if (!orig || !Array.isArray(orig.sends) || orig.sends.length !== entry.sends.length) {
+        dirty = true;
+        break;
+      }
+    }
+  }
+  return {
+    map: { v: 1, user: obj.user as string | null, threads: cleaned },
+    dirty,
+  };
+}
+
+function writeStoredPendingMap(user: string | null, threads: Record<string, StoredPendingThread>, now: number): void {
+  const storage = getSessionStorage();
+  if (!storage) return;
+  const trimmed = trimThreadsForStorage(threads, now);
+  const entries = Object.entries(trimmed).sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+  if (entries.length === 0) {
+    removeStoredPendingMap();
+    return;
+  }
+  // Evict oldest threads on quota errors; never throw.
+  const remaining = [...entries];
+  while (remaining.length > 0) {
+    const payload: StoredPendingMap = { v: 1, user, threads: Object.fromEntries(remaining) };
+    try {
+      storage.setItem(PENDING_SENDS_STORAGE_KEY, JSON.stringify(payload));
+      return;
+    } catch {
+      if (remaining.length > 1) {
+        remaining.pop();
+      } else {
+        const [tid, entry] = remaining[0];
+        if (entry.sends.length > 1) {
+          remaining[0] = [tid, { sends: entry.sends.slice(1), updatedAt: entry.updatedAt }];
+        } else {
+          break;
+        }
+      }
+    }
+  }
+}
+
+function syncPendingMemoryLru(threadId: string, entry: StoredPendingThread): void {
+  pendingSendsMap.delete(threadId);
+  pendingSendsMap.set(threadId, entry);
+  while (pendingSendsMap.size > PENDING_SENDS_MAX_THREADS) {
+    const oldest = pendingSendsMap.keys().next().value;
+    if (oldest === undefined) break;
+    pendingSendsMap.delete(oldest);
+  }
+}
+
+/** Read unexpired pending sends for a thread from memory or tab-scoped sessionStorage. */
+export function getCachedPendingSends(threadId: string, now = Date.now()): PendingSend[] {
+  const user = userOfScope(activeUserKey);
+  const mem = pendingSendsMap.get(threadId);
+  if (mem) {
+    const kept = prunePendingList(mem.sends, mem.updatedAt, now);
+    if (kept.length !== mem.sends.length) {
+      setCachedPendingSends(threadId, kept, now);
+    }
+    return [...kept];
+  }
+  const stored = readStoredPendingMap(now);
+  if (!stored) return [];
+  if (stored.map.user !== user) return [];
+  if (stored.dirty) {
+    writeStoredPendingMap(user, stored.map.threads, now);
+  }
+  const entry = stored.map.threads[threadId];
+  if (!entry || entry.sends.length === 0) return [];
+  syncPendingMemoryLru(threadId, entry);
+  const cached = cache.get(threadId);
+  if (cached) cached.pendingSends = [...entry.sends];
+  return [...entry.sends];
+}
+
+/** Persist pending sends for a thread in memory and tab-scoped sessionStorage. */
+export function setCachedPendingSends(
+  threadId: string,
+  sends: ReadonlyArray<PendingSend>,
+  now = Date.now(),
+): PendingSend[] {
+  const user = userOfScope(activeUserKey);
+  const kept = prunePendingList(sends, now, now);
+  const cached = cache.get(threadId);
+  if (kept.length === 0) {
+    pendingSendsMap.delete(threadId);
+    if (cached) cached.pendingSends = [];
+    const stored = readStoredPendingMap(now);
+    if (stored && stored.map.user === user && (threadId in stored.map.threads || stored.dirty)) {
+      const nextThreads = { ...stored.map.threads };
+      delete nextThreads[threadId];
+      writeStoredPendingMap(user, nextThreads, now);
+    }
+    return [];
+  }
+  const entry: StoredPendingThread = { sends: kept, updatedAt: now };
+  syncPendingMemoryLru(threadId, entry);
+  if (cached) cached.pendingSends = [...kept];
+  const stored = readStoredPendingMap(now);
+  const baseThreads = stored && stored.map.user === user ? { ...stored.map.threads } : {};
+  baseThreads[threadId] = entry;
+  writeStoredPendingMap(user, baseThreads, now);
+  return [...kept];
+}
+
+/** Remove any persisted pending sends for a thread from memory and sessionStorage. */
+export function clearCachedPendingSends(threadId: string): void {
+  setCachedPendingSends(threadId, []);
+}
 
 function bumpThreadGen(threadId: string): void {
   threadGen.set(threadId, (threadGen.get(threadId) ?? 0) + 1);
@@ -112,6 +372,9 @@ export function setCachedSession<P = unknown>(
   if (expectedGen !== undefined && expectedGen !== generation) return null;
   if (expectedThreadGen !== undefined && expectedThreadGen !== currentThreadGen(threadId)) return null;
   const prev = cache.get(threadId);
+  const pendingSends = patch.pendingSends !== undefined
+    ? setCachedPendingSends(threadId, patch.pendingSends)
+    : (prev?.pendingSends ?? getCachedPendingSends(threadId));
   const next: SessionCacheEntry = {
     session: prev?.session ?? null,
     pane: prev?.pane ?? null,
@@ -122,6 +385,7 @@ export function setCachedSession<P = unknown>(
     fetchedAt: prev?.fetchedAt ?? 0,
     infoFetchedAt: prev?.infoFetchedAt ?? 0,
     ...patch,
+    pendingSends,
   };
   touchLru(threadId, next);
   return next as SessionCacheEntry<P>;
@@ -129,6 +393,7 @@ export function setCachedSession<P = unknown>(
 
 export function forgetSession(threadId: string): void {
   cache.delete(threadId);
+  clearCachedPendingSends(threadId);
   bumpThreadGen(threadId);
   inflightInfo.delete(threadId);
   for (const key of inflightTranscript.keys()) {
@@ -138,17 +403,38 @@ export function forgetSession(threadId: string): void {
 
 export function clearSessionCache(): void {
   generation += 1;
+  activeUserKey = null;
   cache.clear();
+  pendingSendsMap.clear();
   threadGen.clear();
   inflightInfo.clear();
   inflightTranscript.clear();
+  removeStoredPendingMap();
 }
 
 /** Evict cached sessions whenever the signed-in user or access scope changes. */
 export function setSessionCacheUser(scopeKey: string | null): void {
   if (activeUserKey === scopeKey) return;
+  const prevUser = userOfScope(activeUserKey);
+  const nextUser = userOfScope(scopeKey);
   activeUserKey = scopeKey;
-  clearSessionCache();
+  generation += 1;
+  cache.clear();
+  threadGen.clear();
+  inflightInfo.clear();
+  inflightTranscript.clear();
+  // Drop stored pending sends on logout or user switch; keep the same user's
+  // tab-scoped pending sends across initial reload/feature hydration.
+  if (nextUser === null || (prevUser !== null && prevUser !== nextUser)) {
+    pendingSendsMap.clear();
+    removeStoredPendingMap();
+  } else if (prevUser !== nextUser) {
+    pendingSendsMap.clear();
+    const stored = readStoredPendingMap(Date.now());
+    if (stored && stored.map.user !== nextUser) {
+      removeStoredPendingMap();
+    }
+  }
 }
 
 /**
@@ -166,13 +452,21 @@ export function applyTranscriptToCache(
 ): SessionCacheEntry | null {
   if (expectedGen !== undefined && expectedGen !== generation) return null;
   const prev = cache.get(threadId);
+  const existingPending = getCachedPendingSends(threadId, now);
   if (!usedAfter || data.reset) {
+    let nextPending = existingPending;
+    if (existingPending.length > 0) {
+      nextPending = data.reset
+        ? rebaseOnReset(existingPending, prev?.items ?? [], data.items, data.reset_reason)
+        : filterWaitingPendingSends(existingPending, data.items);
+    }
     return setCachedSession(threadId, {
       items: data.items,
       beforeCursor: data.before_cursor ?? null,
       liveCursor: data.live_cursor ?? prev?.liveCursor ?? null,
       noTranscript: false,
       fetchedAt: now,
+      ...(existingPending.length > 0 ? { pendingSends: nextPending } : {}),
     }, expectedGen);
   }
   // Evicted or mismatched base: never store a partial delta as full history.
@@ -189,11 +483,13 @@ export function applyTranscriptToCache(
     }
     items = next;
   }
+  const nextPending = existingPending.length > 0 ? filterWaitingPendingSends(existingPending, items) : existingPending;
   return setCachedSession(threadId, {
     items,
     liveCursor: data.live_cursor ?? prev.liveCursor,
     noTranscript: false,
     fetchedAt: now,
+    ...(existingPending.length > 0 ? { pendingSends: nextPending } : {}),
   }, expectedGen);
 }
 
@@ -220,6 +516,9 @@ export function fetchSessionInfo(threadId: string): Promise<FetchSessionInfoResu
       const d = (await r.json()) as { session?: CachedSessionInfo | null; pane?: unknown };
       if (generation !== genAtStart || currentThreadGen(threadId) !== tGenAtStart) {
         return { status: r.status, denied: false, stale: true };
+      }
+      if (d.session?.closed_at) {
+        clearCachedPendingSends(threadId);
       }
       setCachedSession(threadId, {
         ...(d.session ? { session: d.session } : {}),
