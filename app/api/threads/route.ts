@@ -8,6 +8,7 @@ import { nonAdminMayUseWorkspace } from "@/lib/sessions/guard";
 import { linkWorker, workerLinkRefusal } from "@/lib/orchestrator/store";
 import { orchestratorEnabled } from "@/lib/orchestrator/enabled";
 import { isFeatureEnabled } from "@/lib/features";
+import { isSessionsStartKey, sessionsStartRefusedField } from "@/lib/api-scopes";
 
 export async function GET(request: Request) {
   const session = await getApiSession(request);
@@ -23,6 +24,11 @@ export async function POST(request: Request) {
   const session = await getApiSession(request, { scope: "sessions:start" });
   if (!session) return Response.json({ error: "Not authenticated" }, { status: 401 });
   const body = await request.json();
+  const startKey = isSessionsStartKey(session.scopes);
+  if (startKey) {
+    const refused = sessionsStartRefusedField(body, ["orchestratorThreadId", "roleLabel", "agentId"]);
+    if (refused) return Response.json({ error: `A sessions:start key can't send ${refused}`, code: "field_not_allowed" }, { status: 400 });
+  }
 
   if (body.id !== undefined && body.id !== null && !isValidThreadId(body.id)) {
     return Response.json({ error: "Thread id may only use letters, digits, _ and - (up to 64)" }, { status: 400 });
@@ -32,8 +38,9 @@ export async function POST(request: Request) {
     const existing = getThread(body.id);
     if (existing) {
       // Only the owner's retry gets the row back; anyone else learns nothing about another chat.
+      // A start key only needs the id to retry; it can't read chats.
       return existing.user_id === session.userId
-        ? Response.json(existing, { status: 409 })
+        ? Response.json(startKey ? { id: existing.id } : existing, { status: 409 })
         : Response.json({ error: "Conflict" }, { status: 409 });
     }
   }

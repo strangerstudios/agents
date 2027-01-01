@@ -1,5 +1,5 @@
-import { requireOwnedSessionThreadCaller, sessionErrorResponse } from "@/lib/sessions/guard";
-import { promptSession } from "@/lib/sessions/service";
+import { requireOwnedSessionThreadCaller, sessionErrorResponse, startKeyShellRefusal } from "@/lib/sessions/guard";
+import { getSession, promptSession } from "@/lib/sessions/service";
 import { getThread, updateThread } from "@/lib/db";
 import { publishInboxChange } from "@/lib/inbox-events";
 import { sessionTitleChange } from "@/lib/session-titles";
@@ -13,6 +13,8 @@ export async function POST(request: Request, ctx: { params: Promise<{ threadId: 
   const owned = await requireOwnedSessionThreadCaller(request, ctx.params, { scope: "sessions:start" });
   if (owned instanceof Response) return owned;
   const { threadId, caller } = owned;
+  const shellRefused = startKeyShellRefusal(caller, getSession(threadId)?.harness);
+  if (shellRefused) return shellRefused;
   let body: { text?: unknown; clientId?: unknown; attachmentIds?: unknown };
   try { body = await request.json(); } catch { return Response.json({ error: "Invalid JSON" }, { status: 400 }); }
   if (typeof body.text !== "string") return Response.json({ error: "text is required" }, { status: 400 });

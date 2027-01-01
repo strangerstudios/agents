@@ -577,13 +577,14 @@ test("sessions:start: only admins mint it, and a scoped key can't mint keys", as
   db.prepare("DELETE FROM api_keys WHERE name = 'phone'").run();
 });
 
-test("sessions:start: creates chats, lists workspaces and the catalog, starts and prompts sessions; nothing else", async () => {
-  insertApiKey({ id: "ks1", userId: 1, name: "t", keyHash: hashApiKey("fg_start1"), keyPrefix: "fg_start", scopes: ["sessions:start"] });
-  const scoped = (url: string, init: { method?: string; body?: unknown } = {}) => new Request(`http://x${url}`, {
-    method: init.method ?? "GET",
-    headers: { authorization: "Bearer fg_start1", "content-type": "application/json" },
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
-  });
+insertApiKey({ id: "ks1", userId: 1, name: "t", keyHash: hashApiKey("fg_start1"), keyPrefix: "fg_start", scopes: ["sessions:start"] });
+const scoped = (url: string, init: { method?: string; body?: unknown } = {}) => new Request(`http://x${url}`, {
+  method: init.method ?? "GET",
+  headers: { authorization: "Bearer fg_start1", "content-type": "application/json" },
+  body: init.body === undefined ? undefined : JSON.stringify(init.body),
+});
+
+test("sessions:start: creates chats, lists workspaces and the catalog, starts and prompts agent sessions; no other routes", async () => {
   const created = await threadsRoute.POST(scoped("/api/threads", { method: "POST", body: { title: "From the phone", workspaceId: "ws-a" } }));
   assert.equal(created.status, 201);
   const t = (await created.json() as { id: string; workspace_id: string; user_id: number });
@@ -592,14 +593,14 @@ test("sessions:start: creates chats, lists workspaces and the catalog, starts an
   const listed = await listRoute.GET(scoped("/api/sessions/workspaces"));
   assert.equal(listed.status, 200);
   assert.ok((await listed.json() as { workspaces: Array<{ id: string }> }).workspaces.some((w) => w.id === "ws-a"));
-  const started = await startRoute.POST(scoped("/api/sessions", { method: "POST", body: { threadId: t.id, harness: "shell", workspaceId: "ws-a" } }));
+  const started = await startRoute.POST(scoped("/api/sessions", { method: "POST", body: { threadId: t.id, harness: "claude", workspaceId: "ws-a" } }));
   assert.equal(started.status, 201, await started.clone().text());
   db.prepare("UPDATE agent_sessions SET pending_prompt = NULL WHERE thread_id = ?").run(t.id);
-  assert.equal((await promptRoute.POST(scoped(`/api/sessions/${t.id}/prompt`, { method: "POST", body: { text: "ls" } }), params({ threadId: t.id }))).status, 200);
+  assert.equal((await promptRoute.POST(scoped(`/api/sessions/${t.id}/prompt`, { method: "POST", body: { text: "Summarize the README" } }), params({ threadId: t.id }))).status, 200);
 
   // Another user's chat stays 404, as for any caller.
   const theirs = createThread({ userId: 8, title: "t", workspaceId: "ws-b" }).id;
-  assert.equal((await startRoute.POST(scoped("/api/sessions", { method: "POST", body: { threadId: theirs, harness: "shell", workspaceId: "ws-b" } }))).status, 404);
+  assert.equal((await startRoute.POST(scoped("/api/sessions", { method: "POST", body: { threadId: theirs, harness: "claude", workspaceId: "ws-b" } }))).status, 404);
   assert.equal((await promptRoute.POST(scoped(`/api/sessions/${theirs}/prompt`, { method: "POST", body: { text: "hi" } }), params({ threadId: theirs }))).status, 404);
 
   // Every other route treats the key as unauthenticated, even on its own chat.
@@ -626,6 +627,50 @@ test("sessions:start: creates chats, lists workspaces and the catalog, starts an
     assert.equal(apiKeyScopeAllows(["sessions:start"], { scope: other }), false, other);
   }
   assert.equal(apiKeyScopeAllows(["sessions:start"], { scope: "sessions:start", requireScope: true }), true);
+});
+
+test("sessions:start: no shell harness, the chat's own workspace only, no worker fields, a bare 409 retry", async () => {
+  const mkChat = async (workspaceId: string | null) => {
+    const res = await threadsRoute.POST(scoped("/api/threads", { method: "POST", body: { title: "t", ...(workspaceId ? { workspaceId } : {}) } }));
+    assert.equal(res.status, 201);
+    return (await res.json() as { id: string }).id;
+  };
+  const startAs = (body: Record<string, unknown>) => startRoute.POST(scoped("/api/sessions", { method: "POST", body }));
+  const code = async (res: Response) => [res.status, (await res.json() as { code?: string }).code];
+
+  const t = await mkChat("ws-a");
+  assert.deepEqual(await code(await startAs({ threadId: t, harness: "shell", workspaceId: "ws-a" })), [403, "shell_not_allowed"]);
+  assert.deepEqual(await code(await startAs({ threadId: t, harness: "claude", workspaceId: "ws-b" })), [400, "workspace_mismatch"]);
+  assert.deepEqual(await code(await startAs({ threadId: await mkChat(null), harness: "claude" })), [400, "workspace_required"]);
+  for (const [field, value] of [["orchestratorThreadId", "o-1"], ["taskId", "task-1"], ["roleLabel", "r"], ["agentId", "acme"], ["expectedMinutes", 5]] as const) {
+    assert.deepEqual(await code(await startAs({ threadId: t, harness: "claude", [field]: value })), [400, "field_not_allowed"], field);
+  }
+  for (const [field, value] of [["orchestratorThreadId", "o-1"], ["roleLabel", "r"], ["agentId", "acme"]] as const) {
+    const res = await threadsRoute.POST(scoped("/api/threads", { method: "POST", body: { title: "t", workspaceId: "ws-a", [field]: value } }));
+    assert.deepEqual(await code(res), [400, "field_not_allowed"], field);
+  }
+  assert.equal((db.prepare("SELECT COUNT(*) n FROM agent_sessions WHERE thread_id = ?").get(t) as { n: number }).n, 0, "nothing started");
+  // Omitting workspaceId uses the chat's own; that start goes through.
+  assert.equal((await startAs({ threadId: t, harness: "claude" })).status, 201);
+
+  // The idempotent retry hands back the id only; an unscoped key still gets the row.
+  const retry = await threadsRoute.POST(scoped("/api/threads", { method: "POST", body: { id: t, title: "t" } }));
+  assert.equal(retry.status, 409);
+  assert.deepEqual(await retry.json(), { id: t });
+  assert.equal((await (await threadsRoute.POST(req(1, "/api/threads", { method: "POST", body: { id: t, title: "t" } }))).json()).user_id, 1);
+
+  // A shell the same admin started elsewhere can't be typed into with the key; an unscoped key still can.
+  const sh = createThread({ userId: 1, title: "t", workspaceId: "ws-a" }).id;
+  assert.equal((await startRoute.POST(req(1, "/api/sessions", { method: "POST", body: { threadId: sh, harness: "shell", workspaceId: "ws-a" } }))).status, 201);
+  db.prepare("UPDATE agent_sessions SET pending_prompt = NULL WHERE thread_id = ?").run(sh);
+  assert.deepEqual(await code(await promptRoute.POST(scoped(`/api/sessions/${sh}/prompt`, { method: "POST", body: { text: "ls" } }), params({ threadId: sh }))), [403, "shell_not_allowed"]);
+  assert.equal((await promptRoute.POST(req(1, `/api/sessions/${sh}/prompt`, { method: "POST", body: { text: "ls" } }), params({ threadId: sh }))).status, 200);
+});
+
+test("isShellLikeHarness: kind null, shell, or ssh; agents aren't", () => {
+  const catalog = [{ id: "claude", kind: "claude" }, { id: "shell", kind: null }, { id: "bash", kind: "shell" }, { id: "remote", kind: "ssh" }];
+  assert.deepEqual(["claude", "shell", "bash", "remote", "nope"].map((h) => guard.isShellLikeHarness(h, catalog)), [false, true, true, true, false]);
+  assert.equal(guard.isShellLikeHarness("shell", []), true, "an uncatalogued 'shell' still counts");
 });
 
 // ── terminal ─────────────────────────────────────────────────────

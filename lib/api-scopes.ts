@@ -16,6 +16,21 @@ export type ScopeRequirement = {
 
 export const KNOWN_SCOPES = ["jobs", "jobs:worker", "sessions:adopt", "sessions:start", "inbox:read", "inbox:write", "feeds:reading-list", "artifacts:publish", "browser:extension", "browser:agent"] as const;
 const ENFORCED_SCOPES = new Set<string>(KNOWN_SCOPES);
+/** The narrow start-and-prompt scope for a companion app's server (see docs/sessions.md). */
+export const SESSIONS_START_SCOPE = "sessions:start";
+/** Body fields a `sessions:start` key may not send: managed-worker links, ledger tasks, and agent picks. */
+export const SESSIONS_START_REFUSED_FIELDS = ["orchestratorThreadId", "taskId", "roleLabel", "agentId", "expectedMinutes"] as const;
+
+/** Whether an API key carries `sessions:start`; such a caller gets the narrower start rules. */
+export function isSessionsStartKey(scopes: string[] | undefined): boolean {
+  return !!scopes?.includes(SESSIONS_START_SCOPE);
+}
+
+/** The first refused field present in a `sessions:start` request body, if any. */
+export function sessionsStartRefusedField(body: Record<string, unknown>, fields: readonly string[] = SESSIONS_START_REFUSED_FIELDS): string | null {
+  return fields.find((f) => body[f] !== undefined && body[f] !== null) ?? null;
+}
+
 /** Scopes only an admin may put on a new key. */
 export const ADMIN_ONLY_SCOPES: readonly string[] = ["jobs:worker", "sessions:adopt", "sessions:start"];
 

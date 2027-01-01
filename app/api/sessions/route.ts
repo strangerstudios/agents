@@ -3,7 +3,8 @@ import { getThread, updateThread } from "@/lib/db";
 import { continuedThreadId } from "@/lib/orchestrator/rollover";
 import { sessionTitleChange } from "@/lib/session-titles";
 import { runSmartTitlesPass } from "@/lib/smart-titles-pass";
-import { callerPicksRun, requireSessionsUser, sessionErrorResponse, workspaceAccessError } from "@/lib/sessions/guard";
+import { callerPicksRun, requireSessionsUser, sessionErrorResponse, startKeyShellRefusal, workspaceAccessError } from "@/lib/sessions/guard";
+import { sessionsStartRefusedField } from "@/lib/api-scopes";
 import { readSessionsConfig, sessionSkipPermissions } from "@/lib/sessions/workspace-config";
 import { setInboxMark } from "@/lib/inbox";
 import { startSession } from "@/lib/sessions/service";
@@ -30,6 +31,13 @@ export async function POST(request: Request) {
   if (!isValidThreadId(threadId)) return Response.json({ error: "Invalid thread id" }, { status: 400 });
   const thread = getThread(threadId);
   if (!thread || thread.user_id !== guard.userId) return Response.json({ error: "Not found" }, { status: 404 });
+  if (guard.startKey) {
+    const refused = sessionsStartRefusedField(body);
+    if (refused) return Response.json({ error: `A sessions:start key can't send ${refused}`, code: "field_not_allowed" }, { status: 400 });
+    // The chat's own workspace only: a start key can't move a chat or start one that has none.
+    if (!thread.workspace_id) return Response.json({ error: "Create the chat in a workspace first", code: "workspace_required" }, { status: 400 });
+    if (str("workspaceId") && str("workspaceId") !== thread.workspace_id) return Response.json({ error: "That chat belongs to another workspace", code: "workspace_mismatch" }, { status: 400 });
+  }
   const workspaceId = str("workspaceId") ?? thread.workspace_id ?? null;
   const workspace = workspaceId ? getWorkspace(workspaceId) : null;
   if (!guard.isAdmin) {
@@ -66,6 +74,8 @@ export async function POST(request: Request) {
   // under the member's own real orchestrator keeps its pinned run (see callerPicksRun).
   const pickOk = callerPicksRun(threadId, orchestratorThreadId, guard);
   const runHarness = pickOk || !workspace ? harness : readSessionsConfig(workspace).default;
+  const shellRefused = startKeyShellRefusal(guard, harness, runHarness);
+  if (shellRefused) return shellRefused;
   let newLink = false;
   if (orchestratorThreadId && !isWorkerOf(orchestratorThreadId, threadId)) {
     // A worker that can't be linked would start unmanaged (as an orchestrator, in an orchestrator workspace): refuse it.
