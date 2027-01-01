@@ -460,3 +460,30 @@ test("dropPromptEcho catches bare and prefixed Domain terms ASR prompt echoes wh
   );
   assert.equal(live.junkVerdict("Flint, check the staging deploy.", -0.1, { vocabTerms: vocab }).code, "ok");
 });
+
+test("junkVerdict allows lone 'hush' over speech and LiveResponseQueue.dropQueuedSpeech drops non-tool queued speech", () => {
+  assert.equal(live.junkVerdict("hush", -0.1, { assistantSpeaking: true }).code, "ok");
+  assert.equal(live.junkReason("hush", -0.1, { assistantSpeaking: true }), "");
+
+  const sent: Array<Record<string, unknown>> = [];
+  const queue = new live.LiveResponseQueue((ev) => {
+    sent.push(ev);
+    return true;
+  }, { watchdogMs: 0 });
+
+  queue.enqueue({ kind: "user_turn", events: [{ type: "response.create", id: "active" }] });
+  queue.onResponseCreated();
+  queue.enqueue({ kind: "progress_aside", events: [{ type: "response.create", id: "aside" }] });
+  queue.enqueue({ kind: "background_update", events: [{ type: "response.create", id: "bg" }] });
+  queue.enqueue({ kind: "tool_output", events: [{ type: "response.create", id: "tool" }] });
+  assert.equal(queue.pendingCount, 3);
+
+  queue.dropQueuedSpeech();
+  assert.equal(queue.pendingCount, 1);
+
+  queue.onResponseDone();
+  assert.deepEqual(
+    sent.map((e) => e.id),
+    ["active", "tool"],
+  );
+});

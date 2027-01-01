@@ -31,7 +31,7 @@ const SHORT_OK = new Set(["no", "ok", "hi", "yo", "go"]);
 // Over assistant speech, a lone word only counts if it means "stop and listen".
 const BASE_INTERRUPT_WORDS = new Set([
   "stop", "wait", "hold", "hang", "no", "nope", "hey", "pause", "quiet",
-  "shush", "enough", "sorry", "actually", "cancel", "nevermind",
+  "hush", "shush", "enough", "sorry", "actually", "cancel", "nevermind",
 ]);
 
 // Common hallucinated vocabulary/prompt echoes emitted by transcribers on silence/noise.
@@ -724,6 +724,15 @@ export class LiveResponseQueue {
   dropProgressAsides(): void {
     for (let i = this.queue.length - 1; i >= 0; i--) {
       if (this.queue[i].kind === "progress_aside") {
+        this.queue.splice(i, 1);
+      }
+    }
+  }
+
+  /** Drop queued spoken outputs (asides, background updates, user turns) on an explicit speech stop while preserving tool outputs. */
+  dropQueuedSpeech(): void {
+    for (let i = this.queue.length - 1; i >= 0; i--) {
+      if (this.queue[i].kind !== "tool_output") {
         this.queue.splice(i, 1);
       }
     }

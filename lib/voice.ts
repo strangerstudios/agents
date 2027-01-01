@@ -1030,6 +1030,12 @@ export function matchVoiceOutputCommand(
 export const AMBIENT_FOLLOW_UP_WINDOW_MS = 20_000;
 /** Max trailing silence before committing a clip in Ambient wake watch while speaking, so stop/wake interrupts promptly. */
 export const AMBIENT_SPEAKING_WATCH_MAX_SILENCE_MS = 650;
+/** Shorter voiced-duration threshold while speaking so crisp one-word "stop" clips aren't discarded as clicks. */
+export const AMBIENT_SPEAKING_WATCH_MIN_SPEECH_MS = 120;
+/** Cap active capture while speaking so continuous TTS bleed or game audio still commits stop/wake clips promptly. */
+export const AMBIENT_SPEAKING_WATCH_MAX_TURN_MS = 4_000;
+/** Tighter pre-roll while speaking so opening syllables survive without pulling 1.5s of prior TTS into the clip. */
+export const AMBIENT_SPEAKING_WATCH_PRE_ROLL_MS = 500;
 
 const AMBIENT_STOPWORD_NAMES = new Set([
   "the", "and", "for", "are", "but", "not", "you", "all", "can", "her", "was", "one",
@@ -1190,19 +1196,166 @@ export function hasWakePhraseInTexts(texts: readonly string[], wakePhrase?: stri
 
 const AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE = /^[\s.,!?;:'"“”‘’()[\]-]+|[\s.,!?;:'"“”‘’()[\]-]+$/g;
 const AMBIENT_SPEECH_STOP_RE =
-  /^(?:(?:hey|ok|okay|please|no)(?:[\s,!?:;]+))?(?:stop(?:[\s,!?:;]+stop){1,2}|stop(?:\s+(?:talking|reading|speaking|it))?|be\s+quiet|quiet|shut\s+up|hush|cancel\s+speech)(?:[\s,!?:;]+please)?$/i;
+  /^(?:(?:hey|ok|okay|alright|all\s+right|please|no|wait|hold\s+on|yo)(?:[\s,!?:;]+))?(?:stop(?:[\s,!?:;]+stop){1,2}|stop(?:\s+(?:talking|reading(?:\s+that)?|speaking|it))?|you\s+can\s+stop(?:\s+(?:talking|reading|speaking|now))?|(?:that['’]?s|thats)\s+enough|be\s+quiet|quiet|shut\s+up|hush|shush|cancel\s+speech)(?:[\s,!?:;]+please)?$/i;
+
+const BLEED_STOP_BLOCKED_PREV_WORDS = new Set([
+  "don't", "dont", "didn't", "didnt", "can't", "cant", "won't", "wont",
+  "wouldn't", "couldn't", "shouldn't", "never", "not", "to", "a", "an", "the",
+  "my", "your", "his", "her", "our", "their", "will", "would", "should", "could",
+  "did", "do", "does",
+]);
+
+function stripTrailingWakeVocative(clean: string, wakePhrase?: string | null): string | null {
+  const words = normalizeCustomWakeWords(wakePhrase ?? undefined);
+  if (!words) return null;
+  let pattern: string;
+  if (words.length === 1) {
+    const canonical = words[0].toLowerCase();
+    const candidates = [
+      canonical,
+      ...(WAKE_WORD_ALIASES[canonical] ?? []),
+      ...(GREETING_WAKE_WORD_ALIASES[canonical] ?? []),
+    ]
+      .sort((a, b) => b.length - a.length)
+      .map(escapeWakeRegex);
+    pattern = `(?:hey\\s+)?(?:${candidates.join("|")})`;
+  } else {
+    pattern = words.map((w) => escapeWakeRegex(w.toLowerCase())).join("[\\s,!?:;]+");
+  }
+  const re = new RegExp(`(?:[\\s,!?:;]+)${pattern}(?:[\\s,!?:;]+please)?$`, "i");
+  const m = re.exec(clean);
+  if (!m) return null;
+  const head = clean.slice(0, m.index).replace(AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE, "").trim();
+  return head || null;
+}
 
 /**
  * True when an utterance is a short, unambiguous speech-stop command ("stop", "stop talking",
- * "be quiet", "okay stop", etc.). Anchored at both ends so longer background sentences never match.
+ * "be quiet", "okay stop", "stop, Flint", etc.). Anchored at both ends so longer background
+ * sentences never match.
  */
-export function matchAmbientSpeechStop(text: string): boolean {
+export function matchAmbientSpeechStop(text: string, opts?: { wakePhrase?: string | null }): boolean {
   const clean = String(text || "")
     .replace(AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!clean) return false;
-  return AMBIENT_SPEECH_STOP_RE.test(clean);
+  if (AMBIENT_SPEECH_STOP_RE.test(clean)) return true;
+  if (opts?.wakePhrase) {
+    const withoutVocative = stripTrailingWakeVocative(clean, opts.wakePhrase);
+    if (withoutVocative && AMBIENT_SPEECH_STOP_RE.test(withoutVocative)) return true;
+    const wake = matchWakeWord(clean, opts.wakePhrase);
+    if (wake.matched && !wake.bareWake) {
+      const stripped = wake.strippedText
+        .replace(AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (stripped && AMBIENT_SPEECH_STOP_RE.test(stripped)) return true;
+    }
+  }
+  return false;
+}
+
+const STOP_FILLER_TOKENS = new Set([
+  "hey", "ok", "okay", "alright", "all", "right", "please", "no", "wait", "hold", "on", "yo",
+  "you", "can", "it", "that", "that's", "thats", "be", "now",
+]);
+
+function isStopPhraseAbsentFromTts(
+  stopPart: string,
+  spokenTokens: ReadonlySet<string>,
+  spokenJoined: ReadonlyArray<string>,
+): boolean {
+  const tokens = ttsEchoTokens(stopPart);
+  if (tokens.length === 0) return false;
+  if (tokens.length === 1) {
+    return !spokenTokens.has(tokens[0]);
+  }
+  const phrase = tokens.join(" ");
+  for (const joined of spokenJoined) {
+    if (
+      joined === phrase ||
+      joined.startsWith(`${phrase} `) ||
+      joined.endsWith(` ${phrase}`) ||
+      joined.includes(` ${phrase} `)
+    ) {
+      return false;
+    }
+  }
+  const coreTokens = tokens.filter((t) => !STOP_FILLER_TOKENS.has(t));
+  if (coreTokens.length === 0) return false;
+  return coreTokens.some((t) => !spokenTokens.has(t));
+}
+
+function isLikelyBleedFragment(bleedPart: string, spokenTokens: ReadonlySet<string>): boolean {
+  const tokens = ttsEchoTokens(bleedPart);
+  if (tokens.length === 0) return false;
+  let matched = 0;
+  let hasContentMatch = false;
+  for (const tok of tokens) {
+    if (spokenTokens.has(tok)) {
+      matched += 1;
+      if (tok.length >= 3 && !TTS_ECHO_STOPWORDS.has(tok) && !BLEED_STOP_BLOCKED_PREV_WORDS.has(tok)) {
+        hasContentMatch = true;
+      }
+    }
+  }
+  if (!hasContentMatch) return false;
+  if (tokens.length <= 2) return matched === tokens.length;
+  return matched / tokens.length >= 0.75;
+}
+
+/**
+ * True when an utterance is a clean speech-stop command OR a speech-stop command preceded/followed
+ * by TTS echo bleed from `recentTtsTexts` (while rejecting TTS self-echoes that already contain
+ * the stop phrase and rejecting unaddressed room chatter).
+ */
+export function matchAmbientSpeechStopWithTtsBleed(
+  text: string,
+  recentTtsTexts: readonly string[],
+  opts?: { wakePhrase?: string | null },
+): boolean {
+  if (matchAmbientSpeechStop(text, opts)) return true;
+  if (recentTtsTexts.length === 0) return false;
+
+  const trimmed = String(text || "").trim();
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length < 2) return false;
+
+  const spokenJoined = recentTtsTexts.map((t) => ttsEchoTokens(t).join(" ")).filter(Boolean);
+  const spokenTokens = new Set(recentTtsTexts.flatMap((t) => ttsEchoTokens(t)));
+  if (spokenTokens.size === 0) return false;
+
+  const maxStopWords = Math.min(6, words.length - 1);
+
+  // Check trailing stop command after TTS bleed (e.g., "all three modules. Stop." or "three modules, stop talking").
+  for (let k = maxStopWords; k >= 1; k--) {
+    const bleedPart = words.slice(0, words.length - k).join(" ");
+    const stopPart = words.slice(words.length - k).join(" ");
+    if (!matchAmbientSpeechStop(stopPart, opts)) continue;
+    const hasSentenceBreak = /[.!?]["')\]]*$/.test(bleedPart);
+    if (!hasSentenceBreak) {
+      const bleedTokens = ttsEchoTokens(bleedPart);
+      const prevToken = bleedTokens[bleedTokens.length - 1] ?? "";
+      if (BLEED_STOP_BLOCKED_PREV_WORDS.has(prevToken)) continue;
+    }
+    if (!isStopPhraseAbsentFromTts(stopPart, spokenTokens, spokenJoined)) continue;
+    if (isLikelyBleedFragment(bleedPart, spokenTokens)) return true;
+  }
+
+  // Check leading stop command followed by TTS bleed (e.g., "Stop. The tests are green across all modules.").
+  for (let k = maxStopWords; k >= 1; k--) {
+    const stopPart = words.slice(0, k).join(" ");
+    const bleedPart = words.slice(k).join(" ");
+    if (!matchAmbientSpeechStop(stopPart, opts)) continue;
+    const hasClauseBreak = /[.!?,;:—–-]["')\]]*$/.test(stopPart);
+    const bleedTokens = ttsEchoTokens(bleedPart);
+    if (!hasClauseBreak && bleedTokens.length < 2) continue;
+    if (!isStopPhraseAbsentFromTts(stopPart, spokenTokens, spokenJoined)) continue;
+    if (isLikelyBleedFragment(bleedPart, spokenTokens)) return true;
+  }
+
+  return false;
 }
 
 const WAKE_SENTENCE_BOUNDARY = `(?:^|[.!?]+["')\\]]*\\s+)["'(\\[\\s]*`;

@@ -29,6 +29,9 @@ import type { ConnectRealtimeWebRtcOptions, RealtimeWebRtcClient } from "@/lib/w
 import {
   AMBIENT_FOLLOW_UP_WINDOW_MS,
   AMBIENT_SPEAKING_WATCH_MAX_SILENCE_MS,
+  AMBIENT_SPEAKING_WATCH_MAX_TURN_MS,
+  AMBIENT_SPEAKING_WATCH_MIN_SPEECH_MS,
+  AMBIENT_SPEAKING_WATCH_PRE_ROLL_MS,
   buildDraftText,
   clampVoiceOutputVolume,
   clampVoiceSpeechRate,
@@ -50,6 +53,7 @@ import {
   isGestureHoldActive,
   isPlainChatTailAssistant,
   matchAmbientSpeechStop,
+  matchAmbientSpeechStopWithTtsBleed,
   matchVoiceOutputCommand,
   matchWakeWord,
   normalizeScreenShareFps,
@@ -546,6 +550,8 @@ export function useVoiceMode({
   const committingDraftRef = useRef(false);
   const commitTokenRef = useRef(0);
   const speechCandidateRef = useRef(false);
+  // True when the current non-ambient listening utterance was armed directly from a speaking barge-in.
+  const bargeInArmedSpeechStopRef = useRef(false);
 
   // Chunked-on-pause verbatim draft accumulation refs
   const draftGenRef = useRef(0);
@@ -883,6 +889,7 @@ export function useVoiceMode({
     onHeardSpeechChange: setHeardSpeechState,
     isAmbientFollowUpActive,
     onAmbientWake: () => openAmbientFollowUpWindow(),
+    onAmbientSpeechStopped: clearAmbientFollowUpWindow,
     onAmbientUserReplyFinished: () => openAmbientFollowUpWindow(),
     onAmbientIdleSleep: handleAmbientLiveIdleSleep,
     inputAnalyserRef,
@@ -1024,6 +1031,7 @@ export function useVoiceMode({
     ambientTurnLatchedRef.current = false;
     ambientBareWakeInTurnRef.current = false;
     ambientDroppedInTurnRef.current = false;
+    bargeInArmedSpeechStopRef.current = false;
     setAmbientTurnLatched(false);
     streamingAdapterRef.current?.resetTurn({ clearBuffer: false });
     draftStateRef.current = createVoiceDraftState();
@@ -2112,12 +2120,19 @@ export function useVoiceMode({
       return;
     }
     const shouldSuppress = isWorkspaceSessionRef.current && (isChatActiveRef.current || isTurnPendingRef.current);
+    const wasSpeakingOrQueued =
+      stateRef.current === "speaking" ||
+      (stateRef.current === "thinking" &&
+        !isChatActiveRef.current &&
+        !isTurnPendingRef.current &&
+        !submitInFlightRef.current &&
+        !committingDraftRef.current);
     clearSpeechQueue();
     if (shouldSuppress) {
       suppressAutoWakeUntilIdleRef.current = true;
       prevIsChatActiveRef.current = isChatActiveRef.current;
     }
-    if (stateRef.current === "speaking") {
+    if (wasSpeakingOrQueued) {
       if (blockedRef.current?.dialogUp) {
         setVoiceState("blocked");
         setCaption(formatBlockedCaption(blockedRef.current));
@@ -2904,6 +2919,8 @@ export function useVoiceMode({
     const gen = draftGenRef.current;
     // Mid-turn wake steers keep the running turn's state; they never fall back to listening or keep a draft.
     const midTurn = Boolean(opts?.midTurn);
+    const wasPostBargeInTurn = !midTurn && bargeInArmedSpeechStopRef.current;
+    bargeInArmedSpeechStopRef.current = false;
     const dropMidTurnSteer = (toast: string) => {
       dictateSpeechStoppedPerfRef.current = null;
       resetDraft();
@@ -3004,6 +3021,41 @@ export function useVoiceMode({
         setVoiceState("blocked");
         setCaption(formatBlockedCaption(blockedRef.current));
         return;
+      }
+
+      // If this listening turn was armed directly by a speaking barge-in and the user only spoke a
+      // speech-stop command ("stop", "stop talking", "Flint, stop"), stay quiet instead of submitting it to chat.
+      if (wasPostBargeInTurn) {
+        const wakePhrase = getActiveAmbientWakePhrase();
+        const wakeMatch = wakePhrase ? matchWakeWord(text, wakePhrase) : null;
+        const echoSince = Date.now() - ttsEchoWindowMsRef.current;
+        const recentTts = recentTtsRef.current
+          .filter((e) => e.endedAt === null || e.endedAt >= echoSince)
+          .map((e) => e.text);
+        const isPostBargeStop =
+          matchAmbientSpeechStopWithTtsBleed(text, recentTts, { wakePhrase }) ||
+          Boolean(
+            wakeMatch?.matched &&
+              !wakeMatch.bareWake &&
+              matchAmbientSpeechStop(wakeMatch.strippedText, { wakePhrase }),
+          );
+        if (isPostBargeStop) {
+          dictateSpeechStoppedPerfRef.current = null;
+          resetDraft();
+          showVoiceToast("Stopped reading");
+          debugBus.emit({
+            kind: "verdict",
+            code: "speech_stopped",
+            label: "Speech stopped",
+            text,
+          });
+          if (commitTokenRef.current === commitToken) {
+            committingDraftRef.current = false;
+          }
+          setCaption("");
+          beginListeningRef.current({ preRollMs: DEFAULT_PRE_ROLL_MS });
+          return;
+        }
       }
 
       // M2: Deterministic pre-submit verbal voice-output command interceptor ("speak slower", "be more concise", etc.).
@@ -3110,6 +3162,7 @@ export function useVoiceMode({
     armForReply,
     clearSpeechQueue,
     debugBus,
+    getActiveAmbientWakePhrase,
     isAmbientDictateActive,
     isAmbientFollowUpActive,
     playEarcon,
@@ -3415,9 +3468,21 @@ export function useVoiceMode({
       return;
     }
 
-    let localVadState = createVadState(Date.now());
-    speechCandidateRef.current = false;
-    setHeardSpeechState(false);
+    const now = Date.now();
+    let localVadState = createVadState(now);
+    if (opts.armUtteranceImmediately) {
+      localVadState = {
+        ...localVadState,
+        speechStartedAt: now,
+        lastSpeechAt: now,
+        speechDetected: true,
+      };
+      speechCandidateRef.current = true;
+      setHeardSpeechState(true);
+    } else {
+      speechCandidateRef.current = false;
+      setHeardSpeechState(false);
+    }
 
     const analyser = inputAnalyserRef.current;
     if (analyser) {
@@ -4296,6 +4361,7 @@ export function useVoiceMode({
     prevIsChatActiveRef.current = isChatActiveRef.current;
     setError(null);
     setCaption("");
+    bargeInArmedSpeechStopRef.current = prevState === "speaking" && Boolean(opts?.armUtteranceImmediately);
     beginListening({
       preRollMs: opts?.preRollMs ?? DEFAULT_PRE_ROLL_MS,
       armUtteranceImmediately: Boolean(opts?.armUtteranceImmediately),
@@ -4528,15 +4594,28 @@ export function useVoiceMode({
     const recentTts = recentTtsRef.current
       .filter((e) => e.endedAt === null || e.endedAt >= echoSince)
       .map((e) => e.text);
+    const isSpeakingContext =
+      startedWhileSpeaking ||
+      stateRef.current === "speaking" ||
+      ttsPlayingRef.current ||
+      thinkingAckPlayingRef.current ||
+      ttsQueueRef.current.length > 0;
     const wake = matchWakeWord(text, wakePhrase);
-    // Do not let TTS bleed discard a clip that contains a wake phrase absent from the spoken TTS.
+    const isSpeechStop =
+      isSpeakingContext &&
+      (matchAmbientSpeechStopWithTtsBleed(text, recentTts, { wakePhrase }) ||
+        Boolean(
+          wake.matched &&
+            !wake.bareWake &&
+            matchAmbientSpeechStop(wake.strippedText, { wakePhrase }),
+        ));
+    // Do not let TTS bleed discard a clip containing an explicit wake or a speech-stop command absent from TTS.
     const explicitUserWake = wake.matched && !hasWakePhraseInTexts(recentTts, wakePhrase);
-    if (!explicitUserWake && isLikelyTtsEcho(text, recentTts)) {
+    if (!explicitUserWake && !isSpeechStop && isLikelyTtsEcho(text, recentTts)) {
       debugBus.emit({ kind: "verdict", code: "tts_echo", label: "Own speech echo ignored", text, turnId, redactable: true, counters: { droppedTurns: 1 } });
       return null;
     }
 
-    const isSpeakingContext = startedWhileSpeaking || stateRef.current === "speaking";
     const stopSpeakingNow = (rawText: string) => {
       clearAmbientFollowUpWindow();
       cancelSpeech();
@@ -4550,6 +4629,11 @@ export function useVoiceMode({
         turnId,
       });
     };
+
+    if (isSpeechStop) {
+      stopSpeakingNow(text);
+      return null;
+    }
 
     // Re-check follow-up eligibility AFTER prevVerdict so a clip spoken right after a bare-wake
     // clip ("Hey Flint, [pause] check the build") sees the window Clip 1 just opened, while a window
@@ -4566,24 +4650,12 @@ export function useVoiceMode({
     if (acceptAsFollowUp) {
       steerText = text.trim();
       if (!steerText) return null;
-      if (isSpeakingContext && matchAmbientSpeechStop(steerText)) {
-        stopSpeakingNow(text);
-        return null;
-      }
       clearAmbientFollowUpWindow();
     } else {
       if (!wake.matched) {
-        if (isSpeakingContext && matchAmbientSpeechStop(text)) {
-          stopSpeakingNow(text);
-          return null;
-        }
         if (text.trim()) {
           debugBus.emit({ kind: "verdict", code: "no_wake_word", label: "No wake word", text, turnId, redactable: true, counters: { droppedTurns: 1 } });
         }
-        return null;
-      }
-      if (!wake.bareWake && isSpeakingContext && matchAmbientSpeechStop(wake.strippedText)) {
-        stopSpeakingNow(text);
         return null;
       }
       debugBus.emit({
@@ -4684,12 +4756,24 @@ export function useVoiceMode({
       (stateRef.current === "thinking" || stateRef.current === "speaking");
     // A permission dialog or question card is up; steers can't land, so don't capture or transcribe.
     const blockedNow = () => Boolean(blockedRef.current?.dialogUp);
+    const isSpeechActiveNow = () =>
+      stateRef.current === "speaking" ||
+      ttsPlayingRef.current ||
+      thinkingAckPlayingRef.current ||
+      ttsQueueRef.current.length > 0;
     const analyser = inputAnalyserRef.current;
     const buf = analyser ? new Uint8Array(analyser.fftSize) : null;
     const vadConfig = () => {
       const cfg = resolveVadConfig(prefsRef.current, { chunkPauseMs: null });
-      if (stateRef.current === "speaking" && cfg.silenceCommitMs !== null) {
-        return { ...cfg, silenceCommitMs: Math.min(cfg.silenceCommitMs, AMBIENT_SPEAKING_WATCH_MAX_SILENCE_MS) };
+      if (isSpeechActiveNow()) {
+        return {
+          ...cfg,
+          minSpeechMs: Math.min(cfg.minSpeechMs, AMBIENT_SPEAKING_WATCH_MIN_SPEECH_MS),
+          ...(cfg.silenceCommitMs !== null
+            ? { silenceCommitMs: Math.min(cfg.silenceCommitMs, AMBIENT_SPEAKING_WATCH_MAX_SILENCE_MS) }
+            : {}),
+          maxTurnMs: Math.min(cfg.maxTurnMs, AMBIENT_SPEAKING_WATCH_MAX_TURN_MS),
+        };
       }
       return cfg;
     };
@@ -4722,9 +4806,15 @@ export function useVoiceMode({
           startedWhileSpeaking = false;
         }
         if (res.next.speechStartedAt !== null && !capture.isCapturing) {
-          capture.beginUtterance({ preRollMs: DEFAULT_PRE_ROLL_MS });
+          const speakingNow = isSpeechActiveNow();
+          capture.beginUtterance({
+            preRollMs: speakingNow ? AMBIENT_SPEAKING_WATCH_PRE_ROLL_MS : DEFAULT_PRE_ROLL_MS,
+          });
           speechStartedAt = res.next.speechStartedAt;
-          startedWhileSpeaking = stateRef.current === "speaking";
+          startedWhileSpeaking = speakingNow;
+        }
+        if (capture.isCapturing && isSpeechActiveNow()) {
+          startedWhileSpeaking = true;
         }
         if (res.shouldCommit) {
           const clip = capture.takeSegment({
@@ -4734,7 +4824,7 @@ export function useVoiceMode({
             keepCapturing: false,
           });
           const startedAt = speechStartedAt ?? now;
-          const wasSpeaking = startedWhileSpeaking || stateRef.current === "speaking";
+          const wasSpeaking = startedWhileSpeaking || isSpeechActiveNow();
           vadState = createVadState(now);
           speechStartedAt = null;
           startedWhileSpeaking = false;
@@ -4762,7 +4852,7 @@ export function useVoiceMode({
             ...(mimeType ? { mimeType } : {}),
             audioBitsPerSecond: AUDIO_BITS_PER_SECOND,
           });
-          const handle = { rec, keep: false, wasSpeaking: stateRef.current === "speaking" };
+          const handle = { rec, keep: false, wasSpeaking: isSpeechActiveNow() };
           const recChunks: Blob[] = [];
           rec.ondataavailable = (e) => {
             if (e.data.size > 0) recChunks.push(e.data);
@@ -4786,7 +4876,7 @@ export function useVoiceMode({
         current = null;
         if (!handle) return;
         handle.keep = keep;
-        if (keep && stateRef.current === "speaking") handle.wasSpeaking = true;
+        if (keep && isSpeechActiveNow()) handle.wasSpeaking = true;
         if (handle.rec.state !== "inactive") {
           try { handle.rec.stop(); } catch { /* already stopped */ }
         }
@@ -4804,6 +4894,9 @@ export function useVoiceMode({
         vadState = res.next;
         if (res.next.speechStartedAt !== null && !current) {
           if (!startRecorder(res.next.speechStartedAt)) return;
+        }
+        if (current && isSpeechActiveNow()) {
+          current.wasSpeaking = true;
         }
         if (res.next.speechStartedAt === null && !res.next.speechDetected && current) {
           stopRecorderLocal(false);

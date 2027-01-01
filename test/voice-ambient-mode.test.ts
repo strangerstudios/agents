@@ -3286,3 +3286,544 @@ test("Ambient Dictate speaking interrupt regressions: split wake+pause preserves
     resetClock();
   }
 });
+
+// ─── Stop-word interruption reliability: vocatives, TTS bleed, crisp 180ms stop, 4s continuous-noise cap, queued TTS abort, Live stop, and non-ambient barge-in stop ───
+
+test("matchAmbientSpeechStop and matchAmbientSpeechStopWithTtsBleed handle vocatives, natural phrases, and TTS bleed without self-echo or chatter false triggers", () => {
+  // Trailing & leading wake vocatives and expanded unambiguous stop commands
+  for (const phrase of [
+    "Stop, Flint",
+    "Stop talking, Flint!",
+    "Shut up, Flynn",
+    "Be quiet, Flint, please",
+    "Stop, please, Flint",
+    "Hey Flint, stop",
+    "Flint stop reading that",
+    "Okay Flint, you can stop",
+    "wait, stop",
+    "hold on, stop!",
+    "alright, stop",
+    "all right, stop talking",
+    "stop reading that",
+    "you can stop",
+    "you can stop reading",
+    "that's enough",
+    "shush",
+  ]) {
+    assert.equal(
+      voice.matchAmbientSpeechStop(phrase, { wakePhrase: "Flint" }),
+      true,
+      `expected stop match for: ${phrase}`,
+    );
+  }
+  assert.equal(voice.matchAmbientSpeechStop("Stop, Hey Buddy", { wakePhrase: "Hey Buddy" }), true);
+  assert.equal(voice.matchAmbientSpeechStop("Hey Flint", { wakePhrase: "Flint" }), false);
+  assert.equal(voice.matchAmbientSpeechStop("stop pulling, Flint", { wakePhrase: "Flint" }), false);
+  assert.equal(voice.matchAmbientSpeechStop("don't stop, Flint", { wakePhrase: "Flint" }), false);
+
+  // TTS bleed + user stop (trailing and leading) must match when the stop word is absent from TTS
+  const tts = ["The tests passed across all three modules in staging."];
+  for (const bleedStop of [
+    "The tests passed across all three modules. Stop.",
+    "across all three modules, stop talking",
+    "all three modules, stop, Flint",
+    "tests passed across all three modules hey Flint stop",
+    "Stop. The tests passed across all three modules.",
+    "Stop, the tests passed across all three modules",
+  ]) {
+    assert.equal(
+      voice.matchAmbientSpeechStopWithTtsBleed(bleedStop, tts, { wakePhrase: "Flint" }),
+      true,
+      `expected bleed stop match for: ${bleedStop}`,
+    );
+  }
+
+  // Self-echo protection: TTS containing "stop" / "stop talking" must NOT self-interrupt
+  assert.equal(
+    voice.matchAmbientSpeechStopWithTtsBleed("Click the stop", ["Click the stop button."], { wakePhrase: "Flint" }),
+    false,
+  );
+  assert.equal(
+    voice.matchAmbientSpeechStopWithTtsBleed("Click the stop button", ["Click the stop button."], { wakePhrase: "Flint" }),
+    false,
+  );
+  assert.equal(
+    voice.matchAmbientSpeechStopWithTtsBleed("will stop talking", ["I will stop talking soon."], { wakePhrase: "Flint" }),
+    false,
+  );
+
+  // WoW / room chatter protection: non-TTS prefixes and negations must NOT match
+  assert.equal(
+    voice.matchAmbientSpeechStopWithTtsBleed("don't stop", ["Don't worry about the build."], { wakePhrase: "Flint" }),
+    false,
+  );
+  assert.equal(
+    voice.matchAmbientSpeechStopWithTtsBleed("pull the boss left, stop", tts, { wakePhrase: "Flint" }),
+    false,
+  );
+  assert.equal(
+    voice.matchAmbientSpeechStopWithTtsBleed("wait for me", tts, { wakePhrase: "Flint" }),
+    false,
+  );
+});
+
+test("Ambient Dictate stop-word hardening: crisp 180ms stop, 4s continuous-noise cap, TTS bleed stop, trailing vocative, and queued TTS fetch abort", async (t) => {
+  const resetClock = enableVoiceClock(t);
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "dictate",
+    ambientMode: true,
+    cadence: "thoughtful",
+    earcons: true,
+    responseStyle: "direct",
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+  autoFinishPlayback = false;
+  activePlaybacks = [];
+
+  const submitted: string[] = [];
+  const transcribeQueue: string[] = [];
+  let holdSpeakFetch: ReturnType<typeof deferred<Response>> | null = null;
+  let speakFetchAborted = false;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/transcribe")) {
+      return Response.json({ text: transcribeQueue.shift() ?? "" });
+    }
+    if (url.endsWith("/api/voice/speak")) {
+      if (holdSpeakFetch) {
+        const pending = holdSpeakFetch;
+        holdSpeakFetch = null;
+        init?.signal?.addEventListener("abort", () => {
+          speakFetchAborted = true;
+        });
+        return await new Promise<Response>((resolve, reject) => {
+          if (init?.signal?.aborted) {
+            speakFetchAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+            return;
+          }
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          }, { once: true });
+          void pending.promise.then(resolve, reject);
+        });
+      }
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  const render = async (opts: { isChatActive?: boolean; assistantMessages?: VoiceAssistantMessage[] } = {}) => {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        isWorkspaceSession: true,
+        isChatActive: opts.isChatActive ?? false,
+        assistantMessages: opts.assistantMessages ?? [],
+        ambientFollowUpMs: 2_000,
+        ttsEchoWindowMs: 4_000,
+        onSubmitMessage: (text: string) => { submitted.push(text); },
+        onVoice: (v: ComposerVoice) => { latestVoice = v; },
+      }));
+    });
+  };
+
+  const startSpeaking = async (promptText: string, id: string, replyText: string, existing: VoiceAssistantMessage[]) => {
+    transcribeQueue.push(promptText);
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    await render({ isChatActive: true, assistantMessages: existing });
+    await render({ isChatActive: false, assistantMessages: [...existing, { id, text: replyText }] });
+    await flushTicks(8);
+    existing.push({ id, text: replyText });
+    assert.equal(latestVoice.state, "speaking");
+    return activePlaybacks.at(-1)!;
+  };
+
+  try {
+    const msgs: VoiceAssistantMessage[] = [];
+    await render({ isChatActive: false, assistantMessages: msgs });
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+
+    // 1. Crisp 180ms one-word "stop" (< 260ms default minSpeechMs, >= 120ms speaking cap) commits and stops TTS!
+    const pbCrisp = await startSpeaking("Hey Flint, read the build log", "c1", "All three staging services restarted cleanly.", msgs);
+    transcribeQueue.push("stop");
+    fakeMicByteValue = 215;
+    await advanceClock(t, act, 180);
+    fakeMicByteValue = 128;
+    await advanceClock(t, act, 750);
+    await flushTicks(6);
+    assert.equal(pbCrisp.stopped, true, "crisp 180ms 'stop' while speaking must commit and stop TTS");
+    assert.equal(latestVoice.state, "listening");
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // 2. Continuous loud audio (speaker bleed / game noise, NO 650ms quiet gap) still commits at the 4s speaking maxTurnMs cap!
+    const pbContinuous = await startSpeaking("Hey Flint, summarize the raid", "c2", "Boss pulled smoothly across every phase of the encounter.", msgs);
+    transcribeQueue.push("Boss pulled smoothly across every phase. Stop.");
+    fakeMicByteValue = 210;
+    await advanceClock(t, act, 4_200);
+    fakeMicByteValue = 128;
+    await flushTicks(6);
+    assert.equal(pbContinuous.stopped, true, "continuous noise + TTS bleed 'stop' must commit at 4s cap and stop TTS");
+    assert.equal(latestVoice.state, "listening");
+
+    // 3. Trailing vocative ("Stop, Flint") while speaking stops TTS cleanly without submitting to chat!
+    const pbVocative = await startSpeaking("Hey Flint, read the diff", "c3", "Updated the worker heartbeat interval across two modules.", msgs);
+    const submittedBeforeVocative = submitted.length;
+    transcribeQueue.push("Stop, Flint");
+    fakeMicByteValue = 215;
+    await advanceClock(t, act, 240);
+    fakeMicByteValue = 128;
+    await advanceClock(t, act, 750);
+    await flushTicks(6);
+    assert.equal(pbVocative.stopped, true, "'Stop, Flint' while speaking must cancel TTS");
+    assert.equal(submitted.length, submittedBeforeVocative, "'Stop, Flint' must not submit to chat");
+    assert.equal(latestVoice.state, "listening");
+
+    // 4. Saying "stop" while /api/voice/speak is still fetching (queued TTS, state === "thinking", !isChatActive)
+    // aborts the fetch and returns cleanly to listening instead of getting stuck in "thinking"!
+    const speakDeferred = deferred<Response>();
+    holdSpeakFetch = speakDeferred;
+    speakFetchAborted = false;
+    const playbacksBeforeQueuedStop = activePlaybacks.length;
+    transcribeQueue.push("Hey Flint, read the changelog");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    await render({ isChatActive: true, assistantMessages: msgs });
+    await render({ isChatActive: false, assistantMessages: [...msgs, { id: "c4", text: "Changelog item one and two." }] });
+    await flushTicks(4);
+    msgs.push({ id: "c4", text: "Changelog item one and two." });
+    assert.equal(latestVoice.state, "thinking", "still fetching TTS before first audio plays");
+
+    transcribeQueue.push("stop");
+    fakeMicByteValue = 215;
+    await advanceClock(t, act, 180);
+    fakeMicByteValue = 128;
+    await advanceClock(t, act, 750);
+    await flushTicks(6);
+    assert.equal(speakFetchAborted, true, "'stop' during TTS fetch must abort the in-flight speak request");
+    assert.equal(activePlaybacks.length, playbacksBeforeQueuedStop, "aborted TTS must never play");
+    assert.equal(latestVoice.state, "listening", "canceling queued TTS when idle must return to listening (never stick in thinking)");
+  } finally {
+    holdSpeakFetch = null;
+    autoFinishPlayback = true;
+    fakeMicByteValue = 128;
+    win.localStorage.clear();
+    await act(async () => { latestVoice?.stop(); root.unmount(); });
+    container.remove();
+    resetClock();
+  }
+});
+
+test("Live Voice stop-word interruption: bare/addressed stop silences playback without response.create, clears ambient follow-up, ignores unaddressed chatter, and keeps non-speaking stop", async (t) => {
+  const resetClock = enableVoiceClock(t);
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "live",
+    ambientMode: true,
+    cadence: "normal",
+    earcons: true,
+  }));
+  fakeMicTrack.enabled = true;
+
+  let activeClient!: {
+    sent: Array<Record<string, unknown>>;
+    emitEvent: (ev: Record<string, unknown>) => void;
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
+      return Response.json({ sdp: "v=0\r\n", callId: "rtc_stop_live", model: "gpt-realtime-2.1-mini", voice: "marin" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "DELETE") {
+      return Response.json({ ok: true });
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  }) as typeof fetch;
+
+  const liveConnectWebRtc: Parameters<typeof useVoiceMode>[0]["liveConnectWebRtc"] = async (opts) => {
+    const ans = await opts.sdpExchange("v=0\r\n", new AbortController().signal);
+    const sent: Array<Record<string, unknown>> = [];
+    activeClient = { sent, emitEvent: (ev) => opts.onEvent?.(ev) };
+    return {
+      send: (ev) => { sent.push(ev); return true; },
+      setTrack: async () => {},
+      close: () => {},
+      getState: () => "connected",
+      callId: ans.callId ?? null,
+      maxDurationMs: 900_000,
+    };
+  };
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  const renderLive = async (assistantMessages: VoiceAssistantMessage[] = []) => {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        threadId: "t_live_stop",
+        agentName: "Flint",
+        assistantMessages,
+        ambientFollowUpMs: 2_000,
+        liveConnectWebRtc,
+        onVoice: (v: ComposerVoice) => { latestVoice = v; },
+      }));
+    });
+  };
+
+  try {
+    await renderLive([]);
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    await act(async () => { latestVoice.wakeAmbient(); });
+    await flushTicks(6);
+    assert.equal(latestVoice.liveConnected, true);
+    assert.equal(latestVoice.ambientStandby, false);
+
+    // 1. Ambient Live while speaking: bare "stop" cancels playback, deletes the stop item,
+    // drops queued background updates, clears follow-up (returns to standby), and NEVER sends response.create!
+    activeClient.sent.length = 0;
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.created", response: { id: "r_speak_1" } });
+      activeClient.emitEvent({ type: "response.output_item.added", item: { type: "message", id: "item_sp_1" } });
+      activeClient.emitEvent({ type: "output_audio_buffer.started", item_id: "item_sp_1" });
+    });
+    // Queue a background update behind the active speech so we verify it is dropped too.
+    await renderLive([{ id: "bg_queued", text: "Queued update that should stay silent after stop." }]);
+    await flushTicks(2);
+
+    await act(async () => {
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "u_stop_1" });
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "u_stop_1",
+        transcript: "stop",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    assert.equal(activeClient.sent.some((e) => e.type === "response.cancel"), true, "Live 'stop' must cancel response");
+    assert.equal(activeClient.sent.some((e) => e.type === "output_audio_buffer.clear"), true, "Live 'stop' must clear output buffer");
+    assert.equal(
+      activeClient.sent.some((e) => e.type === "conversation.item.delete" && e.item_id === "u_stop_1"),
+      true,
+      "Live 'stop' must delete the stop item from Realtime history",
+    );
+    assert.equal(
+      activeClient.sent.some((e) => e.type === "response.create"),
+      false,
+      "Live 'stop' must NEVER trigger response.create",
+    );
+    assert.equal(latestVoice.state, "listening");
+    assert.equal(latestVoice.ambientStandby, true, "Ambient Live 'stop' must clear follow-up and return to standby");
+    assert.equal(latestVoice.voiceToast, "Stopped reading");
+    // Completing the cancelled response must NOT flush the dropped background update!
+    activeClient.sent.length = 0;
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.done", response: { id: "r_speak_1" } });
+    });
+    assert.equal(activeClient.sent.some((e) => e.type === "response.create"), false, "queued background update must stay dropped after stop");
+
+    // 2. Ambient Live while speaking (standby / follow-up expired):
+    // unaddressed WoW chatter is ignored, while "Stop, Flint" stops cleanly without response.create!
+    activeClient.sent.length = 0;
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.created", response: { id: "r_speak_2" } });
+      activeClient.emitEvent({ type: "response.output_item.added", item: { type: "message", id: "item_sp_2" } });
+      activeClient.emitEvent({ type: "output_audio_buffer.started", item_id: "item_sp_2" });
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "u_chatter" });
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "u_chatter",
+        transcript: "pull the boss left",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    assert.equal(activeClient.sent.some((e) => e.type === "response.cancel"), false, "unaddressed WoW chatter must not interrupt Ambient Live");
+    assert.equal(activeClient.sent.some((e) => e.type === "conversation.item.delete" && e.item_id === "u_chatter"), true);
+
+    activeClient.sent.length = 0;
+    await act(async () => {
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "u_stop_2" });
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "u_stop_2",
+        transcript: "Stop, Flint",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    assert.equal(activeClient.sent.some((e) => e.type === "response.cancel"), true, "'Stop, Flint' must cancel Live playback");
+    assert.equal(activeClient.sent.some((e) => e.type === "response.create"), false, "'Stop, Flint' must not send response.create");
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.done", response: { id: "r_speak_2" } });
+    });
+
+    // 3. Non-Ambient Live: "stop talking" while speaking silences without response.create,
+    // and "stop" while NOT speaking still sends response.create normally!
+    await act(async () => { latestVoice.updatePrefs({ ambientMode: false }); });
+    await flushTicks(4);
+    activeClient.sent.length = 0;
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.created", response: { id: "r_nonamb" } });
+      activeClient.emitEvent({ type: "response.output_item.added", item: { type: "message", id: "item_na" } });
+      activeClient.emitEvent({ type: "output_audio_buffer.started", item_id: "item_na" });
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "u_na_stop" });
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "u_na_stop",
+        transcript: "stop talking",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    assert.equal(activeClient.sent.some((e) => e.type === "response.cancel"), true);
+    assert.equal(activeClient.sent.some((e) => e.type === "response.create"), false, "non-ambient Live 'stop talking' while speaking must stay quiet");
+    await act(async () => {
+      activeClient.emitEvent({ type: "response.done", response: { id: "r_nonamb" } });
+    });
+
+    // Non-speaking "stop" in non-ambient Live STILL dispatches normally (e.g. to call stop_work)
+    activeClient.sent.length = 0;
+    await act(async () => {
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "u_idle_stop" });
+      activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "u_idle_stop",
+        transcript: "stop",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    assert.equal(activeClient.sent.some((e) => e.type === "response.create"), true, "non-speaking 'stop' in non-ambient Live must still reach model");
+  } finally {
+    win.localStorage.clear();
+    await act(async () => { latestVoice?.stop(); root.unmount(); });
+    container.remove();
+    resetClock();
+  }
+});
+
+test("Non-Ambient Dictate post-barge-in stop command stays quiet instead of submitting 'stop' to chat, while real follow-ups and idle 'stop' still submit", async (t) => {
+  const resetClock = enableVoiceClock(t);
+  win.localStorage.clear();
+  win.localStorage.setItem("fg:voice:prefs:v1", JSON.stringify({
+    mode: "dictate",
+    ambientMode: false,
+    voiceBargeIn: true,
+    cadence: "quick",
+    earcons: true,
+    responseStyle: "direct",
+  }));
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+  autoFinishPlayback = false;
+  activePlaybacks = [];
+
+  const submitted: string[] = [];
+  const transcribeQueue: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith("/api/transcribe")) {
+      return Response.json({ text: transcribeQueue.shift() ?? "" });
+    }
+    if (url.endsWith("/api/voice/speak")) {
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  const render = async (opts: { isChatActive?: boolean; assistantMessages?: VoiceAssistantMessage[] } = {}) => {
+    await act(async () => {
+      root.render(React.createElement(AmbientHarness, {
+        agentName: "Flint",
+        isWorkspaceSession: true,
+        isChatActive: opts.isChatActive ?? false,
+        assistantMessages: opts.assistantMessages ?? [],
+        onSubmitMessage: (text: string) => { submitted.push(text); },
+        onVoice: (v: ComposerVoice) => { latestVoice = v; },
+      }));
+    });
+  };
+
+  try {
+    const msgs: VoiceAssistantMessage[] = [];
+    await render({ isChatActive: false, assistantMessages: msgs });
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+
+    // 1. Trigger speaking, then loudness barge-in saying "stop talking" -> cuts TTS and MUST NOT submit "stop talking" to chat!
+    transcribeQueue.push("summarize the PR");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    await render({ isChatActive: true, assistantMessages: msgs });
+    await render({ isChatActive: false, assistantMessages: [{ id: "na1", text: "Here is a very long pull request summary." }] });
+    await flushTicks(8);
+    msgs.push({ id: "na1", text: "Here is a very long pull request summary." });
+    assert.equal(latestVoice.state, "speaking");
+    const pb1 = activePlaybacks.at(-1)!;
+
+    // Wait past 250ms barge-in grace window, then sustain loud voice >= 350ms to fire loudness barge-in
+    await advanceClock(t, act, 300);
+    transcribeQueue.push("stop talking");
+    fakeMicByteValue = 230;
+    await advanceClock(t, act, 420);
+    assert.equal(pb1.stopped, true, "loudness barge-in must cut TTS");
+    assert.equal(latestVoice.state, "listening");
+    // Now go silent past quick cadence (1400ms) so the post-barge-in clip commits
+    fakeMicByteValue = 128;
+    await advanceClock(t, act, 1_600);
+    await flushTicks(8);
+    assert.deepEqual(submitted, ["summarize the PR"], "post-barge-in 'stop talking' must NOT submit to chat");
+    assert.equal(latestVoice.voiceToast, "Stopped reading");
+    assert.equal(latestVoice.state, "listening");
+
+    // 2. Idle (NOT after barge-in): saying "stop" STILL submits normally!
+    transcribeQueue.push("stop");
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.deepEqual(submitted, ["summarize the PR", "stop"], "idle 'stop' in non-ambient Dictate must still submit");
+
+    // 3. Barge-in with a real follow-up command STILL submits that command!
+    await render({ isChatActive: true, assistantMessages: msgs });
+    await render({ isChatActive: false, assistantMessages: [...msgs, { id: "na2", text: "Another long explanation of the deploy." }] });
+    await flushTicks(8);
+    msgs.push({ id: "na2", text: "Another long explanation of the deploy." });
+    assert.equal(latestVoice.state, "speaking");
+    await advanceClock(t, act, 300);
+    transcribeQueue.push("actually check staging instead");
+    fakeMicByteValue = 230;
+    await advanceClock(t, act, 420);
+    fakeMicByteValue = 128;
+    await advanceClock(t, act, 1_600);
+    await flushTicks(8);
+    assert.equal(submitted.at(-1), "actually check staging instead");
+  } finally {
+    autoFinishPlayback = true;
+    fakeMicByteValue = 128;
+    win.localStorage.clear();
+    await act(async () => { latestVoice?.stop(); root.unmount(); });
+    container.remove();
+    resetClock();
+  }
+});

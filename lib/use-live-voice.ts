@@ -78,6 +78,7 @@ import {
   clampVoiceSpeechRate,
   formatVoiceOutputSummary,
   isGestureHoldActive,
+  matchAmbientSpeechStop,
   matchWakeWord,
   normalizeScreenShareFps,
   normalizeVoiceLiveEngine,
@@ -164,6 +165,7 @@ export type UseLiveVoiceOptions = {
   onHeardSpeechChange: (heard: boolean) => void;
   isAmbientFollowUpActive?: () => boolean;
   onAmbientWake?: () => void;
+  onAmbientSpeechStopped?: () => void;
   onAmbientUserReplyFinished?: () => void;
   onAmbientIdleSleep?: () => void;
   inputAnalyserRef: RefObject<AnalyserNode | null>;
@@ -1208,11 +1210,53 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           isStrictVoiceConfirmation(transcript),
         );
 
+        const activeWakePhrase = getActiveAmbientWakePhrase();
         const wake = ambientGating && ambientWakePhrase ? matchWakeWord(transcript, ambientWakePhrase) : null;
         const isResponseBusy = playbackStartedAtRef.current !== null || queue.isActive;
-        // Treat follow-up as open while Flint is actively speaking or a response is queued so "stop" over a long reply always works.
+        const isSpeakingContext = isResponseBusy || overSpeech;
+        const isPureSpeechStop =
+          isSpeakingContext &&
+          optsRef.current.voiceBargeIn !== false &&
+          matchAmbientSpeechStop(transcript, { wakePhrase: activeWakePhrase });
+
+        // Explicit speech-stop ("stop", "stop talking", "Flint, stop", "stop, Flint", etc.) while speaking
+        // halts playback immediately without sending response.create so the assistant stays silent.
+        if (isPureSpeechStop) {
+          lastSpeechStoppedPerfRef.current = null;
+          pendingTurnAfterPlaybackRef.current = false;
+          if (pending) {
+            proposalReadbackStateRef.current = "idle";
+            activeProposalResponseIdRef.current = null;
+            dispatcher.cancelPendingDecision();
+          }
+          queue.dropQueuedSpeech();
+          if (isResponseBusy) {
+            triggerBargeIn();
+          } else {
+            playVoiceEarcon(audioCtxRef.current, "stopped", { enabled: optsRef.current.earconsEnabled });
+            optsRef.current.onStateChange("listening");
+          }
+          if (itemId) {
+            client.send({ type: "conversation.item.delete", item_id: itemId });
+          }
+          if (ambientGating) {
+            optsRef.current.onAmbientSpeechStopped?.();
+          }
+          optsRef.current.onVoiceToast?.("Stopped reading");
+          optsRef.current.debugBus?.emit({
+            kind: "verdict",
+            code: "speech_stopped",
+            label: "Speech stopped",
+            text: transcript,
+            logprob: jv.avgLogprob,
+            turnId: itemId || undefined,
+            latencyMs: transcribeLatencyMs,
+          });
+          return;
+        }
+
         const inFollowUp = ambientGating
-          ? Boolean(optsRef.current.isAmbientFollowUpActive?.()) || isResponseBusy
+          ? Boolean(optsRef.current.isAmbientFollowUpActive?.())
           : false;
 
         // Ambient mode gate: check wake-word / follow-up window BEFORE shouldIgnoreTurn so bare "Hey Flint" isn't dropped.
