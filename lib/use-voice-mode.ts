@@ -133,6 +133,10 @@ export type ComposerVoice = {
   ambientSupported: boolean;
   ambientWakePhrase: string | null;
   ambientStandby: boolean;
+  /** True while Ambient standby VAD is actively capturing speech for a wake-word check. */
+  ambientCapturing?: boolean;
+  /** True while an Ambient standby speech clip is being transcribed/checked for the wake word. */
+  ambientCheckingWake?: boolean;
   /** True while Ambient Dictate is capturing and wake-checking speech during a turn (thinking / speaking). */
   ambientWakeWatch?: boolean;
   ambientFollowUpRemainingSec: number;
@@ -348,6 +352,8 @@ export function useVoiceMode({
   const [ambientFollowUpRemainingSec, setAmbientFollowUpRemainingSec] = useState(0);
   const [ambientTurnLatched, setAmbientTurnLatched] = useState(false);
   const [ambientWakeWatchActive, setAmbientWakeWatchActive] = useState(false);
+  const [ambientDictateCheckingWake, setAmbientDictateCheckingWake] = useState(false);
+  const [ambientLiveCheckingWake, setAmbientLiveCheckingWake] = useState(false);
   const [voiceToast, setVoiceToast] = useState<string | null>(null);
   const voiceToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [customPresets, setCustomPresets] = useState<ClientVoicePreset[]>(() => initialCustomPresets ?? []);
@@ -722,12 +728,14 @@ export function useVoiceMode({
   const syncDraftUi = useCallback(() => {
     const built = buildDraftText(draftStateRef.current);
     setDraftText(built);
+    const hasPending = hasPendingDraftSlots(draftStateRef.current);
     const hideStandbyPending =
       isAmbientDictateActive() &&
       !ambientTurnLatchedRef.current &&
       !isAmbientFollowUpActive() &&
       !built;
-    setTranscribingDraft(hideStandbyPending ? false : hasPendingDraftSlots(draftStateRef.current));
+    setTranscribingDraft(hideStandbyPending ? false : hasPending);
+    setAmbientDictateCheckingWake(hideStandbyPending && hasPending);
   }, [isAmbientDictateActive, isAmbientFollowUpActive]);
 
   const syncActiveEngineUi = useCallback(() => {
@@ -1036,6 +1044,7 @@ export function useVoiceMode({
     setDraftText("");
     setInterimText("");
     setTranscribingDraft(false);
+    setAmbientDictateCheckingWake(false);
   }, []);
 
   const stopRecorder = useCallback((mode: boolean | ActiveRecorderStopMode, opts?: { keepWorkletUtterance?: boolean }) => {
@@ -1167,6 +1176,7 @@ export function useVoiceMode({
       ambientLiveStandbyControllersRef.current.clear();
       ambientLivePendingPostConnectTextsRef.current = [];
       ambientLiveWakeMinSeqRef.current = 0;
+      setAmbientLiveCheckingWake(false);
     }
     stopRecorder("discard");
     workletCaptureRef.current?.setPaused(true);
@@ -1313,6 +1323,9 @@ export function useVoiceMode({
         : undefined;
     const controller = new AbortController();
     ambientLiveStandbyControllersRef.current.add(controller);
+    if (isStandbyWakeCheck) {
+      setAmbientLiveCheckingWake(true);
+    }
     const transcribeStartPerf = perfNow();
     debugBus.emit({
       kind: "standby",
@@ -1453,6 +1466,12 @@ export function useVoiceMode({
       // Ignore transient/aborted standby transcription errors without breaking standby.
     } finally {
       ambientLiveStandbyControllersRef.current.delete(controller);
+      setAmbientLiveCheckingWake(
+        ambientLiveStandbyActiveRef.current &&
+          !ambientLiveConnectingRef.current &&
+          !liveVoiceRef.current.isConnected() &&
+          ambientLiveStandbyControllersRef.current.size > 0,
+      );
     }
   }, [connectLiveFromAmbientStandby, debugBus, getActiveAmbientWakePhrase, isAmbientGatingActive, transcribeWavBlob]);
 
@@ -5028,6 +5047,10 @@ export function useVoiceMode({
     (prefs.mode === "dictate"
       ? ambientFollowUpUntil === 0 && !ambientTurnLatched && state === "listening" && !draftPaused
       : !liveVoice.connected && state !== "connecting");
+  const ambientCapturing = ambientStandby && heardSpeech;
+  const ambientCheckingWake =
+    ambientStandby &&
+    (prefs.mode === "live" ? ambientLiveCheckingWake : ambientDictateCheckingWake);
   const ambientPendingUpdatesCount =
     prefs.mode === "live" && ambientStandby && !liveVoice.connected ? liveVoice.pendingUpdatesCount : 0;
 
@@ -5126,6 +5149,8 @@ export function useVoiceMode({
     ambientSupported,
     ambientWakePhrase,
     ambientStandby,
+    ambientCapturing,
+    ambientCheckingWake,
     ambientWakeWatch: ambientWakeWatchActive,
     ambientFollowUpRemainingSec,
     ambientPendingUpdatesCount,

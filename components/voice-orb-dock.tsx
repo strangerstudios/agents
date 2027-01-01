@@ -145,138 +145,353 @@ function sampleLevel(analyser: AnalyserNode | null, buf: Uint8Array<ArrayBuffer>
   return { level: Math.min(1, rms * 5.2), buf: target };
 }
 
-/** Reactive circular talking bubble driven straight to DOM refs (no per-frame React renders). */
-function TalkingOrb({
+const speakingWaveIcon = (
+  <svg aria-hidden="true" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth={1.9} viewBox="0 0 24 24">
+    <circle cx="8.5" cy="12" fill="currentColor" r="2.2" stroke="none" />
+    <path d="M13 8.8a4.6 4.6 0 010 6.4" strokeLinecap="round" />
+    <path d="M16.2 6.1a8.3 8.3 0 010 11.8" strokeLinecap="round" />
+  </svg>
+);
+
+const thinkingRingIcon = (
+  <svg aria-hidden="true" className="h-6 w-6 fg-voice-orb-spin" fill="none" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="8.5" stroke="currentColor" strokeOpacity="0.22" strokeWidth="2.25" />
+    <path
+      d="M12 3.5a8.5 8.5 0 017.74 5"
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeWidth="2.25"
+    />
+  </svg>
+);
+
+export type VoiceOrbMode =
+  | "standby"
+  | "standby-hearing"
+  | "listening"
+  | "thinking"
+  | "speaking"
+  | "muted";
+
+export function resolveVoiceOrbMode({
   state,
   muted,
   draftPaused,
-  micLive = false,
-  inputAnalyserRef,
-  outputAnalyserRef,
+  liveSuspended = false,
+  ambientStandby = false,
+  ambientCapturing = false,
+  ambientCheckingWake = false,
 }: {
   state: VoiceState;
   muted: boolean;
   draftPaused: boolean;
-  /** Mic is being captured outside "listening" (Ambient wake watch), so thinking reflects input level. */
+  liveSuspended?: boolean;
+  ambientStandby?: boolean;
+  ambientCapturing?: boolean;
+  ambientCheckingWake?: boolean;
+}): VoiceOrbMode {
+  if (state === "blocked") return "muted";
+  if (state === "speaking") return "speaking";
+  if (state === "thinking" || state === "connecting") return "thinking";
+  if (state === "listening") {
+    if (muted || draftPaused || (liveSuspended && !ambientStandby)) return "muted";
+    if (ambientStandby) {
+      return ambientCapturing || ambientCheckingWake ? "standby-hearing" : "standby";
+    }
+    return "listening";
+  }
+  return "muted";
+}
+
+export function canWakeAmbientVoice({
+  ambientGatingActive,
+  muted,
+  ambientStandby,
+  ambientCapturing,
+  ambientCheckingWake,
+  transcribingDraft = false,
+  draftPaused = false,
+  state,
+}: {
+  ambientGatingActive: boolean;
+  muted: boolean;
+  ambientStandby: boolean;
+  ambientCapturing: boolean;
+  ambientCheckingWake: boolean;
+  transcribingDraft?: boolean;
+  draftPaused?: boolean;
+  state: VoiceState;
+}): boolean {
+  return (
+    ambientGatingActive &&
+    !muted &&
+    ambientStandby &&
+    !ambientCapturing &&
+    !ambientCheckingWake &&
+    !transcribingDraft &&
+    !draftPaused &&
+    state === "listening"
+  );
+}
+
+const LISTENING_BAR_REST_PCT = [18, 26, 34, 26, 18] as const;
+const LISTENING_BAR_WEIGHTS = [0.48, 0.8, 1.0, 0.8, 0.48] as const;
+
+/**
+ * 5-state Voice Orb driven straight to DOM refs (no per-frame React renders).
+ * Visual grammar separates Standby, Standby-Hearing, Listening (mic RMS bars),
+ * Thinking (rotating ring), Speaking (fluid output glow + sound arcs), and Muted.
+ */
+export function TalkingOrb({
+  mode,
+  muted,
+  micLive = false,
+  inputAnalyserRef,
+  outputAnalyserRef,
+}: {
+  mode: VoiceOrbMode;
+  muted: boolean;
+  /** Mic is being captured outside "listening" (Ambient wake watch), so thinking can show a subtle outer mic-ring ping. */
   micLive?: boolean;
   inputAnalyserRef: RefObject<AnalyserNode | null>;
   outputAnalyserRef: RefObject<AnalyserNode | null>;
 }) {
   const haloRef = useRef<HTMLSpanElement | null>(null);
+  const innerHaloRef = useRef<HTMLSpanElement | null>(null);
   const coreRef = useRef<HTMLSpanElement | null>(null);
   const barsRef = useRef<Array<HTMLSpanElement | null>>([]);
-  const isListeningPaused = (muted || draftPaused) && state === "listening";
 
   useEffect(() => {
+    const halo = haloRef.current;
+    const innerHalo = innerHaloRef.current;
+    const core = coreRef.current;
+    if (core) core.style.transform = "";
+    if (halo) {
+      halo.style.transform = "";
+      if (mode === "thinking") halo.style.opacity = "0";
+      else if (mode === "listening") halo.style.opacity = "0.10";
+      else if (mode === "speaking") halo.style.opacity = "0.22";
+    }
+    if (innerHalo) {
+      innerHalo.style.transform = "";
+      innerHalo.style.opacity = "0.32";
+    }
+    for (let i = 0; i < 5; i++) {
+      const bar = barsRef.current[i];
+      if (bar) bar.style.height = `${LISTENING_BAR_REST_PCT[i]}%`;
+    }
+
     const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     if (reduced) return;
+
+    // Standby and muted states have zero audio-driven motion.
+    if (mode === "standby" || mode === "muted" || mode === "standby-hearing") return;
+    if (mode === "thinking" && (!micLive || muted)) return;
 
     let raf = 0;
     let smoothed = 0;
     let buf: Uint8Array<ArrayBuffer> | null = null;
-    const baseWeights = [0.42, 0.78, 1.0, 0.78, 0.42];
 
     const tick = (now: number) => {
       raf = requestAnimationFrame(tick);
-      let rawLevel = 0;
-      if (state === "listening" && !muted && !draftPaused) {
+
+      if (mode === "listening") {
         const s = sampleLevel(inputAnalyserRef.current, buf);
-        rawLevel = s.level;
         buf = s.buf;
-      } else if (state === "speaking") {
+        smoothed = smoothed * 0.68 + s.level * 0.32;
+        if (smoothed < 0.008) smoothed = 0;
+
+        if (haloRef.current) {
+          const haloScale = 1 + smoothed * 0.24;
+          const haloOpacity = 0.1 + smoothed * 0.28;
+          haloRef.current.style.transform = `scale(${haloScale.toFixed(3)})`;
+          haloRef.current.style.opacity = haloOpacity.toFixed(3);
+        }
+
+        // Equalizer bars react strictly to mic RMS; silence stays completely still (no fake sine pulse).
+        for (let i = 0; i < 5; i++) {
+          const bar = barsRef.current[i];
+          if (!bar) continue;
+          if (smoothed < 0.015) {
+            bar.style.height = `${LISTENING_BAR_REST_PCT[i]}%`;
+            continue;
+          }
+          const contour = 0.78 + 0.22 * (Math.sin(now / 110 + i * 1.35) * 0.5 + 0.5);
+          const dynamicRise = smoothed * LISTENING_BAR_WEIGHTS[i] * contour * 66;
+          const pct = Math.max(LISTENING_BAR_REST_PCT[i], Math.min(92, Math.round(LISTENING_BAR_REST_PCT[i] + dynamicRise)));
+          bar.style.height = `${pct}%`;
+        }
+        return;
+      }
+
+      if (mode === "thinking") {
+        const s = sampleLevel(inputAnalyserRef.current, buf);
+        buf = s.buf;
+        smoothed = smoothed * 0.65 + s.level * 0.35;
+        if (haloRef.current) {
+          if (smoothed > 0.12) {
+            const pingScale = 1.04 + smoothed * 0.22;
+            const pingOpacity = Math.min(0.65, smoothed * 0.7);
+            haloRef.current.style.transform = `scale(${pingScale.toFixed(3)})`;
+            haloRef.current.style.opacity = pingOpacity.toFixed(3);
+          } else {
+            haloRef.current.style.transform = "scale(1)";
+            haloRef.current.style.opacity = "0";
+          }
+        }
+        return;
+      }
+
+      if (mode === "speaking") {
         const s = sampleLevel(outputAnalyserRef.current, buf);
-        rawLevel = s.level;
+        let rawLevel = s.level;
         buf = s.buf;
-        // Fallback gentle motion if playing through HTMLAudioElement without analyser signal.
-        if (rawLevel < 0.02) rawLevel = 0.25 + 0.15 * Math.sin(now / 140);
-      } else if (state === "thinking" || state === "connecting") {
-        rawLevel = 0.14 + 0.1 * Math.sin(now / 360);
-        if (state === "thinking" && micLive && !muted) {
-          const s = sampleLevel(inputAnalyserRef.current, buf);
-          rawLevel = Math.max(rawLevel, s.level);
-          buf = s.buf;
+        // Gentle fluid fallback when playing via HTMLAudioElement without analyser signal.
+        if (rawLevel < 0.02) rawLevel = 0.24 + 0.14 * Math.sin(now / 170);
+        smoothed = smoothed * 0.72 + rawLevel * 0.28;
+
+        if (haloRef.current) {
+          const outerScale = 1.04 + smoothed * 0.38;
+          const outerOpacity = 0.18 + smoothed * 0.34;
+          haloRef.current.style.transform = `scale(${outerScale.toFixed(3)})`;
+          haloRef.current.style.opacity = outerOpacity.toFixed(3);
         }
-      }
-
-      smoothed = smoothed * 0.7 + rawLevel * 0.3;
-
-      const halo = haloRef.current;
-      if (halo) {
-        const paused = isListeningPaused || state === "blocked";
-        const haloScale = paused ? 1 : 1 + smoothed * 0.42;
-        const haloOpacity = paused ? 0.12 : 0.18 + smoothed * 0.36;
-        halo.style.transform = `scale(${haloScale.toFixed(3)})`;
-        halo.style.opacity = haloOpacity.toFixed(3);
-      }
-
-      const core = coreRef.current;
-      if (core) {
-        const paused = isListeningPaused || state === "blocked";
-        const coreScale = paused ? 0.96 : 1 + smoothed * 0.11;
-        core.style.transform = `scale(${coreScale.toFixed(3)})`;
-      }
-
-      for (let i = 0; i < 5; i++) {
-        const bar = barsRef.current[i];
-        if (!bar) continue;
-        if (isListeningPaused || state === "blocked") {
-          bar.style.height = "20%";
-          continue;
+        if (innerHaloRef.current) {
+          const midScale = 1.02 + smoothed * 0.2;
+          const midOpacity = 0.24 + smoothed * 0.36;
+          innerHaloRef.current.style.transform = `scale(${midScale.toFixed(3)})`;
+          innerHaloRef.current.style.opacity = midOpacity.toFixed(3);
         }
-        const phase = Math.sin(now / 130 + i * 1.15) * 0.5 + 0.5;
-        const energy = (state === "thinking" && !micLive) || state === "connecting"
-          ? 0.22 + 0.24 * phase
-          : 0.22 + smoothed * (0.55 + 0.45 * phase);
-        const pct = Math.max(18, Math.min(92, Math.round(energy * baseWeights[i] * 100)));
-        bar.style.height = `${pct}%`;
+        if (coreRef.current) {
+          const coreScale = 1 + smoothed * 0.06;
+          coreRef.current.style.transform = `scale(${coreScale.toFixed(3)})`;
+        }
       }
     };
 
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [state, muted, draftPaused, micLive, isListeningPaused, inputAnalyserRef, outputAnalyserRef]);
+  }, [mode, muted, micLive, inputAnalyserRef, outputAnalyserRef]);
 
-  const isMutedListening = muted && state === "listening";
-  const isPausedOrb = isListeningPaused || state === "blocked";
+  const coreStyle =
+    mode === "listening" || mode === "speaking"
+      ? {
+          background: "var(--fg-accent)",
+          color: "var(--fg-accent-text)",
+        }
+      : mode === "standby-hearing"
+        ? {
+            background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
+            color: "var(--fg-accent)",
+            border: "1.5px solid var(--fg-accent)",
+          }
+        : mode === "thinking"
+          ? {
+              background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
+              color: "var(--fg-accent)",
+              border: "1.5px solid var(--fg-accent-subtle-border, var(--fg-panel-border))",
+            }
+          : {
+              background: "var(--fg-elevated)",
+              color: "var(--fg-text-muted)",
+              border: mode === "standby" ? "1.5px solid var(--fg-panel-border)" : "1px solid var(--fg-panel-border)",
+            };
 
   return (
     <div
       aria-hidden="true"
       className="relative flex h-12 w-12 shrink-0 items-center justify-center"
+      data-orb-mode={mode}
     >
-      {/* Outer reactive RMS halo */}
-      <span
-        ref={haloRef}
-        className={`absolute inset-0 rounded-full transition-colors ${state === "thinking" || state === "connecting" ? "fg-voice-orb-pulse" : ""}`}
-        style={{
-          background: isPausedOrb ? "var(--fg-text-dim)" : "var(--fg-accent)",
-          opacity: 0.22,
-        }}
-      />
-      {/* Inner talking bubble */}
+      {mode === "standby-hearing" && (
+        <span
+          ref={haloRef}
+          className="absolute inset-0 rounded-full border-2 fg-voice-orb-ripple"
+          data-orb-halo="standby-ripple"
+          style={{
+            borderColor: "var(--fg-accent)",
+            opacity: 0.45,
+          }}
+        />
+      )}
+      {mode === "listening" && (
+        <span
+          ref={haloRef}
+          className="absolute inset-0 rounded-full transition-colors"
+          data-orb-halo="listening-rms"
+          style={{
+            background: "var(--fg-accent)",
+            opacity: 0.1,
+          }}
+        />
+      )}
+      {mode === "thinking" && (
+        <span
+          ref={haloRef}
+          className="absolute inset-0 rounded-full border-2 transition-opacity"
+          data-orb-halo="thinking-wake-ping"
+          style={{
+            borderColor: "var(--fg-accent)",
+            opacity: 0,
+          }}
+        />
+      )}
+      {mode === "speaking" && (
+        <>
+          <span
+            ref={haloRef}
+            className="absolute inset-0 rounded-full transition-colors"
+            data-orb-halo="speaking-glow"
+            style={{
+              background: "var(--fg-accent)",
+              opacity: 0.22,
+            }}
+          />
+          <span
+            ref={innerHaloRef}
+            className="absolute inset-[2px] rounded-full border-2 transition-colors"
+            data-orb-halo="speaking-ring"
+            style={{
+              borderColor: "var(--fg-accent)",
+              opacity: 0.32,
+            }}
+          />
+        </>
+      )}
+
+      {/* Inner orb core */}
       <span
         ref={coreRef}
         className="relative flex h-10 w-10 items-center justify-center rounded-full shadow-sm transition-colors"
-        style={{
-          background: isPausedOrb
-            ? "var(--fg-elevated)"
-            : "var(--fg-accent)",
-          color: isPausedOrb ? "var(--fg-text-muted)" : "var(--fg-accent-text)",
-          border: isPausedOrb ? "1px solid var(--fg-panel-border)" : undefined,
-        }}
+        style={coreStyle}
       >
-        {isMutedListening ? (
-          micOffIcon
-        ) : draftPaused && state === "listening" ? (
-          pauseIcon
+        {mode === "muted" ? (
+          <span className="flex items-center justify-center" data-orb-visual={muted ? "muted-mic" : "paused"}>
+            {muted ? micOffIcon : pauseIcon}
+          </span>
+        ) : mode === "standby" || mode === "standby-hearing" ? (
+          <span className="flex items-center gap-[3.5px]" data-orb-visual="standby-dots">
+            <span className="h-[4.5px] w-[4.5px] rounded-full bg-current opacity-70" />
+            <span className="h-[4.5px] w-[4.5px] rounded-full bg-current opacity-95" />
+            <span className="h-[4.5px] w-[4.5px] rounded-full bg-current opacity-70" />
+          </span>
+        ) : mode === "thinking" ? (
+          <span className="relative flex items-center justify-center" data-orb-visual="thinking-ring">
+            {thinkingRingIcon}
+            <span className="absolute h-1.5 w-1.5 rounded-full bg-current opacity-85" />
+          </span>
+        ) : mode === "speaking" ? (
+          <span className="flex items-center justify-center" data-orb-visual="speaking-wave">
+            {speakingWaveIcon}
+          </span>
         ) : (
-          <span className="flex h-5 items-center gap-[2.5px]">
+          <span className="flex h-5 items-center gap-[2.5px]" data-orb-visual="mic-bars">
             {[0, 1, 2, 3, 4].map((i) => (
               <span
                 key={i}
                 ref={(el) => { barsRef.current[i] = el; }}
                 className="w-[2.5px] rounded-full bg-current transition-[height] duration-75"
-                style={{ height: i === 2 ? "60%" : i === 1 || i === 3 ? "42%" : "24%" }}
+                style={{ height: `${LISTENING_BAR_REST_PCT[i]}%` }}
               />
             ))}
           </span>
@@ -286,25 +501,47 @@ function TalkingOrb({
   );
 }
 
-function statusHeading(
-  state: VoiceState,
-  muted: boolean,
-  draftPaused: boolean,
-  heardSpeech: boolean,
-  hasDraft: boolean,
-  cadence: VoiceCadence,
-  mode: "dictate" | "live",
-  liveSuspended: boolean,
-  ambientGatingActive: boolean,
-  ambientStandby: boolean,
-  ambientFollowUpRemainingSec: number,
-  wakeDisplayName: string,
-  agentName?: string,
-): string {
+export function formatVoiceStatusLabel({
+  state,
+  muted,
+  draftPaused,
+  heardSpeech,
+  hasDraft,
+  cadence,
+  mode,
+  liveSuspended,
+  ambientGatingActive,
+  ambientStandby,
+  ambientCapturing,
+  ambientCheckingWake,
+  ambientFollowUpRemainingSec,
+  wakeDisplayName,
+  agentName,
+}: {
+  state: VoiceState;
+  muted: boolean;
+  draftPaused: boolean;
+  heardSpeech: boolean;
+  hasDraft: boolean;
+  cadence: VoiceCadence;
+  mode: "dictate" | "live";
+  liveSuspended: boolean;
+  ambientGatingActive: boolean;
+  ambientStandby: boolean;
+  ambientCapturing: boolean;
+  ambientCheckingWake: boolean;
+  ambientFollowUpRemainingSec: number;
+  wakeDisplayName: string;
+  agentName?: string;
+}): string {
   if (state === "connecting") return mode === "live" ? "Connecting Live…" : "Connecting…";
   if (state === "blocked") return "Waiting for your choice";
   if (ambientGatingActive && !muted && state === "listening" && !draftPaused) {
-    if (ambientStandby) return `Standing by — say "${wakeDisplayName}"`;
+    if (ambientStandby) {
+      if (ambientCapturing) return "Hearing you — checking wake word…";
+      if (ambientCheckingWake) return "Checking wake word…";
+      return `Standing by — say "${wakeDisplayName}"`;
+    }
     if (ambientFollowUpRemainingSec > 0) return `Listening · ${ambientFollowUpRemainingSec}s`;
   }
   if (mode === "live") {
@@ -329,9 +566,16 @@ function statusHeading(
   return "Voice chat";
 }
 
-function pillStatusLabel(state: VoiceState, muted: boolean, draftPaused: boolean, agentName?: string): string {
+function pillStatusLabel(
+  state: VoiceState,
+  muted: boolean,
+  draftPaused: boolean,
+  agentName?: string,
+  liveSuspended = false,
+): string {
   if (state === "connecting") return "Connecting…";
   if (state === "blocked") return "Waiting for choice";
+  if (liveSuspended && state === "listening") return "Live paused";
   if (state === "listening") return muted ? "Mic muted" : draftPaused ? "Ramble paused" : "Listening…";
   if (state === "thinking") return "Thinking…";
   if (state === "speaking") return agentName ? `${agentName} is speaking` : "Speaking…";
@@ -471,6 +715,21 @@ function VoiceOrbDockActive({
   const wakeDisplayName = resolvedWakePhrase ?? defaultAgentWord ?? "Assistant";
   const customWakeInvalid = isCustomAmbientWakeWordInvalid(displayedWakeWord);
   const ambientStandby = Boolean(ambientGatingActive && voice.ambientStandby);
+  const ambientCapturing = Boolean(
+    ambientStandby &&
+      !voice.muted &&
+      voice.state === "listening" &&
+      !voice.draftPaused &&
+      (voice.ambientCapturing ?? voice.heardSpeech),
+  );
+  const ambientCheckingWake = Boolean(
+    ambientStandby &&
+      !voice.muted &&
+      voice.state === "listening" &&
+      !voice.draftPaused &&
+      voice.ambientCheckingWake,
+  );
+  const ambientHearingOrChecking = ambientCapturing || ambientCheckingWake;
   const ambientFollowUpRemainingSec = ambientGatingActive ? (voice.ambientFollowUpRemainingSec ?? 0) : 0;
 
   // Global keyboard shortcuts when browser is focused (never grabs inputs or dialogs):
@@ -626,21 +885,32 @@ function VoiceOrbDockActive({
   const showLiveTranscript = isLive && (liveUserText.length > 0 || liveAssistantText.length > 0 || Boolean(liveClaimWarning));
   const pendingDecision = isLive ? (voice.pendingDecision ?? null) : null;
   const hasCancelableWork = !isLive && (hasDraft || hasInterim || voice.draftPaused || voice.transcribingDraft || (voice.heardSpeech && !ambientStandby));
-  const heading = statusHeading(
-    voice.state,
-    voice.muted,
-    voice.draftPaused,
-    voice.heardSpeech,
-    hasDraft || hasInterim,
-    voice.prefs.cadence,
-    voice.prefs.mode,
-    Boolean(voice.liveSuspended),
+  const heading = formatVoiceStatusLabel({
+    state: voice.state,
+    muted: voice.muted,
+    draftPaused: voice.draftPaused,
+    heardSpeech: voice.heardSpeech,
+    hasDraft: hasDraft || hasInterim,
+    cadence: voice.prefs.cadence,
+    mode: voice.prefs.mode,
+    liveSuspended: Boolean(voice.liveSuspended),
     ambientGatingActive,
     ambientStandby,
+    ambientCapturing,
+    ambientCheckingWake,
     ambientFollowUpRemainingSec,
     wakeDisplayName,
     agentName,
-  );
+  });
+  const orbMode = resolveVoiceOrbMode({
+    state: voice.state,
+    muted: voice.muted,
+    draftPaused: voice.draftPaused,
+    liveSuspended: Boolean(voice.liveSuspended),
+    ambientStandby,
+    ambientCapturing,
+    ambientCheckingWake,
+  });
   const canLiveSendNow =
     isLive &&
     voice.prefs.cadence === "manual" &&
@@ -654,7 +924,16 @@ function VoiceOrbDockActive({
   const canPauseResume = !isLive && !ambientStandby && voice.state === "listening" && (!voice.muted || voice.draftPaused);
   const canBargeIn = voice.state === "speaking" || voice.state === "thinking";
   const canReconnectLive = isLive && Boolean(voice.liveSuspended) && !ambientStandby;
-  const canWakeAmbient = ambientGatingActive && !voice.muted && ambientStandby && voice.state === "listening";
+  const canWakeAmbient = canWakeAmbientVoice({
+    ambientGatingActive,
+    muted: voice.muted,
+    ambientStandby,
+    ambientCapturing,
+    ambientCheckingWake,
+    transcribingDraft: voice.transcribingDraft,
+    draftPaused: voice.draftPaused,
+    state: voice.state,
+  });
   const highlightSend =
     canLiveSendNow || voice.heardSpeech || hasDraft || hasInterim || voice.transcribingDraft || voice.draftPaused;
   const showBatchBadge = !isLive && voice.activeDictateEngine === "batch";
@@ -673,7 +952,9 @@ function VoiceOrbDockActive({
             : null;
   const defaultCaption = ambientGatingActive && !voice.muted && voice.state === "listening" && !voice.draftPaused
     ? ambientStandby
-      ? `Ambient standby — say "${wakeDisplayName}" or tap Wake (Alt+Shift+V when focused).`
+      ? ambientHearingOrChecking
+        ? `Listening for "${wakeDisplayName}" — unaddressed chatter stays ignored.`
+        : `Ambient standby — say "${wakeDisplayName}" or tap Wake (Alt+Shift+V when focused).`
       : isLive
         ? `Live conversation active — say "pause" or "standby" to sleep, or auto-sleeps after 2m idle.`
         : `Listening · ${ambientFollowUpRemainingSec}s — speak naturally without repeating "${wakeDisplayName}".`
@@ -1701,12 +1982,11 @@ function VoiceOrbDockActive({
         <div className="flex flex-col gap-2.5 px-3.5 py-2.5 md:px-4">
           <div className="flex min-w-0 items-center gap-3">
             <TalkingOrb
-              micLive={ambientWakeWatch}
-              draftPaused={voice.draftPaused || ambientStandby}
               inputAnalyserRef={voice.inputAnalyserRef}
-              muted={voice.muted || Boolean(voice.liveSuspended && !ambientStandby)}
+              micLive={ambientWakeWatch}
+              mode={orbMode}
+              muted={voice.muted}
               outputAnalyserRef={voice.outputAnalyserRef}
-              state={voice.state}
             />
 
             <div className="min-w-0 flex-1">
@@ -1808,14 +2088,16 @@ function VoiceOrbDockActive({
                   <span
                     aria-label={
                       ambientStandby
-                        ? `Ambient standby — say ${wakeDisplayName}`
+                        ? ambientHearingOrChecking
+                          ? `Hearing speech — checking for wake word ${wakeDisplayName}`
+                          : `Ambient standby — say ${wakeDisplayName}`
                         : isLive
                           ? "Live conversation active — say pause or standby to sleep"
                           : `Ambient listening ${ambientFollowUpRemainingSec} seconds remaining`
                     }
                     className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none"
                     style={
-                      ambientStandby
+                      ambientStandby && !ambientHearingOrChecking
                         ? {
                             background: "var(--fg-elevated)",
                             borderColor: "var(--fg-panel-border)",
@@ -1829,7 +2111,9 @@ function VoiceOrbDockActive({
                     }
                   >
                     {ambientStandby
-                      ? `Standing by — say "${wakeDisplayName}"`
+                      ? ambientHearingOrChecking
+                        ? "Checking wake word…"
+                        : `Standing by — say "${wakeDisplayName}"`
                       : isLive
                         ? 'Live · say "pause" for standby'
                         : `Listening · ${ambientFollowUpRemainingSec}s`}
@@ -2091,13 +2375,41 @@ export function FloatingVoicePill({
       : resolveAmbientWakePhrase(voice.prefs.ambientWakeWord, agentName);
   const ambientGatingActive = Boolean(voice.prefs.ambientMode && voice.prefs.cadence !== "manual" && resolvedWakePhrase !== null);
   const ambientStandby = Boolean(ambientGatingActive && voice.ambientStandby);
+  const ambientCapturing = Boolean(
+    ambientStandby &&
+      !voice.muted &&
+      voice.state === "listening" &&
+      !voice.draftPaused &&
+      (voice.ambientCapturing ?? voice.heardSpeech),
+  );
+  const ambientCheckingWake = Boolean(
+    ambientStandby &&
+      !voice.muted &&
+      voice.state === "listening" &&
+      !voice.draftPaused &&
+      voice.ambientCheckingWake,
+  );
   const wakeDisplayName = resolvedWakePhrase ?? (isAmbientAgentNameSupported(agentName) ? getAmbientWakeDisplayName(agentName) : "Assistant");
+  const pillOrbMode: VoiceOrbMode = isPaused
+    ? "muted"
+    : resolveVoiceOrbMode({
+        state: voice.state,
+        muted: voice.muted,
+        draftPaused: voice.draftPaused,
+        liveSuspended: Boolean(voice.liveSuspended),
+        ambientStandby,
+        ambientCapturing,
+        ambientCheckingWake,
+      });
   const statusText = isPaused
     ? "Voice paused"
     : ambientGatingActive && !voice.muted && voice.state === "listening" && !voice.draftPaused && ambientStandby
-      ? `Say "${wakeDisplayName}"`
-      : pillStatusLabel(voice.state, voice.muted, voice.draftPaused, agentName);
-  const pulseDot = !isPaused && !voice.muted && !voice.draftPaused && !ambientStandby && voice.state !== "blocked";
+      ? ambientCapturing
+        ? "Hearing you…"
+        : ambientCheckingWake
+          ? "Checking wake word…"
+          : `Say "${wakeDisplayName}"`
+      : pillStatusLabel(voice.state, voice.muted, voice.draftPaused, agentName, Boolean(voice.liveSuspended && !ambientStandby));
   const hasDraftOrInterim = !isLive && Boolean(voice.draftText || voice.interimText || voice.transcribingDraft || voice.draftPaused);
   const canSendNow =
     overFullscreen &&
@@ -2108,7 +2420,19 @@ export function FloatingVoicePill({
       ? voice.prefs.cadence === "manual" && Boolean(voice.liveConnected) && !voice.liveSuspended && !voice.muted
       : (!voice.muted || hasDraftOrInterim) && (voice.prefs.cadence === "manual" || voice.heardSpeech || hasDraftOrInterim));
   const canBargeIn = overFullscreen && !isPaused && (voice.state === "speaking" || voice.state === "thinking");
-  const canWake = overFullscreen && !isPaused && ambientGatingActive && !voice.muted && ambientStandby && voice.state === "listening";
+  const canWake =
+    overFullscreen &&
+    !isPaused &&
+    canWakeAmbientVoice({
+      ambientGatingActive,
+      muted: voice.muted,
+      ambientStandby,
+      ambientCapturing,
+      ambientCheckingWake,
+      transcribingDraft: voice.transcribingDraft,
+      draftPaused: voice.draftPaused,
+      state: voice.state,
+    });
   const liveSnippet = overFullscreen && !isPaused
     ? ((!isLive ? (voice.interimText || voice.draftText) : (voice.liveUserTranscript || voice.liveAssistantTranscript)) || voice.caption || "").trim()
     : "";
@@ -2122,6 +2446,7 @@ export function FloatingVoicePill({
           ? "mx-auto mb-2 flex max-w-3xl items-center justify-between gap-2.5 rounded-2xl border px-3.5 py-2 shadow-sm"
           : `fixed left-1/2 ${overFullscreen ? "z-[54]" : "z-[44]"} flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-2.5 rounded-full border px-3.5 py-2 shadow-lg`
       }
+      data-orb-mode={pillOrbMode}
       data-voice-over-fullscreen={overFullscreen ? "true" : undefined}
       role="region"
       style={{
@@ -2131,13 +2456,33 @@ export function FloatingVoicePill({
       }}
     >
       <div className="flex min-w-0 items-center gap-2.5">
-        <span
-          aria-hidden="true"
-          className={`h-2.5 w-2.5 shrink-0 rounded-full ${pulseDot ? "fg-voice-dot-pulse" : ""}`}
-          style={{
-            background: isPaused || voice.muted || ambientStandby || voice.state === "blocked" ? "var(--fg-text-dim)" : "var(--fg-accent)",
-          }}
-        />
+        {pillOrbMode === "thinking" ? (
+          <span
+            aria-hidden="true"
+            className="h-2.5 w-2.5 shrink-0 rounded-full border-2 border-t-transparent fg-voice-orb-spin"
+            data-pill-indicator="thinking"
+            style={{ borderColor: "var(--fg-accent)", borderTopColor: "transparent" }}
+          />
+        ) : pillOrbMode === "standby-hearing" ? (
+          <span
+            aria-hidden="true"
+            className="h-2.5 w-2.5 shrink-0 rounded-full border-2 fg-voice-dot-pulse"
+            data-pill-indicator="standby-hearing"
+            style={{
+              background: "var(--fg-accent-subtle-bg, var(--fg-elevated))",
+              borderColor: "var(--fg-accent)",
+            }}
+          />
+        ) : (
+          <span
+            aria-hidden="true"
+            className={`h-2.5 w-2.5 shrink-0 rounded-full ${pillOrbMode === "listening" || pillOrbMode === "speaking" ? "fg-voice-dot-pulse" : ""}`}
+            data-pill-indicator={pillOrbMode}
+            style={{
+              background: pillOrbMode === "muted" || pillOrbMode === "standby" ? "var(--fg-text-dim)" : "var(--fg-accent)",
+            }}
+          />
+        )}
         <div className="flex min-w-0 items-center gap-1.5 text-xs">
           <span className="shrink-0 font-semibold" style={{ color: "var(--fg-text)" }}>
             {statusText}
