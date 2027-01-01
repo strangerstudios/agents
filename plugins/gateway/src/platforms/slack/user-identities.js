@@ -125,7 +125,7 @@ export class SlackUserIdentities {
       return this.routeChannelMessage(event);
     }
     if (this.isIdentityUser(event?.user)) return { kind: "ignore", reason: "own message of a user identity" };
-    const { owner, status } = await this.resolveOwner(event?.channel, { botClient: botClient || this.botClient });
+    const { owner, status } = await this.resolveOwner(event?.channel, { botClient: this.botClient || botClient });
     if (owner === "bot") return { kind: "bot" };
     if (owner) return { kind: "identity", identity: owner };
     return {
@@ -146,12 +146,12 @@ export class SlackUserIdentities {
 
   async isBotDm(channel, { botClient } = {}) {
     if (!isSlackDmChannel(channel)) return false;
-    const { owner } = await this.resolveOwner(channel, { botClient: botClient || this.botClient });
+    const { owner } = await this.resolveOwner(channel, { botClient: this.botClient || botClient });
     return owner === "bot";
   }
 
   async ownerOf(channel, { botClient } = {}) {
-    const { owner } = await this.resolveOwner(channel, { botClient: botClient || this.botClient });
+    const { owner } = await this.resolveOwner(channel, { botClient: this.botClient || botClient });
     return owner;
   }
 
@@ -168,7 +168,7 @@ export class SlackUserIdentities {
     const existing = this.inflight.get(channel);
     if (existing) return existing;
 
-    const resolvedBotClient = botClient || this.botClient;
+    const resolvedBotClient = this.botClient || botClient;
     const pending = this.checkOwner(channel, resolvedBotClient).finally(() => {
       this.inflight.delete(channel);
     });
