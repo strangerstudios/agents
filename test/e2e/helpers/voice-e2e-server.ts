@@ -16,6 +16,60 @@ import { SignJWT } from "jose";
 const REPO_ROOT = resolve(process.cwd());
 const SESSION_COOKIE_NAME = "fg-session";
 
+const SAFE_BASE_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "LC_ALL",
+  "TZ",
+  "SYSTEMROOT",
+  "COMSPEC",
+] as const;
+
+/** Construct a minimal allowlisted environment so child processes never inherit live API keys or Herdr sockets. */
+function buildIsolatedEnv(
+  extra: { NODE_ENV: "development" | "production" | "test" } & Record<string, string>,
+): NodeJS.ProcessEnv {
+  const env: Record<string, string> = {};
+  for (const key of SAFE_BASE_ENV_KEYS) {
+    const val = process.env[key];
+    if (val !== undefined) env[key] = val;
+  }
+  return { ...env, ...extra };
+}
+
+async function terminateChild(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM", waitMs = 5_000): Promise<void> {
+  if (child.exitCode !== null || child.killed) return;
+  const pid = child.pid;
+  const sendSignal = (sig: NodeJS.Signals) => {
+    try {
+      if (pid && process.platform !== "win32") {
+        // Negative PID targets the detached process group so any grandchild exits too.
+        process.kill(-pid, sig);
+      } else {
+        child.kill(sig);
+      }
+    } catch {
+      try { child.kill(sig); } catch { /* already exited */ }
+    }
+  };
+  sendSignal(signal);
+  await new Promise<void>((resolveExit) => {
+    const timer = setTimeout(() => {
+      if (signal !== "SIGKILL") sendSignal("SIGKILL");
+      resolveExit();
+    }, waitMs);
+    timer.unref();
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolveExit();
+    });
+  });
+}
+
 export type VoiceE2eServer = {
   baseUrl: string;
   port: number;
@@ -101,11 +155,10 @@ function ensureFreshProductionBuild(): void {
   const nextCli = join(REPO_ROOT, "node_modules", "next", "dist", "bin", "next");
   const res = spawnSync(nodeBin, [nextCli, "build"], {
     cwd: REPO_ROOT,
-    env: {
-      ...process.env,
+    env: buildIsolatedEnv({
       NODE_ENV: "production",
       NEXT_TELEMETRY_DISABLED: "1",
-    },
+    }),
     stdio: "pipe",
     encoding: "utf8",
   });
@@ -164,7 +217,7 @@ async function seedIsolatedDatabase(opts: {
     ).run(${JSON.stringify(opts.orchestratorThreadId)}, ${JSON.stringify(opts.orchestratorWorkspaceId)}, ${JSON.stringify(opts.agentSlug)});
 
     db.prepare(
-      "INSERT OR REPLACE INTO agent_sessions (thread_id, pane_id, harness, model, cwd, workspace_id, agent_id, last_status, prompt_expected) VALUES (?, 'w1:p1', 'claude', 'claude-sonnet-4-6', ?, ?, ?, 'idle', 0)"
+      "INSERT OR REPLACE INTO agent_sessions (thread_id, pane_id, harness, model, cwd, workspace_id, agent_id, last_status, prompt_expected) VALUES (?, 'e2e-fake-w0:p0', 'claude', 'claude-sonnet-4-6', ?, ?, ?, 'idle', 0)"
     ).run(${JSON.stringify(opts.orchestratorThreadId)}, ${JSON.stringify(opts.workspaceRoot)}, ${JSON.stringify(opts.orchestratorWorkspaceId)}, ${JSON.stringify(opts.agentSlug)});
 
     for (const flag of ["chat.voice", "orchestrator", "sessions"]) {
@@ -181,11 +234,14 @@ async function seedIsolatedDatabase(opts: {
     ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", seedScript],
     {
       cwd: REPO_ROOT,
-      env: {
-        ...process.env,
+      env: buildIsolatedEnv({
         DATA_DIR: opts.dataDir,
         NODE_ENV: "test",
-      },
+        HERDR_SOCKET: join(opts.dataDir, "herdr.sock"),
+        HERDR_BIN: join(opts.dataDir, "no-herdr-bin"),
+        HERDR_APP_PANES_FILE: join(opts.dataDir, "sessions", "herdr-app-panes.json"),
+        HERDR_DEFAULT_CWD: opts.workspaceRoot,
+      }),
       stdio: "pipe",
       encoding: "utf8",
     },
@@ -246,6 +302,8 @@ export async function startVoiceE2eServer(): Promise<VoiceE2eServer> {
   const orchestratorWorkspaceId = "ws_voice_e2e_orch";
   const orchestratorThreadId = "t_voice_e2e_orch";
 
+  let child: ChildProcess | null = null;
+
   try {
     await seedIsolatedDatabase({
       dataDir,
@@ -272,10 +330,10 @@ export async function startVoiceE2eServer(): Promise<VoiceE2eServer> {
       .sign(new TextEncoder().encode(jwtSecret));
 
     const logs: string[] = [];
-    const child = spawn(process.execPath, [join(REPO_ROOT, "server.mjs")], {
+    child = spawn(process.execPath, [join(REPO_ROOT, "server.mjs")], {
       cwd: REPO_ROOT,
-      env: {
-        ...process.env,
+      detached: process.platform !== "win32",
+      env: buildIsolatedEnv({
         NODE_ENV: "production",
         HOST: "127.0.0.1",
         PORT: String(port),
@@ -284,15 +342,12 @@ export async function startVoiceE2eServer(): Promise<VoiceE2eServer> {
         STRANGER_AGENTS_URL: baseUrl,
         STRANGER_AGENTS_FEATURES: "chat.voice,orchestrator,sessions",
         NEXT_TELEMETRY_DISABLED: "1",
-        // Guarantee offline isolation: blank out vendor LLM/TTS/STT keys.
-        OPENAI_API_KEY: "",
-        ANTHROPIC_API_KEY: "",
-        GEMINI_API_KEY: "",
-        GOOGLE_AI_API_KEY: "",
-        VOICE_TTS_API_KEY: "",
-        VOICE_TTS_BASE_URL: "",
-        HERDR_URL: "",
-      },
+        // Isolate Herdr so the test server never probes the host's live ~/.config/herdr/herdr.sock.
+        HERDR_SOCKET: join(dataDir, "herdr.sock"),
+        HERDR_BIN: join(dataDir, "no-herdr-bin"),
+        HERDR_APP_PANES_FILE: join(dataDir, "sessions", "herdr-app-panes.json"),
+        HERDR_DEFAULT_CWD: workspaceRoot,
+      }),
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -301,21 +356,9 @@ export async function startVoiceE2eServer(): Promise<VoiceE2eServer> {
 
     await waitForServerReady(baseUrl, sessionToken, child, () => logs.join(""));
 
+    const runningChild = child;
     const stop = async () => {
-      if (child.exitCode === null && !child.killed) {
-        child.kill("SIGTERM");
-        await new Promise<void>((resolveStop) => {
-          const timer = setTimeout(() => {
-            try { child.kill("SIGKILL"); } catch { /* already exited */ }
-            resolveStop();
-          }, 5_000);
-          timer.unref();
-          child.once("exit", () => {
-            clearTimeout(timer);
-            resolveStop();
-          });
-        });
-      }
+      await terminateChild(runningChild, "SIGTERM", 5_000);
       rmSync(dataDir, { recursive: true, force: true });
     };
 
@@ -337,6 +380,9 @@ export async function startVoiceE2eServer(): Promise<VoiceE2eServer> {
       stop,
     };
   } catch (err) {
+    if (child) {
+      await terminateChild(child, "SIGKILL", 2_000);
+    }
     rmSync(dataDir, { recursive: true, force: true });
     throw err;
   }

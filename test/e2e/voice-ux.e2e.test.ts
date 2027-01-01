@@ -39,6 +39,7 @@ before(async () => {
       "--use-fake-device-for-media-stream",
       `--use-file-for-fake-audio-capture=${silentWavPath}`,
       "--autoplay-policy=no-user-gesture-required",
+      "--mute-audio",
       "--disable-background-timer-throttling",
       "--disable-renderer-backgrounding",
     ],
@@ -445,9 +446,9 @@ test("Scenario 2: Ambient Dictate softens Wake without layout jump during captur
   });
 });
 
-// ─── Scenario 3: Stop-Word Interruption (PR #85) ───
+// ─── Scenario 3: Ambient Stop-Word Interruption (PR #85) ───
 
-test("Scenario 3: Saying 'Stop' during active TTS playback interrupts immediately without echoing TTS tail as a new prompt", async () => {
+test("Scenario 3: Ambient Dictate 'Stop' during active TTS playback interrupts immediately without submitting 'Stop' as a new prompt", async () => {
   const handle = await openVoiceScenario({
     name: "scenario-3-stop-word-interruption",
     threadId: server.plainThreadId,
@@ -618,12 +619,13 @@ test("Scenario 4: Orchestrator defaults to Quiet, queues unsolicited worker upda
     await dialog.waitFor({ state: "hidden" });
     diag.mark("verified-orchestrator-quiet-default");
 
-    // 2. User begins actively speaking (sustained 2.6s clip so VAD stays in active capture)
-    const activeSpeechPromise = mic.speak({ durationMs: 2_600, amplitude: 0.45, waitForEnd: true });
+    // 2. User begins actively speaking (sustained 6s clip, stopped right after queue assertion so CI load never races)
+    const activeSpeechPromise = mic.speak({ durationMs: 6_000, amplitude: 0.45, waitForEnd: true });
     await waitForDockText(page, "Listening… pause to send", 6_000);
     diag.mark("user-actively-capturing-speech");
 
-    // 3. While user is mid-speech, an unsolicited P0 background worker update arrives via real /api/inbox/stream SSE
+    // 3. While user is mid-speech, push a real /api/inbox/stream SSE change (via POST /api/threads/:id/messages)
+    // so SessionView fetches the mocked /api/sessions/:id/transcript containing the unsolicited P0 worker update.
     transcriptItems.push({
       id: "sess_asst_worker_1",
       role: "assistant",

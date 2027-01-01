@@ -1,10 +1,11 @@
 /**
  * Playwright `page.route` interceptors for Voice UX E2E tests.
  *
- * Intercepts ONLY external/vendor AI endpoints (`/api/transcribe`,
+ * Intercepts external/vendor AI endpoints (`/api/transcribe`,
  * `/api/voice/speak`, `/api/voice/realtime/session`, `/api/voice/live/session`,
- * `/api/chat`, plus session transcript/inbox push for Orchestrator tests) so
- * every browser hook, AudioWorklet, VAD, React component, and CSS rule runs live.
+ * `/api/chat`, `/api/chat/stop`, plus `/api/sessions/*` in the Orchestrator
+ * scenario) so every browser hook, AudioWorklet, VAD, React component, and CSS
+ * rule runs live.
  */
 
 import type { Page, Route } from "playwright-core";
