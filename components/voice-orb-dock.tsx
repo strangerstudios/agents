@@ -173,6 +173,32 @@ export type VoiceOrbMode =
   | "speaking"
   | "muted";
 
+export function deriveAmbientStandbyActivity(
+  voice: Pick<
+    ComposerVoice,
+    "state" | "muted" | "draftPaused" | "heardSpeech" | "transcribingDraft" | "ambientCapturing" | "ambientCheckingWake"
+  >,
+  ambientStandby: boolean,
+): {
+  ambientCapturing: boolean;
+  ambientCheckingWake: boolean;
+  ambientHearingOrChecking: boolean;
+} {
+  const activeStandbyListening =
+    ambientStandby && !voice.muted && voice.state === "listening" && !voice.draftPaused;
+  const ambientCapturing = Boolean(
+    activeStandbyListening && (voice.ambientCapturing ?? voice.heardSpeech),
+  );
+  const ambientCheckingWake = Boolean(
+    activeStandbyListening && (voice.ambientCheckingWake || voice.transcribingDraft),
+  );
+  return {
+    ambientCapturing,
+    ambientCheckingWake,
+    ambientHearingOrChecking: ambientCapturing || ambientCheckingWake,
+  };
+}
+
 export function resolveVoiceOrbMode({
   state,
   muted,
@@ -181,6 +207,7 @@ export function resolveVoiceOrbMode({
   ambientStandby = false,
   ambientCapturing = false,
   ambientCheckingWake = false,
+  transcribingDraft = false,
 }: {
   state: VoiceState;
   muted: boolean;
@@ -189,6 +216,7 @@ export function resolveVoiceOrbMode({
   ambientStandby?: boolean;
   ambientCapturing?: boolean;
   ambientCheckingWake?: boolean;
+  transcribingDraft?: boolean;
 }): VoiceOrbMode {
   if (state === "blocked") return "muted";
   if (state === "speaking") return "speaking";
@@ -196,7 +224,7 @@ export function resolveVoiceOrbMode({
   if (state === "listening") {
     if (muted || draftPaused || (liveSuspended && !ambientStandby)) return "muted";
     if (ambientStandby) {
-      return ambientCapturing || ambientCheckingWake ? "standby-hearing" : "standby";
+      return ambientCapturing || ambientCheckingWake || transcribingDraft ? "standby-hearing" : "standby";
     }
     return "listening";
   }
@@ -207,31 +235,16 @@ export function canWakeAmbientVoice({
   ambientGatingActive,
   muted,
   ambientStandby,
-  ambientCapturing,
-  ambientCheckingWake,
-  transcribingDraft = false,
   draftPaused = false,
   state,
 }: {
   ambientGatingActive: boolean;
   muted: boolean;
   ambientStandby: boolean;
-  ambientCapturing: boolean;
-  ambientCheckingWake: boolean;
-  transcribingDraft?: boolean;
   draftPaused?: boolean;
   state: VoiceState;
 }): boolean {
-  return (
-    ambientGatingActive &&
-    !muted &&
-    ambientStandby &&
-    !ambientCapturing &&
-    !ambientCheckingWake &&
-    !transcribingDraft &&
-    !draftPaused &&
-    state === "listening"
-  );
+  return ambientGatingActive && !muted && ambientStandby && !draftPaused && state === "listening";
 }
 
 const LISTENING_BAR_REST_PCT = [18, 26, 34, 26, 18] as const;
@@ -514,6 +527,7 @@ export function formatVoiceStatusLabel({
   ambientStandby,
   ambientCapturing,
   ambientCheckingWake,
+  transcribingDraft = false,
   ambientFollowUpRemainingSec,
   wakeDisplayName,
   agentName,
@@ -530,6 +544,7 @@ export function formatVoiceStatusLabel({
   ambientStandby: boolean;
   ambientCapturing: boolean;
   ambientCheckingWake: boolean;
+  transcribingDraft?: boolean;
   ambientFollowUpRemainingSec: number;
   wakeDisplayName: string;
   agentName?: string;
@@ -539,7 +554,7 @@ export function formatVoiceStatusLabel({
   if (ambientGatingActive && !muted && state === "listening" && !draftPaused) {
     if (ambientStandby) {
       if (ambientCapturing) return "Hearing you — checking wake word…";
-      if (ambientCheckingWake) return "Checking wake word…";
+      if (ambientCheckingWake || transcribingDraft) return "Checking wake word…";
       return `Standing by — say "${wakeDisplayName}"`;
     }
     if (ambientFollowUpRemainingSec > 0) return `Listening · ${ambientFollowUpRemainingSec}s`;
@@ -715,21 +730,8 @@ function VoiceOrbDockActive({
   const wakeDisplayName = resolvedWakePhrase ?? defaultAgentWord ?? "Assistant";
   const customWakeInvalid = isCustomAmbientWakeWordInvalid(displayedWakeWord);
   const ambientStandby = Boolean(ambientGatingActive && voice.ambientStandby);
-  const ambientCapturing = Boolean(
-    ambientStandby &&
-      !voice.muted &&
-      voice.state === "listening" &&
-      !voice.draftPaused &&
-      (voice.ambientCapturing ?? voice.heardSpeech),
-  );
-  const ambientCheckingWake = Boolean(
-    ambientStandby &&
-      !voice.muted &&
-      voice.state === "listening" &&
-      !voice.draftPaused &&
-      voice.ambientCheckingWake,
-  );
-  const ambientHearingOrChecking = ambientCapturing || ambientCheckingWake;
+  const { ambientCapturing, ambientCheckingWake, ambientHearingOrChecking } =
+    deriveAmbientStandbyActivity(voice, ambientStandby);
   const ambientFollowUpRemainingSec = ambientGatingActive ? (voice.ambientFollowUpRemainingSec ?? 0) : 0;
 
   // Global keyboard shortcuts when browser is focused (never grabs inputs or dialogs):
@@ -898,6 +900,7 @@ function VoiceOrbDockActive({
     ambientStandby,
     ambientCapturing,
     ambientCheckingWake,
+    transcribingDraft: voice.transcribingDraft,
     ambientFollowUpRemainingSec,
     wakeDisplayName,
     agentName,
@@ -910,6 +913,7 @@ function VoiceOrbDockActive({
     ambientStandby,
     ambientCapturing,
     ambientCheckingWake,
+    transcribingDraft: voice.transcribingDraft,
   });
   const canLiveSendNow =
     isLive &&
@@ -928,9 +932,6 @@ function VoiceOrbDockActive({
     ambientGatingActive,
     muted: voice.muted,
     ambientStandby,
-    ambientCapturing,
-    ambientCheckingWake,
-    transcribingDraft: voice.transcribingDraft,
     draftPaused: voice.draftPaused,
     state: voice.state,
   });
@@ -2151,13 +2152,26 @@ function VoiceOrbDockActive({
                 <button
                   aria-label={`Wake ${wakeDisplayName}`}
                   className="flex h-9 items-center justify-center rounded-full border px-3 text-xs font-semibold transition hover:opacity-85 sm:h-8"
+                  data-wake-busy={ambientHearingOrChecking ? "true" : undefined}
                   onClick={() => voice.wakeAmbient()}
-                  style={{
-                    background: "var(--fg-accent)",
-                    borderColor: "var(--fg-accent)",
-                    color: "var(--fg-accent-text)",
-                  }}
-                  title={`Wake ${wakeDisplayName} for 20s (Alt+Shift+V works when browser window is focused)`}
+                  style={
+                    ambientHearingOrChecking
+                      ? {
+                          background: "var(--fg-elevated)",
+                          borderColor: "var(--fg-panel-border)",
+                          color: "var(--fg-text-muted)",
+                        }
+                      : {
+                          background: "var(--fg-accent)",
+                          borderColor: "var(--fg-accent)",
+                          color: "var(--fg-accent-text)",
+                        }
+                  }
+                  title={
+                    ambientHearingOrChecking
+                      ? "Hearing you — click to wake immediately"
+                      : `Wake ${wakeDisplayName} for 20s (Alt+Shift+V works when browser window is focused)`
+                  }
                   type="button"
                 >
                   Wake
@@ -2375,20 +2389,8 @@ export function FloatingVoicePill({
       : resolveAmbientWakePhrase(voice.prefs.ambientWakeWord, agentName);
   const ambientGatingActive = Boolean(voice.prefs.ambientMode && voice.prefs.cadence !== "manual" && resolvedWakePhrase !== null);
   const ambientStandby = Boolean(ambientGatingActive && voice.ambientStandby);
-  const ambientCapturing = Boolean(
-    ambientStandby &&
-      !voice.muted &&
-      voice.state === "listening" &&
-      !voice.draftPaused &&
-      (voice.ambientCapturing ?? voice.heardSpeech),
-  );
-  const ambientCheckingWake = Boolean(
-    ambientStandby &&
-      !voice.muted &&
-      voice.state === "listening" &&
-      !voice.draftPaused &&
-      voice.ambientCheckingWake,
-  );
+  const { ambientCapturing, ambientCheckingWake, ambientHearingOrChecking } =
+    deriveAmbientStandbyActivity(voice, ambientStandby);
   const wakeDisplayName = resolvedWakePhrase ?? (isAmbientAgentNameSupported(agentName) ? getAmbientWakeDisplayName(agentName) : "Assistant");
   const pillOrbMode: VoiceOrbMode = isPaused
     ? "muted"
@@ -2400,6 +2402,7 @@ export function FloatingVoicePill({
         ambientStandby,
         ambientCapturing,
         ambientCheckingWake,
+        transcribingDraft: voice.transcribingDraft,
       });
   const statusText = isPaused
     ? "Voice paused"
@@ -2427,9 +2430,6 @@ export function FloatingVoicePill({
       ambientGatingActive,
       muted: voice.muted,
       ambientStandby,
-      ambientCapturing,
-      ambientCheckingWake,
-      transcribingDraft: voice.transcribingDraft,
       draftPaused: voice.draftPaused,
       state: voice.state,
     });
@@ -2498,12 +2498,27 @@ export function FloatingVoicePill({
         {canWake && (
           <button
             aria-label={`Wake ${wakeDisplayName}`}
-            className="flex h-7 items-center rounded-full px-2.5 text-xs font-semibold transition hover:opacity-85"
+            className="flex h-7 items-center rounded-full border px-2.5 text-xs font-semibold transition hover:opacity-85"
+            data-wake-busy={ambientHearingOrChecking ? "true" : undefined}
             onClick={() => voice.wakeAmbient()}
-            style={{
-              background: "var(--fg-accent)",
-              color: "var(--fg-accent-text)",
-            }}
+            style={
+              ambientHearingOrChecking
+                ? {
+                    background: "var(--fg-elevated)",
+                    borderColor: "var(--fg-panel-border)",
+                    color: "var(--fg-text-muted)",
+                  }
+                : {
+                    background: "var(--fg-accent)",
+                    borderColor: "var(--fg-accent)",
+                    color: "var(--fg-accent-text)",
+                  }
+            }
+            title={
+              ambientHearingOrChecking
+                ? "Hearing you — click to wake immediately"
+                : `Wake ${wakeDisplayName}`
+            }
             type="button"
           >
             Wake
