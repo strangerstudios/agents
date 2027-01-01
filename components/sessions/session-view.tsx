@@ -34,7 +34,7 @@ import { CollapsibleUserText } from "@/components/collapsible-user-text";
 import { sentMessageKey } from "@/lib/user-message-collapse";
 import { appMessageOf, foldedReminderReplies, type AppMessage } from "@/lib/sessions/app-messages";
 import { isDismissalOnly } from "@/lib/orchestrator/unfiled-ask";
-import { clearCachedPendingSends, fetchSessionInfo, fetchSessionTranscript, fetchSessionTranscriptBefore, forgetSession, getCachedPendingSends, getCachedSession, getSessionCacheGeneration, getSessionThreadGeneration, setCachedPendingSends, setCachedSession } from "@/lib/session-cache";
+import { clearCachedPendingSends, fetchSessionInfo, fetchSessionTranscript, fetchSessionTranscriptBefore, forgetSession, getCachedPendingSends, getCachedSession, getSessionCacheGeneration, getSessionThreadGeneration, setCachedPendingSends, setCachedSession, subscribePendingSends } from "@/lib/session-cache";
 
 type ToolInfo = { name?: string; summary?: string; detail?: string; status?: string; error?: string } | string | null;
 type PaneLiveState = {
@@ -113,6 +113,21 @@ function sameTranscript(a: Item[], b: Item[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     if (a[i].id !== b[i].id || a[i].role !== b[i].role || a[i].text !== b[i].text || toolKey(a[i]) !== toolKey(b[i])) return false;
+  }
+  return true;
+}
+
+function samePendingSends(a: ReadonlyArray<PendingSend>, b: ReadonlyArray<PendingSend>): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].id !== b[i].id
+      || a[i].text !== b[i].text
+      || a[i].need !== b[i].need
+      || a[i].after !== b[i].after
+      || a[i].ahead !== b[i].ahead
+      || a[i].sentAt !== b[i].sentAt
+    ) return false;
   }
   return true;
 }
@@ -346,6 +361,16 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
     setCachedPendingSends(forThreadId, next);
   }, []);
 
+  // Sync external cache mutations (e.g. a prior view's in-flight send failing after this chat reopened).
+  useEffect(() => {
+    return subscribePendingSends(threadId, (next) => {
+      if (!mountedRef.current || threadIdRef.current !== threadId) return;
+      if (samePendingSends(pendingRef.current, next)) return;
+      pendingRef.current = next;
+      setPendingSends(next);
+    });
+  }, [threadId]);
+
   const clearDeniedState = useCallback((status: number) => {
     // Our own chat is still being saved or its session created: a 404 means "not yet", not "private".
     if (pendingStartRef.current && status === 404) return;
@@ -353,8 +378,7 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
     itemsRef.current = [];
     liveCursor.current = null;
     beforeCursorRef.current = null;
-    pendingRef.current = [];
-    setPendingSends([]);
+    updatePendingSends([], threadIdRef.current);
     setItems([]);
     setBeforeCursor(null);
     setInfo(null);
@@ -363,7 +387,7 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
     setNoTranscript(false);
     setLoaded(true);
     onInfoRef.current?.(null);
-  }, []);
+  }, [updatePendingSends]);
 
   const loadInfo = useCallback(() => {
     const reqThread = threadId;
@@ -439,7 +463,7 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
             }
             if (!sameTranscript(prevItems, next)) { itemsRef.current = next; setItems(next); }
             // The turn count from send time still retires a heal. A new log does not.
-            if (data.reset && pendingRef.current.length) {
+            if (data.reset && !fetched.pendingRebased && pendingRef.current.length) {
               updatePendingSends((prev) => rebaseOnReset(prev, prevItems, next, data.reset_reason), reqThread);
             }
             if (data.live_cursor) liveCursor.current = data.live_cursor;
@@ -749,7 +773,6 @@ export function SessionView({ autoFocus = false, screenRecorder = null, threadId
   useEffect(() => {
     if (closed) {
       if (pendingRef.current.length > 0) updatePendingSends([], threadId);
-      else clearCachedPendingSends(threadId);
       return;
     }
     if (!loaded || pendingRef.current.length === 0) return;

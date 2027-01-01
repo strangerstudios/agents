@@ -157,11 +157,15 @@ test("pendingSends handles invalid sessionStorage data, caps, and quota errors g
   assert.equal(win.sessionStorage.getItem(sessionCache.PENDING_SENDS_STORAGE_KEY), null);
 
   // 2) Wrong schema version: rejected cleanly.
+  sessionCache.clearSessionCache();
+  sessionCache.setSessionCacheUser("alice@example.com|admin|1");
   win.sessionStorage.setItem(sessionCache.PENDING_SENDS_STORAGE_KEY, JSON.stringify({ v: 99, user: "alice@example.com", threads: {} }));
   assert.deepEqual(sessionCache.getCachedPendingSends("t-bad-ver", now), []);
   assert.equal(win.sessionStorage.getItem(sessionCache.PENDING_SENDS_STORAGE_KEY), null);
 
   // 3) Mixed valid + malformed entries: keeps valid, drops malformed.
+  sessionCache.clearSessionCache();
+  sessionCache.setSessionCacheUser("alice@example.com|admin|1");
   win.sessionStorage.setItem(sessionCache.PENDING_SENDS_STORAGE_KEY, JSON.stringify({
     v: 1,
     user: "alice@example.com",
@@ -178,6 +182,21 @@ test("pendingSends handles invalid sessionStorage data, caps, and quota errors g
   }));
   const mixed = sessionCache.getCachedPendingSends("t-mixed", now + 50);
   assert.deepEqual(mixed, [{ id: "ok-1", text: "valid steer", need: 2, after: "a1", ahead: 0, sentAt: now }]);
+
+  // 3b) Once hydrated for the active user, repeated polls do not re-read sessionStorage.
+  const origGetItem = win.sessionStorage.getItem.bind(win.sessionStorage);
+  let storageReads = 0;
+  win.sessionStorage.getItem = ((k: string) => {
+    if (k === sessionCache.PENDING_SENDS_STORAGE_KEY) storageReads += 1;
+    return origGetItem(k);
+  }) as typeof win.sessionStorage.getItem;
+  try {
+    assert.deepEqual(sessionCache.getCachedPendingSends("t-empty-1", now + 60), []);
+    assert.deepEqual(sessionCache.getCachedPendingSends("t-empty-2", now + 70), []);
+    assert.equal(storageReads, 0);
+  } finally {
+    win.sessionStorage.getItem = origGetItem;
+  }
 
   // 4) Caps: > PENDING_SENDS_MAX_THREADS evicts oldest threads in storage.
   sessionCache.clearSessionCache();
@@ -714,6 +733,245 @@ test("SessionView: a send that fails after switching away is removed from cache 
 
     assert.deepEqual(sessionCache.getCachedPendingSends("t-fail"), []);
     assert.equal(win.sessionStorage.getItem(sessionCache.PENDING_SENDS_STORAGE_KEY), null);
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+    globalThis.fetch = savedFetch;
+    sessionCache.clearSessionCache();
+  }
+});
+
+test("SessionView: send -> leave -> return (reopened view) -> original send fails removes bubble from reopened view", async () => {
+  sessionCache.clearSessionCache();
+  sessionCache.setSessionCacheUser("alice|admin|1");
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const savedFetch = globalThis.fetch;
+
+  let failFirstPrompt!: () => void;
+  const promptGate = new Promise<void>((r) => { failFirstPrompt = r; });
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes("/prompt")) {
+      await promptGate;
+      return new Response(JSON.stringify({ error: "Harness offline" }), { status: 500 });
+    }
+    if (url.includes("/transcript")) {
+      return new Response(JSON.stringify({
+        items: [{ id: "a1", role: "assistant", text: "Working on task" }],
+        live_cursor: "c1",
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({
+      session: { harness: "agy", model: "gemini", cwd: "/tmp", closed_at: null },
+      pane: null,
+    }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    // 1) Mount View A on t-reopen and send a message (POST /prompt stays in flight).
+    await act(async () => {
+      root.render(React.createElement(SessionView, {
+        key: "t-reopen-a",
+        threadId: "t-reopen",
+        harnessId: "agy",
+        status: "working",
+        liveTick: "1",
+        showTerminal: false,
+        cacheScopeKey: "alice|admin|1",
+      }));
+    });
+    await flushMicrotasks();
+
+    await act(async () => {
+      submitComposer(container, "Steer that will fail after reopen");
+    });
+    const sendBtn = findSendButton(container);
+    await act(async () => { sendBtn.click(); });
+    assert.ok(container.textContent?.includes("Steer that will fail after reopen"));
+
+    // 2) Switch away to another thread (unmounts View A).
+    await act(async () => {
+      root.render(React.createElement(SessionView, {
+        key: "t-other",
+        threadId: "t-other",
+        harnessId: "agy",
+        status: "idle",
+        liveTick: "1",
+        showTerminal: false,
+        cacheScopeKey: "alice|admin|1",
+      }));
+    });
+    await flushMicrotasks();
+
+    // 3) Return to t-reopen (mounts View B with the cached pending bubble) before View A's POST finishes.
+    await act(async () => {
+      root.render(React.createElement(SessionView, {
+        key: "t-reopen-b",
+        threadId: "t-reopen",
+        harnessId: "agy",
+        status: "working",
+        liveTick: "2",
+        showTerminal: false,
+        cacheScopeKey: "alice|admin|1",
+      }));
+    });
+    await flushMicrotasks();
+    const pendingBubbles = () => [...container.querySelectorAll<HTMLDivElement>("div")].filter(
+      (el) => el.style.opacity === "0.85" && el.textContent?.includes("Steer that will fail after reopen"),
+    );
+    assert.equal(pendingBubbles().length, 1);
+
+    // 4) Original View A's POST now fails -> View B immediately drops the pending bubble (UnsentMessages recovery takes over) and never re-saves it.
+    failFirstPrompt();
+    await flushMicrotasks();
+
+    assert.equal(pendingBubbles().length, 0);
+    assert.deepEqual(sessionCache.getCachedPendingSends("t-reopen"), []);
+    assert.equal(win.sessionStorage.getItem(sessionCache.PENDING_SENDS_STORAGE_KEY), null);
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+    globalThis.fetch = savedFetch;
+    sessionCache.clearSessionCache();
+  }
+});
+
+test("SessionView: denied / no_session 404 clears pendingSends from React state, cache, and sessionStorage", async () => {
+  sessionCache.clearSessionCache();
+  sessionCache.setSessionCacheUser("alice|admin|1");
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const savedFetch = globalThis.fetch;
+
+  const now = Date.now();
+  sessionCache.setCachedPendingSends("t-denied", [
+    { id: "p-stale", text: "Stale bubble on missing session", need: 1, sentAt: now },
+  ], now);
+
+  globalThis.fetch = (async () => (
+    new Response(JSON.stringify({ error: "This chat has no session", code: "no_session" }), { status: 404 })
+  )) as typeof fetch;
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(SessionView, {
+        key: "t-denied",
+        threadId: "t-denied",
+        harnessId: "claude",
+        status: "idle",
+        liveTick: "1",
+        showTerminal: false,
+        cacheScopeKey: "alice|admin|1",
+      }));
+    });
+    await flushMicrotasks();
+
+    assert.equal(container.textContent?.includes("Stale bubble on missing session"), false);
+    assert.deepEqual(sessionCache.getCachedPendingSends("t-denied"), []);
+    assert.equal(win.sessionStorage.getItem(sessionCache.PENDING_SENDS_STORAGE_KEY), null);
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+    globalThis.fetch = savedFetch;
+    sessionCache.clearSessionCache();
+  }
+});
+
+test("SessionView: file reset with fewer user turns than previous log rebases once without dropping waiting pendingSends", async () => {
+  sessionCache.clearSessionCache();
+  sessionCache.setSessionCacheUser("alice|admin|1");
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const savedFetch = globalThis.fetch;
+
+  const now = Date.now();
+  sessionCache.setCachedSession("t-file-reset", {
+    session: { harness: "claude", model: "claude-opus-5-5", cwd: "/tmp", closed_at: null },
+    pane: null,
+    items: [
+      { id: "u1", role: "user", text: "first" },
+      { id: "a1", role: "assistant", text: "ok" },
+      { id: "u2", role: "user", text: "second" },
+      { id: "a2", role: "assistant", text: "working" },
+    ],
+    beforeCursor: null,
+    liveCursor: "c1",
+    noTranscript: false,
+    fetchedAt: now,
+    infoFetchedAt: now,
+  });
+  sessionCache.setCachedPendingSends("t-file-reset", [
+    { id: "p-later", text: "after reset message", need: 3, after: "a2", ahead: 0, sentAt: now },
+  ], now);
+
+  let resetNow = false;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes("/transcript")) {
+      if (!resetNow) {
+        return new Response(JSON.stringify({
+          items: [
+            { id: "u1", role: "user", text: "first" },
+            { id: "a1", role: "assistant", text: "ok" },
+            { id: "u2", role: "user", text: "second" },
+            { id: "a2", role: "assistant", text: "working" },
+          ],
+          live_cursor: "c1",
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        items: [{ id: "n1", role: "assistant", text: "fresh log" }],
+        live_cursor: "c2",
+        reset: true,
+        reset_reason: "file",
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({
+      session: { harness: "claude", model: "claude-opus-5-5", cwd: "/tmp", closed_at: null },
+      pane: null,
+    }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(SessionView, {
+        key: "t-file-reset",
+        threadId: "t-file-reset",
+        harnessId: "claude",
+        status: "working",
+        liveTick: "1",
+        showTerminal: false,
+        cacheScopeKey: "alice|admin|1",
+      }));
+    });
+    await flushMicrotasks();
+    assert.ok(container.textContent?.includes("after reset message"));
+
+    resetNow = true;
+    await act(async () => {
+      root.render(React.createElement(SessionView, {
+        key: "t-file-reset",
+        threadId: "t-file-reset",
+        harnessId: "claude",
+        status: "working",
+        liveTick: "2",
+        showTerminal: false,
+        cacheScopeKey: "alice|admin|1",
+      }));
+    });
+    await flushMicrotasks(220);
+
+    assert.ok(container.textContent?.includes("fresh log"));
+    assert.ok(container.textContent?.includes("after reset message"));
+    const rebased = sessionCache.getCachedPendingSends("t-file-reset");
+    assert.equal(rebased.length, 1);
+    assert.equal(rebased[0].need, 1);
+    assert.equal(rebased[0].after, undefined);
   } finally {
     await act(async () => { root.unmount(); });
     container.remove();

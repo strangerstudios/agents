@@ -353,3 +353,39 @@ test("rebaseOnReset, rebasePendingSends, and rebaseAfterReset handle coalesced u
   assert.deepEqual(rebaseOnReset(pending, prevCoalesced, [...prevCoalesced, { id: "a1", role: "assistant", text: "done" }], "rewrite"), []);
   assert.deepEqual(rebaseOnReset(pending, prevCoalesced, [{ id: "n1", role: "assistant", text: "fresh" }], "file"), []);
 });
+
+test("filterWaitingPendingSends retires a delivered send when its anchor scrolled past a 300-row window", () => {
+  const sentAt = Date.parse("2027-01-01T12:00:10.400Z");
+  const pending = [{ id: "p1", text: "please check the logs", need: 4, after: "t59", ahead: 0, sentAt }];
+  // Simulate a 300-row reload tail where anchor t59 fell off the front and only the delivered steer is a user row.
+  const window300: Array<{ id: string; role: string; text: string; ts?: string | null }> = [];
+  for (let i = 0; i < 299; i++) {
+    window300.push({ id: `tool-${i}`, role: "tool", text: "", ts: "2027-01-01T12:00:11.000Z" });
+  }
+  // Whole-second timestamp rounding (10.000Z vs 10.400Z sentAt) is within the 5s tolerance.
+  window300.push({ id: "u-delivered", role: "user", text: "please check the logs", ts: "2027-01-01T12:00:10Z" });
+  assert.deepEqual(filterWaitingPendingSends(pending, window300), []);
+});
+
+test("filterWaitingPendingSends ignores repeated text before sentAt or without ts when anchor is missing", () => {
+  const sentAt = Date.parse("2027-01-01T12:05:00.000Z");
+  const pending = [{ id: "p-yes", text: "yes", need: 4, after: "t59", ahead: 0, sentAt }];
+
+  // Older identical text before sentAt must NOT falsely retire the pending send.
+  const olderOnly = [
+    { id: "u-old", role: "user", text: "yes", ts: "2027-01-01T12:04:00.000Z" },
+    { id: "u-nots", role: "user", text: "yes", ts: null },
+  ];
+  assert.deepEqual(filterWaitingPendingSends(pending, olderOnly).map((p: { id: string }) => p.id), ["p-yes"]);
+
+  // Duplicate sends match sequentially one-for-one against post-sentAt rows.
+  const dupPending = [
+    { id: "p1", text: "yes", need: 4, after: "t59", ahead: 0, sentAt },
+    { id: "p2", text: "yes", need: 5, after: "t59", ahead: 1, sentAt },
+  ];
+  const oneLanded = [
+    ...olderOnly,
+    { id: "u-new", role: "user", text: "yes", ts: "2027-01-01T12:05:02.000Z" },
+  ];
+  assert.deepEqual(filterWaitingPendingSends(dupPending, oneLanded).map((p: { id: string }) => p.id), ["p2"]);
+});

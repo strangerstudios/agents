@@ -34,6 +34,14 @@ function norm(text: string): string {
 }
 
 const SENDER_TAG = /^\[From [^\]\r\n]{1,80}\] /;
+// Small skew/rounding margin when comparing harness row timestamps (sometimes whole seconds) against client sentAt.
+const SENT_AT_SKEW_MS = 5000;
+
+function parseTsMs(ts: string | null | undefined): number | null {
+  if (!ts) return null;
+  const n = Date.parse(ts);
+  return Number.isFinite(n) ? n : null;
+}
 
 /** Split text into normalized non-empty lines, stripping attachment labels and sender tags. */
 function normLines(text: string): string[] {
@@ -60,12 +68,13 @@ function findSliceIndex(haystack: ReadonlyArray<string>, needle: ReadonlyArray<s
 
 /**
  * Filter pending sends that are still waiting on the transcript. Matches each send's
- * normalized lines sequentially against user rows after its anchor so multiple sends
+ * normalized lines sequentially against user rows after its anchor (or rows at/after
+ * `sentAt` when the anchor scrolled out of the loaded window) so multiple sends
  * coalesced into one harness turn all retire together, falling back to row counting.
  */
 export function filterWaitingPendingSends(
   pending: ReadonlyArray<PendingSend>,
-  items: ReadonlyArray<Row & { text?: string }>,
+  items: ReadonlyArray<Row & { text?: string; ts?: string | null }>,
 ): PendingSend[] {
   if (!pending.length) return [];
   const rowLines = new Map<number, string[]>();
@@ -81,16 +90,26 @@ export function filterWaitingPendingSends(
   const kept: PendingSend[] = [];
   for (const p of pending) {
     let startIdx = -1;
+    let minTsMs: number | null = null;
     if (p.after === null) startIdx = 0;
     else if (p.after !== undefined) {
       const at = items.findIndex((it) => it.id === p.after);
       if (at >= 0) startIdx = at + 1;
+    }
+    // Anchor scrolled past the loaded tail window: gate text matching by send time so older repeats don't match.
+    if (startIdx < 0 && typeof p.sentAt === "number" && Number.isFinite(p.sentAt)) {
+      startIdx = 0;
+      minTsMs = p.sentAt - SENT_AT_SKEW_MS;
     }
     const pLines = normLines(p.text);
     let matched = false;
     if (startIdx >= 0 && pLines.length > 0) {
       for (let i = startIdx; i < items.length; i++) {
         if (items[i].role !== "user" || typeof items[i].text !== "string") continue;
+        if (minTsMs !== null) {
+          const rowTs = parseTsMs(items[i].ts);
+          if (rowTs === null || rowTs < minTsMs) continue;
+        }
         const pos = consumed.get(i) ?? 0;
         const at = findSliceIndex(linesAt(i), pLines, pos);
         if (at >= 0) {
