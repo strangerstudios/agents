@@ -281,10 +281,10 @@ function ensureTaskLedgerSchema(db: Database.Database): void {
  * change a CHECK, so an older orchestrator_events is rebuilt once; nothing references the table.
  */
 function widenEventTypes(db: Database.Database): void {
-  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'orchestrator_events'").get() as { sql: string } | undefined;
-  if (!row || row.sql.includes("worker_stalled")) return;
   const cols = "id, orchestrator_thread_id, worker_thread_id, user_id, event_type, summary, source_key, created_at, delivered_at, expires_at, attempts, next_attempt_at, outcome";
   db.transaction(() => {
+    const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'orchestrator_events'").get() as { sql: string } | undefined;
+    if (!row || row.sql.includes("worker_stalled")) return;
     db.exec(`
       CREATE TABLE orchestrator_events_new (
         id TEXT PRIMARY KEY,
@@ -301,7 +301,10 @@ function widenEventTypes(db: Database.Database): void {
         next_attempt_at INTEGER NOT NULL DEFAULT 0,
         outcome TEXT
       );
-      INSERT INTO orchestrator_events_new (${cols}) SELECT ${cols} FROM orchestrator_events;
+      INSERT INTO orchestrator_events_new (${cols})
+      SELECT ${cols} FROM orchestrator_events
+       WHERE orchestrator_thread_id IN (SELECT id FROM threads)
+         AND (worker_thread_id IS NULL OR worker_thread_id IN (SELECT id FROM threads));
       DROP TABLE orchestrator_events;
       ALTER TABLE orchestrator_events_new RENAME TO orchestrator_events;
       CREATE INDEX IF NOT EXISTS idx_orch_events_pending ON orchestrator_events(orchestrator_thread_id, delivered_at);

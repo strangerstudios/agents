@@ -11,15 +11,32 @@
  * In-process timers: a restart in that window skips the check, and the heartbeat's
  * "idle, never got its prompt" flag is the backstop.
  */
-import { getDb } from "@/lib/db";
+import { getDb, getThread } from "@/lib/db";
 import * as herdr from "@/lib/sessions/herdr.js";
-import { getSession, type AgentSession } from "@/lib/sessions/service";
+import { claimPendingPrompt, getSession, type AgentSession } from "@/lib/sessions/service";
 import { sessionLive } from "@/lib/sessions/watcher";
 
 export const FIRST_PROMPT_CHECK_MS = 60_000;
 
 type Pending = { prompt: string; attempt: number; timer: ReturnType<typeof setTimeout>; createdAt: string };
 const pending = new Map<string, Pending>();
+/** Sessions observed entering a busy/done status since their created_at, so fast turns count as landed even without a readable transcript. */
+const seenActive = new Set<string>();
+
+const sessionKey = (threadId: string, createdAt: string | null | undefined) => `${threadId}:${createdAt ?? ""}`;
+
+function stampMs(stamp: string | null | undefined): number | null {
+  if (!stamp) return null;
+  const ms = Date.parse(stamp.includes("T") ? stamp : `${stamp.replace(" ", "T")}Z`);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** Record that a session reached a non-idle/non-unknown status (working, blocked, done) since its start. */
+export function noteFirstPromptActivity(threadId: string, createdAt: string | null | undefined, status: string | null | undefined): void {
+  if (status === "working" || status === "blocked" || status === "done") {
+    seenActive.add(sessionKey(threadId, createdAt));
+  }
+}
 
 export type LandedCheck = (s: AgentSession) => Promise<boolean>;
 
@@ -28,6 +45,11 @@ export async function firstPromptLanded(s: AgentSession): Promise<boolean> {
   if (s.pending_prompt) return false;
   const status = sessionLive(s.thread_id)?.status ?? s.last_status;
   if (status === "working" || status === "blocked" || status === "done") return true;
+  if (seenActive.has(sessionKey(s.thread_id, s.created_at))) return true;
+  // A fast turn that already went working -> idle records last_reply_at even if the transcript isn't readable.
+  const replyMs = stampMs(getThread(s.thread_id)?.last_reply_at);
+  const createdMs = stampMs(s.created_at);
+  if (replyMs !== null && (createdMs === null || replyMs >= createdMs)) return true;
   try {
     const file = s.transcript_path ? { source: s.transcript_source, path: s.transcript_path } : await herdr.paneSessionFile(s.pane_id, s.herdr_server);
     if (file?.path && await herdr.firstUserPrompt(file, s.herdr_server)) return true;
@@ -50,15 +72,32 @@ async function defaultAgentInPane(s: AgentSession): Promise<boolean> {
   return !!panes.find((p) => p.pane_id === s.pane_id)?.agent;
 }
 
-async function defaultResend(s: AgentSession, prompt: string): Promise<void> {
-  // Take it off the queue first so the watcher can't flush it a second time.
-  getDb().prepare("UPDATE agent_sessions SET pending_prompt = NULL WHERE thread_id = ?").run(s.thread_id);
+type PromptPaster = (paneId: string, prompt: string, clientId: string, server: string | null) => Promise<unknown>;
+const defaultPaste: PromptPaster = (paneId, prompt, clientId, server) => herdr.promptPane(paneId, prompt, clientId, server);
+
+/**
+ * Resend a session's first prompt, atomically claiming any queued pending_prompt first so
+ * flushPendingPrompt and the 60s watchdog can never both paste the same queued brief.
+ * Returns false if pending_prompt was already claimed by another caller.
+ */
+export async function resendFirstPrompt(s: AgentSession, prompt: string, paste: PromptPaster = defaultPaste): Promise<boolean> {
+  const claimed = claimPendingPrompt(s.thread_id);
+  // If the prompt was still queued when we checked, only the caller that atomically claims it may paste.
+  if (s.pending_prompt && !claimed) return false;
+  const text = claimed ?? prompt;
   try {
-    await herdr.promptPane(s.pane_id, prompt, `first-prompt-retry:${s.thread_id}`, s.herdr_server);
+    await paste(s.pane_id, text, `first-prompt-retry:${s.thread_id}`, s.herdr_server);
+    return true;
   } catch (err) {
-    getDb().prepare("UPDATE agent_sessions SET pending_prompt = ? WHERE thread_id = ? AND pending_prompt IS NULL").run(prompt, s.thread_id);
+    if (claimed) {
+      getDb().prepare("UPDATE agent_sessions SET pending_prompt = ? WHERE thread_id = ? AND pending_prompt IS NULL").run(claimed, s.thread_id);
+    }
     throw err;
   }
+}
+
+async function defaultResend(s: AgentSession, prompt: string): Promise<void> {
+  await resendFirstPrompt(s, prompt);
 }
 
 async function defaultStalled(threadId: string, detail: string): Promise<void> {
@@ -115,5 +154,11 @@ export function forgetFirstPrompt(threadId?: string): void {
     if (threadId && id !== threadId) continue;
     clearTimeout(p.timer);
     pending.delete(id);
+  }
+  if (!threadId) {
+    seenActive.clear();
+  } else {
+    const prefix = `${threadId}:`;
+    for (const k of seenActive) if (k.startsWith(prefix)) seenActive.delete(k);
   }
 }

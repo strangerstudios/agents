@@ -110,6 +110,8 @@ export type HeartbeatWorker = {
   quietMinutes: number | null;
   line: string;
   flags: HeartbeatFlag[];
+  /** Session start timestamp for keying per-session landing checks across restarts. */
+  sessionCreatedAt?: string;
 };
 
 export type HeartbeatSnapshot = {
@@ -152,10 +154,12 @@ export function heartbeatSnapshot(threadId: string, userId: number, opts: { now?
       if (w.expectedMinutes && minutes > w.expectedMinutes) flags.push("over_time");
       if (activityAt && now - activityAt >= STUCK_AFTER_MS) flags.push("stuck");
       running.push({ workerThreadId: w.workerThreadId, title: w.title, status: w.status, minutes, expectedMinutes: w.expectedMinutes, quietMinutes, line: w.preview, flags });
-    } else if (w.status === "idle" && neverReplied.has(w.workerThreadId) && !landedWorkers.has(w.workerThreadId)) {
-      const startedAt = stampMs(neverReplied.get(w.workerThreadId)) ?? now;
+    } else if (w.status === "idle" && neverReplied.has(w.workerThreadId)) {
+      const createdAt = neverReplied.get(w.workerThreadId)!;
+      if (landedWorkers.has(landedKey(w.workerThreadId, createdAt))) continue;
+      const startedAt = stampMs(createdAt) ?? now;
       if (now - startedAt < UNPROMPTED_AFTER_MS) continue;
-      unprompted.push({ workerThreadId: w.workerThreadId, title: w.title, status: w.status, minutes: mins(now - startedAt), expectedMinutes: w.expectedMinutes, quietMinutes: null, line: w.preview, flags: ["no_prompt"] });
+      unprompted.push({ workerThreadId: w.workerThreadId, title: w.title, status: w.status, minutes: mins(now - startedAt), expectedMinutes: w.expectedMinutes, quietMinutes: null, line: w.preview, flags: ["no_prompt"], sessionCreatedAt: createdAt });
     } else if (w.status === "idle" || w.status === "ended") {
       const at = stampMs(w.updatedAt);
       if (at === null || opts.finishedSince === undefined) continue;
@@ -168,27 +172,31 @@ export function heartbeatSnapshot(threadId: string, userId: number, opts: { now?
   return { running, finished, unprompted, oldestRunningSince: oldest };
 }
 
-/** Workers with an open session and no finished turn yet, mapped to when the session started. */
+/** Workers with an open session expecting an initial prompt and no finished turn yet, mapped to when the session started. */
 function neverRepliedWorkers(threadId: string): Map<string, string> {
   const rows = getDb().prepare(`
     SELECT ow.worker_thread_id AS id, s.created_at
       FROM orchestrator_workers ow
       JOIN threads t ON t.id = ow.worker_thread_id
       JOIN agent_sessions s ON s.thread_id = ow.worker_thread_id
-     WHERE ow.orchestrator_thread_id = ? AND s.closed_at IS NULL AND s.pane_id != '' AND t.last_reply_at IS NULL
+     WHERE ow.orchestrator_thread_id = ? AND s.closed_at IS NULL AND s.pane_id != '' AND s.prompt_expected = 1 AND t.last_reply_at IS NULL
   `).all(threadId) as Array<{ id: string; created_at: string }>;
   return new Map(rows.map((r) => [r.id, r.created_at]));
 }
 
-/** Workers whose first prompt was seen landing; it never un-lands, so they're not checked again. */
+/** Worker sessions (`threadId:createdAt`) whose first prompt was seen landing; it never un-lands for that session. */
 const landedWorkers = new Set<string>();
+const landedKey = (threadId: string, createdAt: string | null | undefined) => `${threadId}:${createdAt ?? ""}`;
 
 /** Keep only the unprompted workers whose first prompt really didn't land (session file and status checked). */
 export async function confirmUnprompted(list: HeartbeatWorker[], landed: (threadId: string) => Promise<boolean> = defaultLanded): Promise<HeartbeatWorker[]> {
   const out: HeartbeatWorker[] = [];
   for (const w of list) {
-    if (await landed(w.workerThreadId)) landedWorkers.add(w.workerThreadId);
-    else out.push(w);
+    if (await landed(w.workerThreadId)) {
+      landedWorkers.add(landedKey(w.workerThreadId, w.sessionCreatedAt ?? getSession(w.workerThreadId)?.created_at));
+    } else {
+      out.push(w);
+    }
   }
   return out;
 }
@@ -283,6 +291,10 @@ export async function deliverHeartbeat(threadId: string, opts: { now?: number; s
     board: boardSummaryLine(buildSessionBoard(threadId, due.userId)),
   });
   const sent = await withWakeSlot(threadId, async (): Promise<HeartbeatResult> => {
+    // Re-verify after confirmUnprompted's async checks so we never paste into a busy orchestrator or ahead of pending wakes.
+    const liveState = orchestratorState(threadId);
+    if (liveState !== "quiet") return { status: liveState };
+    if (hasPendingOrchestratorEvents(threadId, now)) return { status: "not_due", reason: "events_pending" };
     // Marked before the send so a restart mid-send doesn't repeat it.
     markHeartbeat(threadId, now);
     try {

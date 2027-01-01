@@ -16,6 +16,7 @@ import type * as HeartbeatModule from "../lib/orchestrator/heartbeat";
 import type * as BoardModule from "../lib/orchestrator/board";
 import type * as EventsModule from "../lib/orchestrator/events";
 import type * as FirstPromptModule from "../lib/sessions/first-prompt";
+import type * as SessionServiceModule from "../lib/sessions/service";
 import type * as ContextModule from "../lib/orchestrator/context";
 import type * as RolloverModule from "../lib/orchestrator/rollover";
 import type * as AppMessagesModule from "../lib/sessions/app-messages";
@@ -36,6 +37,7 @@ const hb: typeof HeartbeatModule = await import("../lib/orchestrator/heartbeat" 
 const board: typeof BoardModule = await import("../lib/orchestrator/board" + ".ts");
 const events: typeof EventsModule = await import("../lib/orchestrator/events" + ".ts");
 const fp: typeof FirstPromptModule = await import("../lib/sessions/first-prompt" + ".ts");
+const { claimPendingPrompt }: typeof SessionServiceModule = await import("../lib/sessions/service" + ".ts");
 const ctx: typeof ContextModule = await import("../lib/orchestrator/context" + ".ts");
 const { carryOrchestrationOnSplit }: typeof RolloverModule = await import("../lib/orchestrator/rollover" + ".ts");
 const { appMessageOf, foldedReminderReplies }: typeof AppMessagesModule = await import("../lib/sessions/app-messages" + ".ts");
@@ -284,8 +286,103 @@ test("first prompt: the real landed check reads the queue and the pane status", 
   assert.equal(await fp.firstPromptLanded(get()), true);
 });
 
-test("worker_stalled: older events tables are widened in place, and a stalled event wakes the orchestrator", async () => {
+test("first prompt: worker went idle after a quick turn with no readable transcript is treated as landed and NOT resent", async () => {
+  const now = Date.now();
+  // Case A: quick turn recorded last_reply_at >= created_at, now idle with no transcript path.
+  worker("o-fp", "w-fp-quick", "idle", { created: now - 30_000, replied: now - 5_000 });
+  const getQuick = () => db.prepare("SELECT * FROM agent_sessions WHERE thread_id = 'w-fp-quick'").get() as Parameters<typeof fp.firstPromptLanded>[0];
+  assert.equal(await fp.firstPromptLanded(getQuick()), true);
+  let resent = 0;
+  assert.equal(
+    await fp.checkFirstPrompt("w-fp-quick", "brief", 1, getQuick().created_at, {
+      agentInPane: async () => true,
+      resend: async () => { resent++; },
+    }),
+    "landed",
+  );
+  assert.equal(resent, 0);
+
+  // Case B: reused thread with an older last_reply_at from a prior session does NOT mask a fresh session.
+  worker("o-fp", "w-fp-reused", "idle", { created: now, replied: now - 60 * MIN });
+  const getReused = () => db.prepare("SELECT * FROM agent_sessions WHERE thread_id = 'w-fp-reused'").get() as Parameters<typeof fp.firstPromptLanded>[0];
+  assert.equal(await fp.firstPromptLanded(getReused()), false);
+
+  // Case C: watcher observed a non-idle transition (working -> idle) without last_reply_at or transcript.
+  worker("o-fp", "w-fp-trans", "idle", { created: now - 20_000 });
+  const getTrans = () => db.prepare("SELECT * FROM agent_sessions WHERE thread_id = 'w-fp-trans'").get() as Parameters<typeof fp.firstPromptLanded>[0];
+  assert.equal(await fp.firstPromptLanded(getTrans()), false);
+  fp.noteFirstPromptActivity("w-fp-trans", getTrans().created_at, "working");
+  assert.equal(await fp.firstPromptLanded(getTrans()), true);
+  // A restarted session (new created_at) does not inherit the old session's activity flag.
+  db.prepare("UPDATE agent_sessions SET created_at = ? WHERE thread_id = 'w-fp-trans'").run(stamp(now + 1000));
+  assert.equal(await fp.firstPromptLanded(getTrans()), false);
+});
+
+test("first prompt: atomic pending_prompt claim prevents double-pasting when flush and watchdog race", async () => {
+  worker("o-fp", "w-fp-race", "idle");
+  db.prepare("UPDATE agent_sessions SET pending_prompt = 'build feature X' WHERE thread_id = 'w-fp-race'").run();
+  // Snapshot taken by watchdog before flush clears pending_prompt.
+  const staleSnap = db.prepare("SELECT * FROM agent_sessions WHERE thread_id = 'w-fp-race'").get() as Parameters<typeof fp.resendFirstPrompt>[0];
+  assert.equal(staleSnap.pending_prompt, "build feature X");
+
+  // Concurrent flushPendingPrompt atomically claims the queued prompt first.
+  const firstClaim = claimPendingPrompt("w-fp-race");
+  const secondClaim = claimPendingPrompt("w-fp-race");
+  assert.equal(firstClaim, "build feature X");
+  assert.equal(secondClaim, null);
+
+  // Now the watchdog reaches resendFirstPrompt with its stale snapshot: it must NOT paste a second time.
+  const pasted: string[] = [];
+  const didPaste = await fp.resendFirstPrompt(staleSnap, "build feature X", async (_pane, text) => { pasted.push(text); });
+  assert.equal(didPaste, false);
+  assert.equal(pasted.length, 0);
+
+  // Conversely, when the brief was never queued (pending_prompt already NULL — swallowed initial paste), resend DOES paste once.
+  const unqueuedSnap = db.prepare("SELECT * FROM agent_sessions WHERE thread_id = 'w-fp-race'").get() as Parameters<typeof fp.resendFirstPrompt>[0];
+  assert.equal(unqueuedSnap.pending_prompt, null);
+  const didResend = await fp.resendFirstPrompt(unqueuedSnap, "build feature X", async (_pane, text) => { pasted.push(text); });
+  assert.equal(didResend, true);
+  assert.deepEqual(pasted, ["build feature X"]);
+});
+
+test("heartbeat: skips promptless workers, rechecks busy state inside wake slot, and keys landed cache by session", async () => {
+  const now = Date.now();
+  orchestrator("o-hb7");
+  // Promptless worker (prompt_expected = 0): never flagged as unprompted.
+  worker("o-hb7", "w-hb7-noprompt", "idle", { created: now - 10 * MIN });
+  db.prepare("UPDATE agent_sessions SET prompt_expected = 0 WHERE thread_id = 'w-hb7-noprompt'").run();
+  assert.equal(hb.heartbeatSnapshot("o-hb7", 1, { now }).unprompted.length, 0);
+  assert.deepEqual(hb.heartbeatDue("o-hb7", now), { due: false, reason: "no_workers" });
+
+  // Prompted worker whose session is confirmed landed; restarting the session (new created_at) checks freshly.
+  worker("o-hb7", "w-hb7-restart", "idle", { created: now - 10 * MIN });
+  const snap1 = hb.heartbeatSnapshot("o-hb7", 1, { now });
+  assert.deepEqual(snap1.unprompted.map((w) => w.workerThreadId), ["w-hb7-restart"]);
+  assert.deepEqual(await hb.confirmUnprompted(snap1.unprompted, async () => true), []);
+  // Same session stays cached as landed.
+  assert.equal(hb.heartbeatSnapshot("o-hb7", 1, { now }).unprompted.length, 0);
+  // New session on the same thread (different created_at) is checked freshly.
+  db.prepare("UPDATE agent_sessions SET created_at = ? WHERE thread_id = 'w-hb7-restart'").run(stamp(now - 5 * MIN));
+  assert.deepEqual(hb.heartbeatSnapshot("o-hb7", 1, { now }).unprompted.map((w) => w.workerThreadId), ["w-hb7-restart"]);
+
+  // Orchestrator goes busy while confirmUnprompted is awaiting: recheck inside withWakeSlot aborts without sending.
+  const sent: string[] = [];
+  const res = await hb.deliverHeartbeat("o-hb7", {
+    now,
+    landed: async () => {
+      db.prepare("UPDATE agent_sessions SET last_status = 'working' WHERE thread_id = 'o-hb7'").run();
+      return false;
+    },
+    send: async (_t, text) => { sent.push(text); },
+  });
+  assert.deepEqual(res, { status: "busy" });
+  assert.equal(sent.length, 0);
+  assert.equal(hb.getHeartbeatSettings("o-hb7").lastHeartbeatAt, null);
+});
+
+test("worker_stalled: older events tables are widened in place (even with foreign_keys=ON and orphan rows), and a stalled event wakes the orchestrator", async () => {
   const old = new Database(":memory:");
+  old.pragma("foreign_keys = OFF");
   old.exec(`
     CREATE TABLE threads (id TEXT PRIMARY KEY, user_id INTEGER);
     CREATE TABLE thread_marks (user_id INTEGER, thread_id TEXT, archived_at TEXT);
@@ -297,11 +394,15 @@ test("worker_stalled: older events tables are widened in place, and a stalled ev
       expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0, outcome TEXT);
     INSERT INTO threads VALUES ('o', 1), ('w', 1);
     INSERT INTO orchestrator_events (id, orchestrator_thread_id, worker_thread_id, user_id, event_type, summary, source_key, created_at, expires_at)
-      VALUES ('e1', 'o', 'w', 1, 'worker_done', 's', 'k1', 1, 2);
+      VALUES ('e1', 'o', 'w', 1, 'worker_done', 's', 'k1', 1, 2),
+             ('e-null-w', 'o', NULL, 1, 'worker_done', 's', 'k-null', 1, 2),
+             ('e-orphan-o', 'missing-o', 'w', 1, 'worker_done', 's', 'k-oo', 1, 2),
+             ('e-orphan-w', 'o', 'missing-w', 1, 'worker_done', 's', 'k-ow', 1, 2);
   `);
+  old.pragma("foreign_keys = ON");
   ensureOrchestratorSchema(old);
   ensureOrchestratorSchema(old);
-  assert.equal((old.prepare("SELECT COUNT(*) AS n FROM orchestrator_events").get() as { n: number }).n, 1);
+  assert.equal((old.prepare("SELECT COUNT(*) AS n FROM orchestrator_events").get() as { n: number }).n, 2);
   old.prepare("INSERT INTO orchestrator_events (id, orchestrator_thread_id, worker_thread_id, user_id, event_type, summary, source_key, created_at, expires_at) VALUES ('e2', 'o', 'w', 1, 'worker_stalled', 's', 'k2', 1, 2)").run();
   assert.ok(old.prepare("SELECT 1 FROM sqlite_master WHERE name = 'idx_orch_events_pending'").get());
 

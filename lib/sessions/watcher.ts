@@ -18,6 +18,7 @@ import { noteOrchestratorTurn } from "@/lib/orchestrator/nudges";
 import { isDismissalOnly } from "@/lib/orchestrator/unfiled-ask";
 import { DONE_DEBOUNCE_MS, hasPendingOrchestratorEvents, noteWorkerEdge, orchestratorWakeHeartbeat, scheduleOrchestratorWake } from "@/lib/orchestrator/events";
 import { orchestratorHeartbeatTick } from "@/lib/orchestrator/heartbeat";
+import { noteFirstPromptActivity } from "./first-prompt";
 import { wrapUpReply } from "./wrap-up";
 import { decisionModeOf, decisionsEnabled, orchestratorEnabled, threadTakesDecisionFences } from "@/lib/orchestrator/enabled";
 import { backfillPostCompactionContext, noteCompactionItems } from "@/lib/orchestrator/compaction-watch";
@@ -264,6 +265,7 @@ async function pollServer(server: string | null, rows: AgentSession[]): Promise<
       if (!cur || cur.closed_at) { live.delete(s.thread_id); continue; }
       if (cur.transcript_path) { try { await retitleFromSessionFile(s.thread_id, { source: cur.transcript_source, path: cur.transcript_path }, { server: cur.herdr_server }); } catch { /* keep the title */ } }
       const next = summarize(pane);
+      noteFirstPromptActivity(s.thread_id, cur.created_at, next.status);
       // Past the startup dialog: send the first prompt that was waiting.
       if (s.pending_prompt && (next.status === "idle" || next.status === "done")) void flushPendingPrompt(s.thread_id);
       else if (s.pending_prompt) resetPendingPromptRefusals(s.thread_id);

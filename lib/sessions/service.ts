@@ -73,6 +73,8 @@ export type AgentSession = {
   transcript_source: string | null;
   transcript_path: string | null;
   last_status: string | null;
+  status_since?: string | null;
+  prompt_expected?: number;
   terminal_id: string | null;
   client_id: string | null;
   native_session_id: string | null;
@@ -341,7 +343,7 @@ export async function startSession(opts: {
   const reserved = prev
     ? db.prepare(
       `UPDATE agent_sessions SET pane_id = '', tab_id = NULL, herdr_workspace_id = NULL, terminal_id = NULL, client_id = ?,
-         created_at = strftime('%Y-%m-%d %H:%M:%f', 'now'), closed_at = NULL, pending_prompt = NULL, last_status = NULL
+         created_at = strftime('%Y-%m-%d %H:%M:%f', 'now'), closed_at = NULL, pending_prompt = NULL, last_status = NULL, status_since = NULL
        WHERE thread_id = ? AND herdr_server IS ? AND (closed_at IS NOT NULL
          OR (pane_id = '' AND created_at < strftime('%Y-%m-%d %H:%M:%f', 'now', '-5 minutes')))`,
     ).run(clientId, opts.threadId, server)
@@ -432,8 +434,8 @@ export async function startSession(opts: {
   try {
     saved = db.prepare(
       `UPDATE agent_sessions SET pane_id = ?, tab_id = ?, herdr_workspace_id = ?, terminal_id = ?, harness = ?, model = ?, effort = ?,
-         cwd = ?, workspace_id = ?, agent_id = ?, skip_permissions = ?, decision_mode = ? WHERE thread_id = ? AND client_id = ?`,
-    ).run(created.pane_id, created.tab_id ?? null, created.workspace_id ?? null, created.terminal_id ?? null, created.harness, created.model ?? null, created.effort ?? effort, created.cwd, opts.workspace?.id ?? null, opts.agentSlug ?? null, (opts.skipPermissions ?? true) ? 1 : 0, decisionCards ? SESSION_DECISION_MODE : null, opts.threadId, clientId).changes;
+         cwd = ?, workspace_id = ?, agent_id = ?, skip_permissions = ?, decision_mode = ?, prompt_expected = ? WHERE thread_id = ? AND client_id = ?`,
+    ).run(created.pane_id, created.tab_id ?? null, created.workspace_id ?? null, created.terminal_id ?? null, created.harness, created.model ?? null, created.effort ?? effort, created.cwd, opts.workspace?.id ?? null, opts.agentSlug ?? null, (opts.skipPermissions ?? true) ? 1 : 0, decisionCards ? SESSION_DECISION_MODE : null, firstPrompt?.trim() ? 1 : 0, opts.threadId, clientId).changes;
   } catch { saved = 0; }
   if (saved !== 1) {
     // The chat was deleted (or the row lost) while the pane launched: never leave a
@@ -715,7 +717,7 @@ async function adoptPaneOnce(opts: Parameters<typeof adoptPane>[0], terminal: st
              native_session_id = COALESCE(excluded.native_session_id, agent_sessions.native_session_id),
              transcript_source = COALESCE(agent_sessions.transcript_source, excluded.transcript_source),
              transcript_path = COALESCE(agent_sessions.transcript_path, excluded.transcript_path),
-             skip_permissions = NULL, decision_mode = NULL, pending_prompt = NULL, created_at = strftime('%Y-%m-%d %H:%M:%f', 'now'), closed_at = NULL
+             skip_permissions = NULL, decision_mode = NULL, pending_prompt = NULL, status_since = NULL, prompt_expected = 0, created_at = strftime('%Y-%m-%d %H:%M:%f', 'now'), closed_at = NULL
            WHERE agent_sessions.closed_at IS NOT NULL
               OR (agent_sessions.pane_id = '' AND agent_sessions.created_at < strftime('%Y-%m-%d %H:%M:%f', 'now', '-5 minutes'))`,
         ).run(opts.threadId, paneId, tabId, herdrWs, terminal, offered.id, model, cwd, ws.id, ws.agent_id,
@@ -918,15 +920,27 @@ export function resetPendingPromptRefusals(threadId: string): void {
   pendingRefusals.delete(threadId);
 }
 
+/** Atomically take and clear a session's queued first prompt so at most one caller pastes it. */
+export function claimPendingPrompt(threadId: string): string | null {
+  const db = getDb();
+  return db.transaction(() => {
+    const row = db.prepare("SELECT pending_prompt, closed_at FROM agent_sessions WHERE thread_id = ?").get(threadId) as { pending_prompt: string | null; closed_at: string | null } | undefined;
+    if (!row?.pending_prompt || row.closed_at) return null;
+    const res = db.prepare("UPDATE agent_sessions SET pending_prompt = NULL WHERE thread_id = ? AND pending_prompt IS NOT NULL").run(threadId);
+    return res.changes === 1 ? row.pending_prompt : null;
+  })();
+}
+
 /** Send a queued first prompt now that the harness is ready. Returns true when sent. */
 export async function flushPendingPrompt(threadId: string): Promise<boolean> {
   const s = getSession(threadId);
   if (!s?.pending_prompt || s.closed_at) return false;
   // Kept queued but not retried: something on screen keeps refusing it until the pane's status moves.
   if ((pendingRefusals.get(threadId) ?? 0) >= PENDING_PROMPT_MAX_REFUSALS) return false;
-  getDb().prepare("UPDATE agent_sessions SET pending_prompt = NULL WHERE thread_id = ?").run(threadId);
+  const prompt = claimPendingPrompt(threadId);
+  if (!prompt) return false;
   try {
-    await herdr.promptPane(s.pane_id, s.pending_prompt, `pending:${threadId}`, s.herdr_server);
+    await herdr.promptPane(s.pane_id, prompt, `pending:${threadId}`, s.herdr_server);
     pendingRefusals.delete(threadId);
     return true;
   } catch (err) {
@@ -934,7 +948,7 @@ export async function flushPendingPrompt(threadId: string): Promise<boolean> {
     const status = (err as { status?: number }).status ?? 500;
     if (status === 409) pendingRefusals.set(threadId, (pendingRefusals.get(threadId) ?? 0) + 1);
     if (status < 400 || status >= 500 || status === 409) {
-      getDb().prepare("UPDATE agent_sessions SET pending_prompt = ? WHERE thread_id = ? AND pending_prompt IS NULL").run(s.pending_prompt, threadId);
+      getDb().prepare("UPDATE agent_sessions SET pending_prompt = ? WHERE thread_id = ? AND pending_prompt IS NULL").run(prompt, threadId);
     }
     return false;
   }
