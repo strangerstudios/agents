@@ -1216,4 +1216,15 @@ test("Orchestrator Live tools (peek_worker, steer_worker) are exposed ONLY when 
   });
   assert.doesNotMatch(nonOrchInstructions, /peek_worker/);
   assert.doesNotMatch(nonOrchInstructions, /steer_worker/);
+
+  // Delegation anti-freelancing contract: Voice Mode / settings / bug investigations must go straight to send_to_brain.
+  assert.match(nonOrchInstructions, /NO access to code, files, logs, settings implementation/i);
+  assert.match(nonOrchInstructions, /Voice Mode itself, pause\/cadence settings, Ambient mode, model availability/i);
+  assert.match(nonOrchInstructions, /When in doubt, ALWAYS call send_to_brain/i);
+
+  const tools = rt.buildLiveSessionTools({ hasOrchestratorTools: false }) as Array<{ name: string; description: string }>;
+  const brainTool = tools.find((t) => t.name === "send_to_brain");
+  const adjustTool = tools.find((t) => t.name === "adjust_voice_settings");
+  assert.ok(brainTool && /Voice Mode itself, cadence\/pause settings, Ambient mode/i.test(brainTool.description));
+  assert.ok(adjustTool && /Never use this for cadence\/pause bugs/i.test(adjustTool.description));
 });

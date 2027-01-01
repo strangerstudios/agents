@@ -887,10 +887,6 @@ export function useVoiceMode({
     onCaptionChange: setCaption,
     onErrorChange: setError,
     onHeardSpeechChange: setHeardSpeechState,
-    isAmbientFollowUpActive,
-    onAmbientWake: () => openAmbientFollowUpWindow(),
-    onAmbientSpeechStopped: clearAmbientFollowUpWindow,
-    onAmbientUserReplyFinished: () => openAmbientFollowUpWindow(),
     onAmbientIdleSleep: handleAmbientLiveIdleSleep,
     inputAnalyserRef,
     outputAnalyserRef,
@@ -1236,7 +1232,6 @@ export function useVoiceMode({
       label: "Reconnecting Live from standby",
       detail: hasInitialCommand ? "with command" : "bare wake",
     });
-    openAmbientFollowUpWindow();
     let ok = false;
     try {
       ok = await liveVoiceRef.current.connect({
@@ -1293,7 +1288,7 @@ export function useVoiceMode({
       beginAmbientLiveStandbyRef.current({ preserveError: true });
     }
     return false;
-  }, [clearAmbientFollowUpWindow, debugBus, isAmbientLiveActive, openAmbientFollowUpWindow, stopAmbientLiveStandby]);
+  }, [clearAmbientFollowUpWindow, debugBus, isAmbientLiveActive, stopAmbientLiveStandby]);
 
   const handleAmbientLiveStandbyClip = useCallback(async (clip: Blob) => {
     const canProcess =
@@ -4978,8 +4973,6 @@ export function useVoiceMode({
     if (prefsRef.current.mode === "live") {
       if (!liveVoiceRef.current.isConnected()) {
         void connectLiveFromAmbientStandby();
-      } else {
-        openAmbientFollowUpWindow({ playEarcon: true });
       }
       return;
     }
@@ -4991,6 +4984,18 @@ export function useVoiceMode({
     clearAmbientFollowUpWindow();
     ambientTurnLatchedRef.current = false;
     setAmbientTurnLatched(false);
+    if (prefsRef.current.mode === "live" && liveVoiceRef.current.isConnected()) {
+      liveVoiceRef.current.disconnect({ keepalive: true, preserveSuspended: true });
+      playEarcon("sleep");
+      debugBus.emit({
+        kind: "lifecycle",
+        code: "idle_sleep",
+        label: "Ambient standby sleep",
+        detail: "manual",
+      });
+      beginAmbientLiveStandbyRef.current();
+      return;
+    }
     playEarcon("sleep");
     debugBus.emit({
       kind: "lifecycle",
@@ -5020,11 +5025,9 @@ export function useVoiceMode({
     !pausedAway &&
     !muted &&
     ambientGatingUi &&
-    ambientFollowUpUntil === 0 &&
-    !ambientTurnLatched &&
     (prefs.mode === "dictate"
-      ? state === "listening" && !draftPaused
-      : !liveVoice.connected || state === "listening");
+      ? ambientFollowUpUntil === 0 && !ambientTurnLatched && state === "listening" && !draftPaused
+      : !liveVoice.connected && state !== "connecting");
   const ambientPendingUpdatesCount =
     prefs.mode === "live" && ambientStandby && !liveVoice.connected ? liveVoice.pendingUpdatesCount : 0;
 

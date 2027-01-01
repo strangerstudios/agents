@@ -1326,6 +1326,81 @@ test("parseVoicePrefs and resolveVadConfig handle defaults, valid overrides, cor
   assert.equal(voice.pickThinkingAckPhrase(voice.THINKING_ACK_PHRASES.length), voice.pickThinkingAckPhrase(0));
 });
 
+test("matchLiveAmbientPauseCommand matches standalone and wake-wrapped pause/standby commands without false positives", () => {
+  const positives = [
+    "pause",
+    "Pause.",
+    "pause listening",
+    "pause live",
+    "wait, pause",
+    "hold on, pause",
+    "standby",
+    "Stand by.",
+    "go to standby",
+    "Go into standby",
+    "back to standby",
+    "go back to standby",
+    "switch to standby",
+    "enter standby",
+    "that's all",
+    "no, that's all",
+    "that's it",
+    "that's it for now",
+    "That's all for now.",
+    "That is all, thanks.",
+    "go to sleep",
+    "go back to sleep",
+    "sleep mode",
+    "Flint, go to standby",
+    "Hey Flint, pause",
+    "Okay Flint, standby.",
+    "Hey Flint, that's all for now",
+    "Go to standby, Flint.",
+    "Pause, Flint!",
+    "That's all, Flint",
+    "Okay, go to standby please",
+  ];
+  for (const phrase of positives) {
+    assert.equal(
+      voice.matchLiveAmbientPauseCommand(phrase, "Flint"),
+      true,
+      `expected "${phrase}" to match Live Ambient pause command`,
+    );
+  }
+
+  const negatives = [
+    "",
+    "That's all?",
+    "That's it?",
+    "Pause?",
+    "Standby?",
+    "Flint, that's all?",
+    "sleep",
+    "Sleep.",
+    "hey sleep",
+    "okay sleep",
+    "Why did you pause there?",
+    "Let's check the pause cadence settings",
+    "I want to change the standby timeout to two minutes",
+    "Don't go to standby yet",
+    "Can you pause the worker?",
+    "Pause the deployment",
+    "Did it go to sleep on its own?",
+    "That's all the files we need to edit",
+    "That's it for the deploy script",
+    "You went back to standby too quickly",
+    "Wait, pause and check the logs",
+    "Flint, why did standby trigger so fast?",
+  ];
+  for (const phrase of negatives) {
+    assert.equal(
+      voice.matchLiveAmbientPauseCommand(phrase, "Flint"),
+      false,
+      `expected "${phrase}" NOT to false-trigger Live Ambient pause command`,
+    );
+  }
+});
+
 // ─── Barge-in, nudge re-arming, and per-reply TTS failure latch ───
 
 test("planBargeIn aborts active generation unless skipped or stopping speech in a workspace session", () => {

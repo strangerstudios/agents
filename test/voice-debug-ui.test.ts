@@ -188,10 +188,6 @@ test("useVoiceMode + useLiveVoice emit structured verdicts for Live low_confiden
     await flushTicks(6);
     assert.ok(onLiveEvent, "expected Live WebRTC to connect");
 
-    // Expire follow-up window by sleeping ambient so wake gating is active while Live stays connected.
-    await act(async () => { latestVoice.sleepAmbient(); });
-    await flushTicks(3);
-
     // 1. Live junk drop: low_confidence with exact logprob
     await act(async () => {
       onLiveEvent!({ type: "input_audio_buffer.speech_stopped" });
@@ -203,13 +199,13 @@ test("useVoiceMode + useLiveVoice emit structured verdicts for Live low_confiden
       });
     });
 
-    // 2. Live ambient no_wake_word drop (redactable: true) — also clears stale speech_stopped ref!
+    // 2. Live filler_ignored drop — also clears stale speech_stopped ref!
     await act(async () => {
       onLiveEvent!({ type: "input_audio_buffer.speech_stopped" });
       onLiveEvent!({
         type: "conversation.item.input_audio_transcription.completed",
-        item_id: "item_nowake",
-        transcript: "guys rotate to the left flank",
+        item_id: "item_filler",
+        transcript: "okay thanks",
         logprobs: [{ logprob: -0.15 }],
       });
       // A progress aside or unsolicited response arriving after a dropped turn must NOT emit stale latency.
@@ -252,15 +248,14 @@ test("useVoiceMode + useLiveVoice emit structured verdicts for Live low_confiden
     await flushTicks(4);
     const snap = latestVoice.debugBus.getSnapshot();
     const lowEv = snap.events.find((e) => e.code === "low_confidence");
-    const noWakeEv = snap.events.find((e) => e.code === "no_wake_word");
+    const fillerEv = snap.events.find((e) => e.code === "filler_ignored");
     const acceptedEv = snap.events.find((e) => e.code === "accepted");
     const bargeSuppEv = snap.events.find((e) => e.code === "barge_suppressed");
     const firstAudioEv = snap.events.find((e) => e.code === "first_audio");
 
     assert.ok(lowEv, "expected low_confidence verdict");
     assert.equal(lowEv.logprob, -0.95);
-    assert.ok(noWakeEv, "expected no_wake_word verdict");
-    assert.equal(noWakeEv.redactable, true);
+    assert.ok(fillerEv, "expected filler_ignored verdict");
     assert.ok(acceptedEv, "expected accepted verdict");
     assert.equal(acceptedEv.text, "Flint check the test status");
     assert.ok(bargeSuppEv, "expected barge_suppressed event");
@@ -269,6 +264,12 @@ test("useVoiceMode + useLiveVoice emit structured verdicts for Live low_confiden
     assert.equal(snap.acceptedTurns, 1);
     assert.equal(snap.droppedTurns, 2);
     assert.equal(snap.wakeMatches, 1);
+
+    // 5. sleepAmbient() in Live mode cleanly disconnects and returns to local Standby.
+    await act(async () => { latestVoice.sleepAmbient(); });
+    await flushTicks(3);
+    assert.equal(latestVoice.liveConnected, false);
+    assert.equal(latestVoice.ambientStandby, true);
 
     await act(async () => { latestVoice.stop(); });
   } finally {

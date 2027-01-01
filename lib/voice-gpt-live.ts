@@ -452,6 +452,28 @@ export class GptLiveTranscriptBuffer {
     return false;
   }
 
+  /** Return all currently unconsumed user speech without advancing the consumption watermark. */
+  getFreshUserText(): string {
+    const parts: string[] = [];
+    for (const t of this.turns) {
+      if (t.role !== "user" || t.consumedChars >= t.text.length) continue;
+      const slice = t.text.slice(t.consumedChars).trim();
+      if (slice) parts.push(slice);
+    }
+    return parts.join(" ").trim();
+  }
+
+  /** Return only the newest user turn's unconsumed text (never merging earlier casual turns). */
+  getLatestUserTurnText(): string {
+    for (let i = this.turns.length - 1; i >= 0; i--) {
+      const t = this.turns[i];
+      if (t.role !== "user") continue;
+      if (t.consumedChars >= t.text.length) return "";
+      return t.text.slice(t.consumedChars).trim();
+    }
+    return "";
+  }
+
   /**
    * Build the workspace-brain delegation payload when `session.delegation.created` fires.
    * Returns `{ prompt, userText }` where `userText` is strictly the fresh, unconsumed user speech

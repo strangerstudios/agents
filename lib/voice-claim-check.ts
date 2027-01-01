@@ -65,16 +65,16 @@ export type ClaimCheckResult = {
 };
 
 const PAST_OR_PERFECT_ACTION_VERBS =
-  "(?:sent|queued|submitted|forwarded|dispatched|handed(?:\\s+(?:that|it))?\\s+off|" +
+  "(?:sent|queued|submitted|forwarded|dispatched|handed(?:\\s+(?:that|it))?\\s+off|passed(?:\\s+(?:that|it))?\\s+(?:along|over|on)|relayed|" +
   "edited|updated|modified|changed|created|deleted|removed|written|wrote|saved|" +
   "committed|pushed|merged|deployed|shipped|restarted|rebuilt|installed|" +
   "resolved|approved|confirmed|steered|redirected|messaged|notified|" +
   "stopped|cancelled|canceled|aborted|killed|opened|switched|" +
-  "checked|ran|executed|triggered|started|launched|fixed|patched)";
+  "checked|investigated|looked\\s+into|dug\\s+into|debugged|ran|executed|triggered|started|launched|fixed|patched)";
 
 const PROGRESSIVE_ACTION_VERBS =
-  "(?:sending|queuing|queueing|submitting|forwarding|dispatching|" +
-  "editing|updating|modifying|deploying|restarting|resolving|steering|stopping|opening|running|checking)";
+  "(?:sending|queuing|queueing|submitting|forwarding|dispatching|passing(?:\\s+(?:that|it))?\\s+(?:along|over|on)|relaying|" +
+  "editing|updating|modifying|deploying|restarting|resolving|steering|stopping|opening|running|checking|investigating|looking\\s+into|digging\\s+into|debugging)";
 
 const FIRST_PERSON_PAST_RE = new RegExp(
   `\\b(?:i(?:'ve|\\s+have|\\s+just|\\s+already|\\s+went\\s+ahead\\s+and|\\s+already\\s+went\\s+ahead\\s+and)?|we(?:'ve|\\s+have|\\s+just)?)\\s+(?:just\\s+|already\\s+)?${PAST_OR_PERFECT_ACTION_VERBS}\\b`,

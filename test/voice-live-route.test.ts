@@ -403,3 +403,35 @@ test("Major 1: server expiry books capped maxDurationMs minutes and DELETE /api/
     registry.clear();
   }
 });
+
+test("POST /api/voice/live/session wires pace guidance into GPT-Live instructions without contradictory Realtime tool names", async () => {
+  const { deps, registry, capturedUpstream } = makeDeps();
+  try {
+    const res = await live.handleVoiceLiveSessionPost(
+      makePostReq({
+        threadId: "t1",
+        sdp: AUDIO_ONLY_OFFER_SDP,
+        pace: "thoughtful",
+        ambientMode: true,
+        ambientWakeWord: "Flint",
+      }),
+      deps,
+    );
+    assert.equal(res.status, 200);
+    const sentBody = JSON.parse(String(capturedUpstream[0].init?.body)) as {
+      session: { instructions: string };
+    };
+    const instr = sentBody.session.instructions;
+    assert.match(instr, /`delegate`/);
+    assert.match(instr, /Voice Mode itself, pause\/cadence settings, Ambient mode, model availability/i);
+    assert.match(instr, /When in doubt, ALWAYS call delegate/i);
+    assert.match(instr, /thoughtful, unhurried pauses/i);
+    // Must not contradict GPT-Live's client delegation contract with Realtime-only tool names.
+    assert.doesNotMatch(instr, /\bsend_to_brain\b/);
+    assert.doesNotMatch(instr, /\badjust_voice_settings\b/);
+    assert.doesNotMatch(instr, /\bstop_work\b/);
+    assert.doesNotMatch(instr, /\bpeek_worker\b/);
+  } finally {
+    registry.clear();
+  }
+});

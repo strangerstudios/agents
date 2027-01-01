@@ -1222,7 +1222,7 @@ function stripTrailingWakeVocative(clean: string, wakePhrase?: string | null): s
   } else {
     pattern = words.map((w) => escapeWakeRegex(w.toLowerCase())).join("[\\s,!?:;]+");
   }
-  const re = new RegExp(`(?:[\\s,!?:;]+)${pattern}(?:[\\s,!?:;]+please)?$`, "i");
+  const re = new RegExp(`(?:[\\s,!?:;\\u2014\\u2013-]+)${pattern}(?:[\\s,!?:;]+please)?$`, "i");
   const m = re.exec(clean);
   if (!m) return null;
   const head = clean.slice(0, m.index).replace(AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE, "").trim();
@@ -1407,6 +1407,48 @@ export function matchAmbientSpeechStopWithTtsBleed(
       if (!startsWithContiguousTtsRun(bleedTokens, recentTtsTexts, 3)) continue;
       if (!isStopPhraseAbsentFromTts(stopPart, spokenTokens, spokenJoined)) continue;
       if (isLikelyBleedFragment(bleedPart, spokenTokens)) return true;
+    }
+  }
+
+  return false;
+}
+
+const LIVE_AMBIENT_PAUSE_RE =
+  /^(?:(?:hey|ok|okay|alright|all\s+right|no|wait|hold\s+on|please|thanks|thank\s+you)(?:[\s,!?:;]+)){0,2}(?:pause(?:\s+(?:live|voice|listening|mode))?|(?:(?:go(?:\s+back)?|back|switch|return|enter|into)\s+(?:to\s+|into\s+)?)?stand\s*by(?:\s+mode)?|go(?:\s+back)?\s+to\s+sleep|sleep\s+mode|that(?:'s|\s+is)\s+(?:all|it))(?:[\s,!?:;]+(?:for\s+now|please|thanks|thank\s+you)){0,2}$/i;
+
+/**
+ * True when an utterance in Ambient Live mode is an explicit standalone pause/standby command
+ * ("pause", "standby", "go to standby", "back to standby", "go back to standby", "that's all",
+ * "that's it", "go to sleep", optionally wake-prefixed or wake-suffixed). Rejects questions
+ * ending in "?" and lone "sleep", and anchors at both ends so contextual sentences never false-trigger.
+ */
+export function matchLiveAmbientPauseCommand(text: string, wakePhrase?: string): boolean {
+  const raw = String(text || "").trim();
+  if (!raw || /\?\s*$/.test(raw)) return false;
+  const clean = raw
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return false;
+  if (LIVE_AMBIENT_PAUSE_RE.test(clean)) return true;
+
+  if (wakePhrase) {
+    const withoutTrailingWake = stripTrailingWakeVocative(clean, wakePhrase);
+    if (withoutTrailingWake && LIVE_AMBIENT_PAUSE_RE.test(withoutTrailingWake)) {
+      return true;
+    }
+
+    const wake = matchWakeWord(clean, wakePhrase);
+    if (wake.matched && !wake.bareWake && wake.strippedText) {
+      const strippedClean = wake.strippedText
+        .replace(/[\u2018\u2019]/g, "'")
+        .replace(AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (strippedClean && LIVE_AMBIENT_PAUSE_RE.test(strippedClean)) {
+        return true;
+      }
     }
   }
 

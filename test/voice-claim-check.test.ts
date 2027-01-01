@@ -132,6 +132,16 @@ test("evaluateClaimCheck skips network when mutating tool ran or prefilter misse
   assert.equal(noKey.flagged, true);
   assert.equal(noKey.source, "heuristic_fallback");
 
+  // 5b. Investigation / handoff verbs without a tool call are also caught by prefilter
+  for (const claimed of [
+    "I'm looking into why your settings aren't sticking.",
+    "I'm investigating the live voice cadence bug now.",
+    "I've passed that along to check the logs.",
+  ]) {
+    const res = await cc.evaluateClaimCheck({ transcript: claimed, toolsCalled: [] }, { apiKey: "" });
+    assert.equal(res.flagged, true, `expected "${claimed}" to be flagged when no tool ran`);
+  }
+
   // 6. Upstream 500 or timeout -> deterministic heuristic fallback
   const err500 = await cc.evaluateClaimCheck(
     { transcript: "I steered the worker to run tests.", mutatingToolsCalled: [] },

@@ -28,9 +28,9 @@ const FILLER_NOISES = new Set([
 
 const SHORT_OK = new Set(["no", "ok", "hi", "yo", "go"]);
 
-// Over assistant speech, a lone word only counts if it means "stop and listen".
+// Over assistant speech, a lone word only counts if it means "stop and listen" or standby.
 const BASE_INTERRUPT_WORDS = new Set([
-  "stop", "wait", "hold", "hang", "no", "nope", "hey", "pause", "quiet",
+  "stop", "wait", "hold", "hang", "no", "nope", "hey", "pause", "standby", "sleep", "quiet",
   "hush", "shush", "enough", "sorry", "actually", "cancel", "nevermind",
 ]);
 

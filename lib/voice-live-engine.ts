@@ -13,6 +13,7 @@ import {
   normalizeGptLiveVoiceOverride,
   normalizeVoiceTonePreset,
   sanitizeVoiceCustomStyleNote,
+  type VoiceCadence,
   type VoiceTonePreset,
 } from "./voice";
 import {
@@ -46,6 +47,7 @@ export const ALLOWED_GPT_LIVE_VOICE_SET = new Set<string>(ALLOWED_GPT_LIVE_VOICE
 
 const SAFE_CALL_ID_RE = /^[A-Za-z0-9_-]{4,160}$/;
 const MAX_THREAD_ID_CHARS = 128;
+const ALLOWED_GPT_LIVE_PACES = new Set<VoiceCadence>(["quick", "normal", "thoughtful", "manual"]);
 
 // Marks ActiveRealtimeCall entries created by GPT-Live so DELETE /api/voice/live/session
 // never touches or drops Realtime entries without hanging them up on OpenAI.
@@ -63,6 +65,7 @@ function getGptLiveEntryTagSet(): WeakSet<ActiveRealtimeCall> {
 export type LiveEngineSessionRequestInput = {
   threadId: string;
   sdp: string;
+  pace?: VoiceCadence;
   voiceOverride?: string;
   tonePreset?: VoiceTonePreset;
   customStyleNote?: string;
@@ -135,6 +138,10 @@ export function validateLiveEngineSessionRequest(body: unknown): LiveEngineSessi
     throw new VoiceRealtimeError("Invalid SDP offer.", 400);
   }
 
+  const pace =
+    typeof obj.pace === "string" && ALLOWED_GPT_LIVE_PACES.has(obj.pace as VoiceCadence)
+      ? (obj.pace as VoiceCadence)
+      : undefined;
   const voiceOverride = normalizeGptLiveVoiceOverride(obj.voiceOverride) ?? undefined;
   let tonePreset: VoiceTonePreset | undefined;
   if (typeof obj.tonePreset === "string") {
@@ -148,6 +155,7 @@ export function validateLiveEngineSessionRequest(body: unknown): LiveEngineSessi
   return {
     threadId,
     sdp: obj.sdp,
+    ...(pace ? { pace } : {}),
     ...(voiceOverride ? { voiceOverride } : {}),
     ...(tonePreset ? { tonePreset } : {}),
     ...(customStyleNote ? { customStyleNote } : {}),
@@ -199,11 +207,11 @@ export function resolveGptLiveVoice(
  * delivery style, and untrusted thread recap) and appends the client-delegation & screen-vision contract.
  */
 export function buildGptLiveInstructions(ctx: LiveSessionContext = {}): string {
-  const base = buildLiveSessionInstructions(ctx);
+  const base = buildLiveSessionInstructions({ ...ctx, liveEngine: "gpt-live" });
   const delegationRules = [
     "GPT-Live 1.2 client-delegation and screen-vision rules:",
     "- Your only action tool in this session is `delegate`, which routes the user's request directly to your main workspace brain (full access to files, code, terminals, browsers, APIs, workers, and decisions).",
-    "- Delegate immediately whenever the user asks for coding, file edits, lookups, research, terminal commands, checking workers/decisions, or any real workspace action beyond casual conversation or describing what is currently visible on their shared screen.",
+    "- Delegate immediately whenever the user asks to investigate, look into, debug, check, change, fix, verify, or act on anything — including coding, file edits, lookups, research, terminal commands, checking workers/decisions, or questions/bugs about Voice Mode, settings, Ambient mode, or models. Never try to troubleshoot or figure it out yourself.",
     "- When delegating, briefly acknowledge in first person and wait for commentary updates from the workspace brain; never claim an action was completed before commentary confirms it.",
     "- When the user shares a browser tab or window, you receive live video frames and may describe or answer questions about what is on screen directly. When they stop sharing, treat earlier frames as history and do not pretend you still have a live view.",
   ].join("\n");
@@ -327,6 +335,7 @@ export async function handleVoiceLiveSessionPost(
     : {};
   const liveContext: LiveSessionContext = {
     ...resolved,
+    ...(input.pace ? { livePace: input.pace } : {}),
     ...(input.tonePreset ? { tonePreset: input.tonePreset } : {}),
     ...(input.customStyleNote ? { customStyleNote: input.customStyleNote } : {}),
     ...(input.ambientMode !== undefined ? { ambientMode: input.ambientMode } : {}),

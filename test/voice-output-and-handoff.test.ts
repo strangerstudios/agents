@@ -1095,3 +1095,163 @@ test("Minor 4: first preset clip awaits in-flight /api/voice/config so it plays 
     container.remove();
   }
 });
+
+test("Ambient Live cadence obedience: reconciles session.created, respects voiceBargeIn=false, restores on cancel/error/mute, and stops cleanly without re-triggering 500ms", async () => {
+  const { LIVE_AMBIENT_IDLE_HANGUP_MS } = await import("../lib/use-live-voice" + ".ts");
+  assert.equal(LIVE_AMBIENT_IDLE_HANGUP_MS, 120_000, "Ambient Live idle standby must default to 2 minutes (120_000 ms)");
+
+  win.localStorage.setItem(
+    voiceMod.VOICE_PREFS_STORAGE_KEY,
+    JSON.stringify({
+      ...voiceMod.DEFAULT_VOICE_PREFS,
+      mode: "live",
+      cadence: "thoughtful",
+      liveSensitivity: "headset",
+      ambientMode: true,
+      voiceBargeIn: true,
+      earcons: false,
+    }),
+  );
+
+  const sentEvents: Array<Record<string, unknown>> = [];
+  let emitLiveEvent: ((ev: Record<string, unknown>) => void) | null = null;
+  let latestVoice: ComposerVoice | null = null;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
+      return Response.json({
+        sdp: "v=0\r\n",
+        callId: "rtc_cadence_fix",
+        model: "gpt-realtime-2.1-mini",
+        voice: "marin",
+      });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "DELETE") {
+      return Response.json({ ok: true });
+    }
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+
+  function CadenceHarness({ onVoice }: { onVoice: (v: ComposerVoice) => void }) {
+    const voice = useVoiceMode({
+      enabled: true,
+      activeThreadId: "t-cadence-fix",
+      agentName: "Flint",
+      assistantMessages: [],
+      isChatActive: false,
+      onSubmitMessage: () => {},
+      liveConnectWebRtc: async (opts) => {
+        await opts.sdpExchange("v=0\r\n", new AbortController().signal);
+        emitLiveEvent = opts.onEvent ?? null;
+        return {
+          callId: "rtc_cadence_fix",
+          maxDurationMs: 900_000,
+          send: (ev) => { sentEvents.push(ev); return true; },
+          setTrack: async () => {},
+          close: () => {},
+          getState: () => "connected",
+        };
+      },
+    });
+    onVoice(voice);
+    return null;
+  }
+
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container);
+
+  const getSilenceUpdates = () =>
+    sentEvents
+      .filter((e) => e.type === "session.update")
+      .map((e) => (e.session as { audio?: { input?: { turn_detection?: { silence_duration_ms?: number } | null } } })?.audio?.input?.turn_detection?.silence_duration_ms);
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(CadenceHarness, { onVoice: (v) => { latestVoice = v; } }));
+    });
+    await act(async () => { await latestVoice!.start(); });
+    await act(async () => { latestVoice!.wakeAmbient(); });
+    await flushTicks(8);
+    assert.equal(latestVoice!.liveConnected, true);
+
+    // 1. session.created reporting mismatched 500ms server default immediately reconciles to 2500ms (Thoughtful)!
+    sentEvents.length = 0;
+    await act(async () => {
+      emitLiveEvent?.({
+        type: "session.created",
+        session: {
+          model: "gpt-realtime-2.1-mini",
+          audio: { input: { turn_detection: { type: "server_vad", silence_duration_ms: 500 } } },
+        },
+      });
+    });
+    assert.deepEqual(getSilenceUpdates(), [2500], "mismatched session.created VAD must reconcile to user cadence (2500ms)");
+
+    // 2. response.done with status="cancelled" (without output_audio_buffer.stopped) restores 2500ms!
+    sentEvents.length = 0;
+    await act(async () => {
+      emitLiveEvent?.({ type: "response.created", response: { id: "r_cancel" } });
+      emitLiveEvent?.({ type: "output_audio_buffer.started", response_id: "r_cancel", item_id: "a_cancel" });
+      emitLiveEvent?.({ type: "response.done", response: { id: "r_cancel", status: "cancelled" } });
+    });
+    assert.deepEqual(getSilenceUpdates(), [500, 2500], "cancelled response.done must restore 2500ms even without output_audio_buffer.stopped");
+
+    // 3. Realtime error mid-speech restores 2500ms!
+    sentEvents.length = 0;
+    await act(async () => {
+      emitLiveEvent?.({ type: "response.created", response: { id: "r_err" } });
+      emitLiveEvent?.({ type: "output_audio_buffer.started", response_id: "r_err", item_id: "a_err" });
+      emitLiveEvent?.({ type: "error", error: { code: "server_error", message: "transient" } });
+    });
+    assert.deepEqual(getSilenceUpdates(), [500, 2500], "Realtime error mid-speech must restore 2500ms");
+
+    // 4. Mute/gate mid-speech restores 2500ms!
+    sentEvents.length = 0;
+    await act(async () => {
+      emitLiveEvent?.({ type: "response.created", response: { id: "r_mute" } });
+      emitLiveEvent?.({ type: "output_audio_buffer.started", response_id: "r_mute", item_id: "a_mute" });
+    });
+    await act(async () => { latestVoice!.toggleMute(); });
+    assert.deepEqual(getSilenceUpdates(), [500, 2500], "muting mid-speech must restore 2500ms");
+    await act(async () => { latestVoice!.toggleMute(); });
+
+    // 5. Pure "stop" while speaking cancels playback, restores 2500ms, and does NOT fire response.create!
+    sentEvents.length = 0;
+    await act(async () => {
+      emitLiveEvent?.({ type: "response.created", response: { id: "r_stop" } });
+      emitLiveEvent?.({ type: "output_audio_buffer.started", response_id: "r_stop", item_id: "a_stop" });
+      emitLiveEvent?.({ type: "input_audio_buffer.speech_started", item_id: "u_stop" });
+      emitLiveEvent?.({ type: "input_audio_buffer.speech_stopped" });
+      emitLiveEvent?.({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "u_stop",
+        transcript: "stop",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    assert.deepEqual(getSilenceUpdates(), [500, 2500], "stop barge-in must restore 2500ms");
+    assert.equal(sentEvents.some((e) => e.type === "response.cancel"), true);
+    assert.equal(sentEvents.some((e) => e.type === "response.create"), false, "pure stop must not trigger a new spoken reply");
+    await act(async () => {
+      emitLiveEvent?.({ type: "response.done", response: { id: "r_stop", status: "cancelled" } });
+    });
+
+    // 6. voiceBargeIn === false prevents output_audio_buffer.started from ever dropping to 500ms!
+    await act(async () => { latestVoice!.updatePrefs({ voiceBargeIn: false }); });
+    await flushTicks(2);
+    sentEvents.length = 0;
+    await act(async () => {
+      emitLiveEvent?.({ type: "response.created", response: { id: "r_nobarge" } });
+      emitLiveEvent?.({ type: "output_audio_buffer.started", response_id: "r_nobarge", item_id: "a_nobarge" });
+    });
+    assert.deepEqual(getSilenceUpdates(), [], "voiceBargeIn=false must NEVER override silence_duration_ms to 500ms");
+
+    await act(async () => { latestVoice!.stop(); });
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+  }
+});

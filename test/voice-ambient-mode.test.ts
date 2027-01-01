@@ -906,7 +906,7 @@ test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input
     });
     assert.equal(activeClient.sent.filter((e) => e.type === "response.create").length, 1);
 
-    // Assistant finishes speaking -> refreshes follow-up window
+    // Assistant finishes speaking -> Live stays in open conversation (does NOT snap back to Standby after 90ms Dictate window!)
     await act(async () => {
       activeClient.emitEvent({ type: "response.created", response: { id: "r1" } });
       activeClient.emitEvent({ type: "output_audio_buffer.started", item_id: "a1" });
@@ -914,55 +914,46 @@ test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input
       activeClient.emitEvent({ type: "output_audio_buffer.stopped" });
     });
 
-    // Wait for 90ms follow-up window to expire while Live is still connected (<180ms idle)
+    // Wait past 90ms Dictate follow-up window while still within 180ms Live idle timeout -> stays awake!
     await advanceClock(t, act, 110);
     await flushTicks(2);
     assert.equal(latestVoice.liveConnected, true);
-    assert.equal(latestVoice.ambientStandby, true);
+    assert.equal(latestVoice.ambientStandby, false, "Ambient Live must stay open for back-and-forth conversation past Dictate 20s window");
 
-    // Unaddressed chatter while connected (outside follow-up) -> item deleted, NO response.create, does NOT reset idle timer!
+    // Follow-up turn without wake word (even mentioning "pause" in context!) is accepted, NOT dropped and NOT pausing standby!
     activeClient.sent.length = 0;
     await act(async () => {
       activeClient.emitEvent({
         type: "conversation.item.input_audio_transcription.completed",
-        item_id: "item_unaddressed",
-        transcript: "oh nice loot drop",
+        item_id: "item_open_followup",
+        transcript: "Why did the pause setting cut me off earlier?",
         logprobs: [{ logprob: -0.05 }],
       });
     });
-    assert.deepEqual(activeClient.sent, [{ type: "conversation.item.delete", item_id: "item_unaddressed" }]);
-
-    // Bare "Okay Flint." while connected -> NOT dropped as filler! Refreshes follow-up and sends response.create!
-    activeClient.sent.length = 0;
-    await act(async () => {
-      activeClient.emitEvent({
-        type: "conversation.item.input_audio_transcription.completed",
-        item_id: "item_bare_ok",
-        transcript: "Okay Flint.",
-        logprobs: [{ logprob: -0.05 }],
-      });
-    });
-    assert.equal(activeClient.sent.some((e) => e.type === "conversation.item.delete"), false, "bare 'Okay Flint.' must not be deleted as filler");
+    assert.equal(activeClient.sent.some((e) => e.type === "conversation.item.delete"), false, "contextual mention of 'pause' must not be dropped");
     assert.equal(activeClient.sent.filter((e) => e.type === "response.create").length, 1);
+    assert.equal(latestVoice.liveConnected, true);
     assert.equal(latestVoice.ambientStandby, false);
 
-    // Finish response and wait >180ms idle with unaddressed chatter -> Live hangs up and returns to local Standby!
     await act(async () => {
+      activeClient.emitEvent({ type: "response.created", response: { id: "r2" } });
       activeClient.emitEvent({ type: "response.done", response: { id: "r2" } });
     });
-    await advanceClock(t, act, 110);
+
+    // Explicit voice pause / standby command immediately disconnects Live and returns to local Ambient Standby!
+    activeClient.sent.length = 0;
     await act(async () => {
       activeClient.emitEvent({
         type: "conversation.item.input_audio_transcription.completed",
-        item_id: "item_noise_late",
-        transcript: "watch the fire on the left",
+        item_id: "item_voice_pause",
+        transcript: "Flint, go to standby",
         logprobs: [{ logprob: -0.05 }],
       });
     });
-    await advanceClock(t, act, 110);
     await flushTicks(4);
-    assert.equal(latestVoice.liveConnected, false, "Ambient Live must disconnect after idle timeout");
-    assert.equal(latestVoice.ambientStandby, true, "Ambient Live must return to local Ambient Standby");
+    assert.equal(latestVoice.liveConnected, false, "voice pause command must disconnect Live immediately");
+    assert.equal(latestVoice.ambientStandby, true, "voice pause command must enter local Ambient Standby");
+    assert.equal(activeClient.sent.some((e) => e.type === "response.create"), false, "voice pause command must not trigger a spoken reply");
     assert.ok(deleteCalls >= 1);
 
     // 4. Bare wake from local Standby -> reconnects Live WITHOUT sending empty conversation.item.create!
@@ -973,14 +964,15 @@ test("Ambient Live: starts in zero-cost Standby, drops chatter, wakes with input
     await flushTicks(8);
     assert.equal(connectCount, 2);
     assert.equal(latestVoice.liveConnected, true);
+    assert.equal(latestVoice.ambientStandby, false);
     assert.equal(activeClient.sent.some((e) => e.type === "conversation.item.create"), false, "bare wake reconnect must not inject empty item");
     assert.equal(activeClient.sent.some((e) => e.type === "response.create"), false);
 
-    // Wait for idle sleep again, then verify HTTP 429 recovery!
+    // Wait past idle timeout with no turns -> Live disconnects and returns to local Standby, then verify HTTP 429 recovery!
     await advanceClock(t, act, 230);
     await flushTicks(4);
-    assert.equal(latestVoice.liveConnected, false);
-    assert.equal(latestVoice.ambientStandby, true);
+    assert.equal(latestVoice.liveConnected, false, "Ambient Live must disconnect after idle timeout");
+    assert.equal(latestVoice.ambientStandby, true, "Ambient Live must return to local Ambient Standby");
 
     return429OnNextConnect = true;
     transcribeQueue.push("Flint, check again");
@@ -1220,7 +1212,7 @@ test("Ambient precedence (muted, manual, pausedAway), custom wake word on short 
     assert.ok(ambientSwitch);
     assert.equal(ambientSwitch.getAttribute("aria-checked"), "true");
     assert.match(container.textContent ?? "", /No audio is saved to disk/);
-    assert.match(container.textContent ?? "", /75s idle/);
+    assert.match(container.textContent ?? "", /2m idle/);
 
     const wakeInput = container.querySelector('input[aria-label="Wake word"]') as HTMLInputElement | null;
     assert.ok(wakeInput);
@@ -1638,13 +1630,13 @@ test("Advisor R1 M3, m2, m6: updates arriving during Live Standby are counted, c
     );
     assert.ok(bgItem, "M3: updates arriving during Live Standby must NOT be erased on wake and must be injected");
 
-    // Finish background response & let follow-up expire, then test m2: "stop" over an active long reply works even after 20s window expired!
+    // Finish background response & advance past 90ms Dictate window -> Live stays awake, and "stop" over a long reply cancels without re-triggering speech!
     await act(async () => {
       activeClient.emitEvent({ type: "response.done", response: { id: "r_bg" } });
     });
     await advanceClock(t, act, 120);
     await flushTicks(2);
-    assert.equal(latestVoice.ambientStandby, true, "follow-up expired before long reply");
+    assert.equal(latestVoice.ambientStandby, false, "Ambient Live must stay awake past short Dictate follow-up window");
 
     activeClient.sent.length = 0;
     await act(async () => {
@@ -1660,13 +1652,13 @@ test("Advisor R1 M3, m2, m6: updates arriving during Live Standby are counted, c
         logprobs: [{ logprob: -0.05 }],
       });
     });
-    assert.equal(activeClient.sent.some((e) => e.type === "response.cancel"), true, "m2: 'stop' over active reply must work even when follow-up expired");
+    assert.equal(activeClient.sent.some((e) => e.type === "response.cancel"), true, "'stop' over active reply must cancel playback");
+    assert.equal(activeClient.sent.some((e) => e.type === "response.create"), false, "pure 'stop' must not fire a new spoken reply");
     await act(async () => {
-      activeClient.emitEvent({ type: "response.done", response: { id: "r_long" } });
-      activeClient.emitEvent({ type: "response.done", response: { id: "r_after_stop" } });
+      activeClient.emitEvent({ type: "response.done", response: { id: "r_long", status: "cancelled" } });
     });
 
-    // m2 (second half): voice-initiated send_to_brain background reply refreshes follow-up window when it finishes speaking!
+    // Voice-initiated send_to_brain background reply keeps Live awake and resets the idle timer!
     await act(async () => {
       activeClient.emitEvent({
         type: "response.function_call_arguments.done",
@@ -1679,12 +1671,11 @@ test("Advisor R1 M3, m2, m6: updates arriving during Live Standby are counted, c
     await act(async () => {
       activeClient.emitEvent({ type: "response.done", response: { id: "r_tool_out" } });
     });
-    // Wait past 90ms follow-up window so it expires while brain is working
     await advanceClock(t, act, 120);
     await flushTicks(2);
-    assert.equal(latestVoice.ambientStandby, true);
+    assert.equal(latestVoice.ambientStandby, false);
 
-    // Brain reply lands -> background_update with userInitiated: true -> finishes speaking -> refreshes follow-up window!
+    // Brain reply lands -> background_update with userInitiated: true -> finishes speaking -> Live stays open!
     await renderM3({
       assistantMessages: [
         { id: "old_1", text: "Earlier conversation." },
@@ -1701,7 +1692,7 @@ test("Advisor R1 M3, m2, m6: updates arriving during Live Standby are counted, c
       activeClient.emitEvent({ type: "output_audio_buffer.stopped" });
     });
     await flushTicks(2);
-    assert.equal(latestVoice.ambientStandby, false, "m2: voice-initiated send_to_brain reply must refresh ambient follow-up window");
+    assert.equal(latestVoice.ambientStandby, false, "voice-initiated send_to_brain reply must keep Live open");
 
     // m6: Navigating away (pausedAway) mid-connect must immediately gate the track once connect resolves!
     await act(async () => { latestVoice.stop(); });
@@ -3749,7 +3740,7 @@ test("Live Voice stop-word interruption: bare/addressed stop silences playback w
     assert.equal(latestVoice.ambientStandby, false);
 
     // 1. Ambient Live while speaking: bare "stop" cancels playback, deletes the stop item,
-    // drops queued background updates, clears follow-up (returns to standby), and NEVER sends response.create!
+    // drops queued background updates, keeps Live open for conversation, and NEVER sends response.create!
     activeClient.sent.length = 0;
     await act(async () => {
       activeClient.emitEvent({ type: "response.created", response: { id: "r_speak_1" } });
@@ -3783,36 +3774,23 @@ test("Live Voice stop-word interruption: bare/addressed stop silences playback w
       "Live 'stop' must NEVER trigger response.create",
     );
     assert.equal(latestVoice.state, "listening");
-    assert.equal(latestVoice.ambientStandby, true, "Ambient Live 'stop' must clear follow-up and return to standby");
+    assert.equal(latestVoice.liveConnected, true, "Ambient Live 'stop' must keep Live connected and open");
+    assert.equal(latestVoice.ambientStandby, false, "Ambient Live 'stop' must keep conversation open instead of snapping to standby");
     assert.equal(latestVoice.voiceToast, "Stopped reading");
     // Completing the cancelled response must NOT flush the dropped background update!
     activeClient.sent.length = 0;
     await act(async () => {
-      activeClient.emitEvent({ type: "response.done", response: { id: "r_speak_1" } });
+      activeClient.emitEvent({ type: "response.done", response: { id: "r_speak_1", status: "cancelled" } });
     });
     assert.equal(activeClient.sent.some((e) => e.type === "response.create"), false, "queued background update must stay dropped after stop");
 
-    // 2. Ambient Live while speaking (standby / follow-up expired):
-    // unaddressed WoW chatter is ignored, while "Stop, Flint" stops cleanly without response.create!
+    // 2. Ambient Live while speaking: "Stop, Flint" stops cleanly without response.create while staying open;
+    // explicit "go to standby" / "pause" immediately transitions Live back into Ambient standby!
     activeClient.sent.length = 0;
     await act(async () => {
       activeClient.emitEvent({ type: "response.created", response: { id: "r_speak_2" } });
       activeClient.emitEvent({ type: "response.output_item.added", item: { type: "message", id: "item_sp_2" } });
       activeClient.emitEvent({ type: "output_audio_buffer.started", item_id: "item_sp_2" });
-      activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "u_chatter" });
-      activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
-      activeClient.emitEvent({
-        type: "conversation.item.input_audio_transcription.completed",
-        item_id: "u_chatter",
-        transcript: "pull the boss left",
-        logprobs: [{ logprob: -0.05 }],
-      });
-    });
-    assert.equal(activeClient.sent.some((e) => e.type === "response.cancel"), false, "unaddressed WoW chatter must not interrupt Ambient Live");
-    assert.equal(activeClient.sent.some((e) => e.type === "conversation.item.delete" && e.item_id === "u_chatter"), true);
-
-    activeClient.sent.length = 0;
-    await act(async () => {
       activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "u_stop_2" });
       activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
       activeClient.emitEvent({
@@ -3824,9 +3802,30 @@ test("Live Voice stop-word interruption: bare/addressed stop silences playback w
     });
     assert.equal(activeClient.sent.some((e) => e.type === "response.cancel"), true, "'Stop, Flint' must cancel Live playback");
     assert.equal(activeClient.sent.some((e) => e.type === "response.create"), false, "'Stop, Flint' must not send response.create");
+    assert.equal(latestVoice.liveConnected, true, "'Stop, Flint' must keep Live open");
+    assert.equal(latestVoice.ambientStandby, false);
     await act(async () => {
-      activeClient.emitEvent({ type: "response.done", response: { id: "r_speak_2" } });
+      activeClient.emitEvent({ type: "response.done", response: { id: "r_speak_2", status: "cancelled" } });
     });
+
+    // Explicit "go to standby" disconnects Live and returns to Ambient standby!
+    activeClient.sent.length = 0;
+    await act(async () => {
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "u_standby_1",
+        transcript: "go to standby",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, false, "'go to standby' must disconnect Live");
+    assert.equal(latestVoice.ambientStandby, true, "'go to standby' must enter Ambient standby");
+
+    // Re-wake for non-ambient Live checks
+    await act(async () => { latestVoice.wakeAmbient(); });
+    await flushTicks(6);
+    assert.equal(latestVoice.liveConnected, true);
 
     // 3. Non-Ambient Live: "stop talking" while speaking silences without response.create,
     // and "stop" while NOT speaking still sends response.create normally!

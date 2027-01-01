@@ -1297,3 +1297,234 @@ test("Minor 3: selecting GPT-Live 1.2 in prefs while already upgraded via Share 
   }
 });
 
+test("GPT-Live 1.2 forwards pace on connect & mid-call, stays open in Ambient Live, and pauses cleanly to Standby on voice pause command", async () => {
+  const postBodies: Array<Record<string, unknown>> = [];
+  const submittedPrompts: string[] = [];
+  let idleSleepCalls = 0;
+  const conns: Array<{
+    opts: ConnectRealtimeWebRtcOptions;
+    sent: Array<Record<string, unknown>>;
+    closed: boolean;
+  }> = [];
+
+  const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/voice/live/session") && method === "POST") {
+      postBodies.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
+      return Response.json({
+        sdp: "v=0\r\nm=audio 9\r\n",
+        callId: `live_pause_${postBodies.length}`,
+        maxDurationMs: 900_000,
+        model: "gpt-live-1.2",
+        voice: "marin",
+        hasVideo: false,
+      });
+    }
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+
+  const fakeConnectWebRtc = async (connOpts: ConnectRealtimeWebRtcOptions): Promise<RealtimeWebRtcClient> => {
+    const ex = await connOpts.sdpExchange("v=0\r\nm=audio 9\r\n", new AbortController().signal);
+    const rec = { opts: connOpts, sent: [] as Array<Record<string, unknown>>, closed: false };
+    conns.push(rec);
+    return {
+      send(ev) {
+        if (rec.closed) return false;
+        rec.sent.push(ev);
+        return true;
+      },
+      async setTrack() {},
+      close() {
+        rec.closed = true;
+      },
+      getState: () => (rec.closed ? "closed" : "connected"),
+      callId: ex.callId ?? null,
+      maxDurationMs: ex.maxDurationMs ?? null,
+    };
+  };
+
+  const fakeMicStream = {
+    getAudioTracks: () => [{ kind: "audio", readyState: "live", enabled: true, stop() {} }],
+  } as unknown as MediaStream;
+  let controller: ReturnType<typeof useLiveVoice> | null = null;
+  const voiceThreadIdRef = { current: "thread_gpt_pause" };
+  const inputAnalyserRef = { current: null };
+  const outputAnalyserRef = { current: null };
+
+  function PauseHarness(props: { cadence: voice.VoiceCadence }) {
+    const c = useLiveVoice({
+      activeThreadId: "thread_gpt_pause",
+      voiceThreadIdRef,
+      agentName: "Flint",
+      assistantMessages: [],
+      isChatActive: false,
+      liveEngine: "gpt-live",
+      cadence: props.cadence,
+      ambientMode: true,
+      ambientWakeWord: "Flint",
+      earconsEnabled: false,
+      onSubmitMessage: (text) => { submittedPrompts.push(text); },
+      onAmbientIdleSleep: () => { idleSleepCalls += 1; },
+      onStateChange: () => {},
+      onCaptionChange: () => {},
+      onErrorChange: () => {},
+      onHeardSpeechChange: () => {},
+      inputAnalyserRef,
+      outputAnalyserRef,
+      fetchImpl: fakeFetch,
+      connectWebRtc: fakeConnectWebRtc,
+      gptLiveCloseFlushMs: 0,
+      gptLiveDelegationFlushMs: 10,
+      gptLivePauseCheckDebounceMs: 25,
+    });
+    React.useEffect(() => { controller = c; });
+    return null;
+  }
+
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(PauseHarness, { cadence: "thoughtful" }));
+    });
+    await act(async () => {
+      assert.equal(await controller!.connect({ threadId: "thread_gpt_pause", stream: fakeMicStream, audioCtx: null }), true);
+    });
+
+    // 1. Initial POST carries pace: "thoughtful"
+    assert.equal(postBodies[0].pace, "thoughtful");
+
+    // 2. Mid-call cadence change sends session.thinking.append with updated pace guidance
+    const conn1 = conns[0];
+    await act(async () => {
+      root.render(React.createElement(PauseHarness, { cadence: "quick" }));
+    });
+    assert.ok(
+      conn1.sent.some((ev) => ev.type === "session.thinking.append" && /Quick/i.test(String(ev.content))),
+      "GPT-Live must send pacing guidance when cadence changes mid-call",
+    );
+
+    // 3. Open Ambient conversation delegates WITHOUT wake word, and contextual "pause" does NOT sleep!
+    await act(async () => {
+      conn1.opts.onEvent?.({
+        type: "session.input_transcript.delta",
+        delta: "Why did the pause setting respond too fast?",
+        start_ms: 100,
+        end_ms: 600,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      conn1.opts.onEvent?.({
+        type: "session.delegation.created",
+        offset_ms: 610,
+        delegation: { id: "del_open_1", type: "delegation", target: "client" },
+      });
+    });
+    assert.equal(idleSleepCalls, 0, "contextual mention of 'pause' must NOT sleep GPT-Live");
+    assert.equal(controller!.connected, true);
+    assert.deepEqual(submittedPrompts, ["Why did the pause setting respond too fast?"]);
+
+    // 3b. Minor 2: Mid-sentence hesitation ("Pause" -> brief pause -> " the deploy until tomorrow") must NOT drop to standby!
+    await act(async () => {
+      conn1.opts.onEvent?.({
+        type: "session.output_transcript.delta",
+        delta: "Checking that now.",
+        start_ms: 620,
+        end_ms: 680,
+      });
+      conn1.opts.onEvent?.({
+        type: "session.input_transcript.delta",
+        delta: "Pause",
+        start_ms: 700,
+        end_ms: 740,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      conn1.opts.onEvent?.({
+        type: "session.input_transcript.delta",
+        delta: " the deploy until tomorrow",
+        start_ms: 745,
+        end_ms: 790,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    assert.equal(idleSleepCalls, 0, "mid-sentence hesitation after 'Pause' must NOT trigger standby");
+    assert.equal(controller!.connected, true);
+
+    // 4. M1 regression: casual non-delegated turn + assistant reply followed by standalone "pause" via delta MUST sleep cleanly!
+    await act(async () => {
+      conn1.opts.onEvent?.({
+        type: "session.input_transcript.delta",
+        delta: "How's it going today?",
+        start_ms: 800,
+        end_ms: 950,
+      });
+      conn1.opts.onEvent?.({
+        type: "session.output_transcript.delta",
+        delta: "Doing great, ready when you are.",
+        start_ms: 960,
+        end_ms: 1100,
+      });
+      conn1.opts.onEvent?.({
+        type: "session.input_transcript.delta",
+        delta: "pause",
+        start_ms: 1200,
+        end_ms: 1350,
+      });
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    assert.equal(idleSleepCalls, 1, "M1: debounced 'pause' after casual non-delegated turn must sleep GPT-Live to Standby");
+    assert.equal(controller!.connected, false);
+    assert.equal(submittedPrompts.length, 1, "voice pause command must NOT submit to workspace brain");
+
+    // 5. M1 regression: casual non-delegated turn + assistant reply followed by "that's all for now" via delegation_created sleeps cleanly without submitting!
+    await act(async () => {
+      assert.equal(await controller!.connect({ threadId: "thread_gpt_pause", stream: fakeMicStream, audioCtx: null }), true);
+    });
+    const conn2 = conns[1];
+    await act(async () => {
+      conn2.opts.onEvent?.({
+        type: "session.input_transcript.delta",
+        delta: "Nice weather out there.",
+        start_ms: 100,
+        end_ms: 200,
+      });
+      conn2.opts.onEvent?.({
+        type: "session.output_transcript.delta",
+        delta: "Sure is.",
+        start_ms: 210,
+        end_ms: 260,
+      });
+      conn2.opts.onEvent?.({
+        type: "session.input_transcript.delta",
+        delta: "that's all for now",
+        start_ms: 300,
+        end_ms: 500,
+      });
+      conn2.opts.onEvent?.({
+        type: "session.delegation.created",
+        offset_ms: 510,
+        delegation: { id: "del_pause_cmd", type: "delegation", target: "client" },
+      });
+    });
+    assert.equal(idleSleepCalls, 2, "M1: delegation_created voice pause after casual turn must sleep GPT-Live immediately");
+    assert.equal(controller!.connected, false);
+    assert.equal(submittedPrompts.length, 1);
+
+    // 6. Unit check: GptLiveTranscriptBuffer.getLatestUserTurnText() isolates newest user turn from earlier casual turns.
+    const tb = new gl.GptLiveTranscriptBuffer();
+    tb.appendDelta("user", "How's it going today?", 100);
+    tb.appendDelta("assistant", "Doing great!", 200);
+    tb.appendDelta("user", "pause", 300);
+    assert.equal(tb.getFreshUserText(), "How's it going today? pause");
+    assert.equal(tb.getLatestUserTurnText(), "pause");
+  } finally {
+    await act(async () => {
+      controller?.disconnect({ immediate: true });
+      root.unmount();
+    });
+    container.remove();
+  }
+});
+

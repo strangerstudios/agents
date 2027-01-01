@@ -674,7 +674,9 @@ function VoiceOrbDockActive({
   const defaultCaption = ambientGatingActive && !voice.muted && voice.state === "listening" && !voice.draftPaused
     ? ambientStandby
       ? `Ambient standby — say "${wakeDisplayName}" or tap Wake (Alt+Shift+V when focused).`
-      : `Listening · ${ambientFollowUpRemainingSec}s — speak naturally without repeating "${wakeDisplayName}".`
+      : isLive
+        ? `Live conversation active — say "pause" or "standby" to sleep, or auto-sleeps after 2m idle.`
+        : `Listening · ${ambientFollowUpRemainingSec}s — speak naturally without repeating "${wakeDisplayName}".`
     : isLive
       ? voice.liveSuspended
         ? "Paused to save minutes — tap Reconnect to resume."
@@ -847,6 +849,11 @@ function VoiceOrbDockActive({
                       );
                     })}
                   </div>
+                  {isGptLiveActive && (
+                    <p className="mt-1 text-[10px] leading-snug" style={{ color: "var(--fg-text-dim)" }}>
+                      GPT-Live 1.2 uses built-in turn-taking guided by your pace; exact pause timers and Manual send apply to Realtime.
+                    </p>
+                  )}
                 </div>
 
                 <div>
@@ -1419,9 +1426,9 @@ function VoiceOrbDockActive({
               {ambientSupported ? (
                 <div className="mt-1.5 space-y-1 text-[10px] leading-relaxed" style={{ color: "var(--fg-text-muted)" }}>
                   <p>
-                    Wait for &ldquo;{wakeDisplayName}&rdquo; before responding; stays active 20s after replies. No audio is
+                    Wait for &ldquo;{wakeDisplayName}&rdquo; before responding; Dictate stays active 20s after replies. No audio is
                     saved to disk &mdash; speech loud enough to trigger detection is checked via transcription. Live calls
-                    sleep after 75s idle.
+                    stay open for conversation and sleep after 2m idle (or say &ldquo;pause&rdquo; / &ldquo;standby&rdquo;).
                   </p>
                   <p style={{ color: "var(--fg-text-dim)" }}>
                     Shortcuts: <kbd className="font-mono">Alt+Shift+V</kbd> stops speech or toggles wake/standby;{" "}
@@ -1799,7 +1806,13 @@ function VoiceOrbDockActive({
                 )}
                 {ambientGatingActive && !voice.muted && voice.state === "listening" && !voice.draftPaused && (
                   <span
-                    aria-label={ambientStandby ? `Ambient standby — say ${wakeDisplayName}` : `Ambient listening ${ambientFollowUpRemainingSec} seconds remaining`}
+                    aria-label={
+                      ambientStandby
+                        ? `Ambient standby — say ${wakeDisplayName}`
+                        : isLive
+                          ? "Live conversation active — say pause or standby to sleep"
+                          : `Ambient listening ${ambientFollowUpRemainingSec} seconds remaining`
+                    }
                     className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none"
                     style={
                       ambientStandby
@@ -1815,7 +1828,11 @@ function VoiceOrbDockActive({
                           }
                     }
                   >
-                    {ambientStandby ? `Standing by — say "${wakeDisplayName}"` : `Listening · ${ambientFollowUpRemainingSec}s`}
+                    {ambientStandby
+                      ? `Standing by — say "${wakeDisplayName}"`
+                      : isLive
+                        ? 'Live · say "pause" for standby'
+                        : `Listening · ${ambientFollowUpRemainingSec}s`}
                   </span>
                 )}
                 {ambientStandby && isLive && (voice.ambientPendingUpdatesCount ?? 0) > 0 && (
