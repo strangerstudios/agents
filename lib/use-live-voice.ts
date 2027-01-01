@@ -30,6 +30,7 @@ import {
   buildDecisionProposalReadbackEvent,
   buildProgressAsideEvent,
   buildReadAloudResponseEvents,
+  buildReadAloudToolFollowupResponseEvent,
   buildSilentBackgroundContextEvent,
   checkBarge,
   computeBargeFloor,
@@ -107,6 +108,7 @@ import {
   stepVoiceSpeechRate,
   stepVoiceVerbosity,
   stripMarkdownForSpeech,
+  VOICE_PULL_OFFER_WINDOW_MS,
   type GestureHoldState,
   type VoiceAssistantMessage,
   type VoiceCadence,
@@ -438,6 +440,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
   const pendingUserTranscriptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const gptLiveUserSpeakingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastDeliveredRundownRef = useRef<AttentionQueueItem[]>([]);
+  const lastLivePullOfferAtRef = useRef<number | null>(null);
 
   // Attention queue gate timestamps (ms)
   const lastSpeechStoppedAtMsRef = useRef<number | null>(null);
@@ -729,6 +732,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
     clearTimer(pendingUserTranscriptTimerRef);
     pendingUserTranscriptCountRef.current = 0;
     lastDeliveredRundownRef.current = [];
+    lastLivePullOfferAtRef.current = null;
     clearTimer(gptLiveUserSpeakingTimerRef);
     clearTimer(gptLiveSpeakingTimerRef);
     clearTimer(gptLiveBargeMuteTimerRef);
@@ -1125,6 +1129,9 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       if (items.length === 0 || !connectedRef.current || gatedRef.current) return;
       lastDeliveredRundownRef.current = [...items];
       const verbosity = getEffectiveVerbosity();
+      if (verbosity !== "full") {
+        lastLivePullOfferAtRef.current = Date.now();
+      }
       const anyUserInitiated = items.some((it) => it.userInitiated);
 
       if (activeEngineRef.current === "gpt-live") {
@@ -1257,6 +1264,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
             };
           }
         }
+        // Never fall through to reading an unrelated old message when nothing is queued for a rundown.
+        return {
+          ok: false,
+          scope: "rundown",
+          error: "no_queued_updates",
+        };
       }
 
       const msgs = optsRef.current.assistantMessages;
@@ -1277,7 +1290,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         return {
           ok: false,
           scope,
-          error: scope === "rundown" ? "no_queued_updates" : "no_assistant_message",
+          error: "no_assistant_message",
         };
       }
       const stripped = stripMarkdownForSpeech(target.text);
@@ -2018,8 +2031,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         }
 
         // Pull-on-demand commands ("read the whole thing" / "give me the rundown") read clean stripped text directly without invoking the smart brain.
+        // Bare "read it"/"read that" only match shortly after a spoken pull offer; empty rundowns pass through as normal turns.
         const pullCandidate = wake?.matched && !wake.bareWake ? wake.strippedText : transcript;
-        const pullMatch = matchVoicePullCommand(pullCandidate);
+        const allowBarePronoun =
+          lastLivePullOfferAtRef.current !== null &&
+          Date.now() - lastLivePullOfferAtRef.current <= VOICE_PULL_OFFER_WINDOW_MS;
+        const pullMatch = matchVoicePullCommand(pullCandidate, { allowBarePronoun });
         if (pullMatch.matched) {
           const scope = pullMatch.kind === "rundown" ? "rundown" : "latest";
           const payload = resolveReadAloudPayload({ scope });
@@ -2038,11 +2055,12 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
             });
             break;
           }
-          optsRef.current.onVoiceToast?.(
-            scope === "rundown" ? "No queued updates to read" : "Nothing to read aloud yet",
-          );
-          optsRef.current.onStateChange("listening");
-          break;
+          if (scope === "latest") {
+            optsRef.current.onVoiceToast?.("Nothing to read aloud yet");
+            optsRef.current.onStateChange("listening");
+            break;
+          }
+          // Empty rundown ("catch me up", "what are the updates"): pass through as a normal user turn.
         }
 
         optsRef.current.onStateChange("thinking");
@@ -2318,6 +2336,21 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
                   seq: result.seq,
                   chosenIndex: result.chosenIndex,
                   optionLabel: result.optionLabel,
+                }),
+              ],
+            });
+            return;
+          }
+
+          if (name === "read_message_aloud" && result.ok === true) {
+            const scope = result.scope === "rundown" ? "rundown" : "latest";
+            queue.enqueue({
+              kind: "tool_output",
+              events: [
+                buildReadAloudToolFollowupResponseEvent({
+                  scope,
+                  agentName: optsRef.current.agentName,
+                  tonePreset: optsRef.current.tonePreset,
                 }),
               ],
             });
@@ -2754,7 +2787,10 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
                 return w.matched && !w.bareWake ? w.strippedText : userText;
               })()
             : userText;
-        const pullMatch = matchVoicePullCommand(pullCandidate);
+        const allowBarePronoun =
+          lastLivePullOfferAtRef.current !== null &&
+          Date.now() - lastLivePullOfferAtRef.current <= VOICE_PULL_OFFER_WINDOW_MS;
+        const pullMatch = matchVoicePullCommand(pullCandidate, { allowBarePronoun });
         if (pullMatch.matched) {
           const scope = pullMatch.kind === "rundown" ? "rundown" : "latest";
           const payload = resolveReadAloudPayload({ scope });
@@ -2769,18 +2805,18 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
             }
             optsRef.current.onVoiceToast?.(scope === "rundown" ? "Reading rundown" : "Reading full reply");
             resetIdleTimer();
-          } else {
+            return;
+          }
+          if (scope === "latest") {
             client.send(
               buildGptLiveCommentaryAppendEvent({
                 delegationId: delegationId || null,
-                content:
-                  scope === "rundown"
-                    ? "There are no queued updates to read right now."
-                    : "There is no recent reply to read aloud yet.",
+                content: "There is no recent reply to read aloud yet.",
               }),
             );
+            return;
           }
-          return;
+          // Empty rundown ("catch me up", "what are the updates"): fall through to normal delegation.
         }
 
         optsRef.current.debugBus?.emit({

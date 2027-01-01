@@ -88,7 +88,9 @@ import {
   THINKING_ACK_DELAY_MS,
   TTS_ECHO_WINDOW_MS,
   VOICE_PREFS_STORAGE_KEY,
+  VOICE_PULL_OFFER_WINDOW_MS,
   VOICE_SHORT_REPLY_MAX_CHARS,
+  VOICE_SUMMARIZE_CLIENT_MAX_CHARS,
   type GestureHoldState,
   type VoiceAssistantMessage,
   type VoiceBlockedState,
@@ -420,10 +422,13 @@ export function useVoiceMode({
   const lastDictateHeadsUpAtRef = useRef<number | null>(null);
   const [readingMessageId, setReadingMessageId] = useState<string | null>(null);
   const readAloudMessageIdRef = useRef<string | null>(null);
+  const readAloudGatedLiveRef = useRef(false);
   const [lastSummarizedMessageId, setLastSummarizedMessageId] = useState<string | null>(null);
   const lastSummarizedMessageIdRef = useRef<string | null>(null);
   const summarizedTextByIdRef = useRef<Map<string, string>>(new Map());
   const lastRundownMessagesRef = useRef<VoiceAssistantMessage[]>([]);
+  const lastPullOfferAtRef = useRef<number | null>(null);
+  const pullStateThreadIdRef = useRef<string | null>(activeThreadId);
   const summarizeAbortRef = useRef<AbortController | null>(null);
   const summarizingRef = useRef(false);
   const dictateWakeMetaRef = useRef<{ reason: "working_wake" | "tail_bubble"; highestPriority?: VoiceUpdatePriority } | null>(null);
@@ -1263,6 +1268,28 @@ export function useVoiceMode({
     }
   }, [stopActivePlayback]);
 
+  const restoreLiveGateAfterReadAloud = useCallback(() => {
+    if (!readAloudGatedLiveRef.current) return;
+    readAloudGatedLiveRef.current = false;
+    if (
+      activeSessionRef.current &&
+      prefsRef.current.mode === "live" &&
+      !pausedAwayRef.current &&
+      !mutedRef.current
+    ) {
+      liveVoiceRef.current.setGated(false, "muted");
+    }
+  }, []);
+
+  const resetPullState = useCallback((nextThreadId: string | null) => {
+    pullStateThreadIdRef.current = nextThreadId;
+    lastSummarizedMessageIdRef.current = null;
+    setLastSummarizedMessageId(null);
+    summarizedTextByIdRef.current.clear();
+    lastRundownMessagesRef.current = [];
+    lastPullOfferAtRef.current = null;
+  }, []);
+
   const clearSpeechQueue = useCallback(() => {
     clearReplyGuardTimer();
     cancelThinkingAck({ stopAudio: true });
@@ -1276,6 +1303,7 @@ export function useVoiceMode({
       readAloudMessageIdRef.current = null;
       setReadingMessageId(null);
     }
+    restoreLiveGateAfterReadAloud();
     ttsGenRef.current += 1;
     ttsFailedGenRef.current = null;
     for (const item of ttsQueueRef.current) {
@@ -1289,7 +1317,7 @@ export function useVoiceMode({
     sawPostArmOutputRef.current = false;
     streamDoneRef.current = false;
     stopActivePlayback();
-  }, [cancelThinkingAck, clearReplyGuardTimer, stopActivePlayback]);
+  }, [cancelThinkingAck, clearReplyGuardTimer, restoreLiveGateAfterReadAloud, stopActivePlayback]);
 
   // Refs for circular callbacks between listening, playback, thinking ack, and barge-in
   const beginListeningRef = useRef<(opts?: BeginListeningOptions) => void>(() => {});
@@ -2496,7 +2524,8 @@ export function useVoiceMode({
     }
 
     const playViaWebAudio = async (rate: number): Promise<void> => {
-      if (!decoded.buffer || !ctx || ctx.state === "closed" || !outAnalyser) return;
+      const dest: AudioNode | null = outAnalyser ?? outputGainRef.current ?? ctx?.destination ?? null;
+      if (!decoded.buffer || !ctx || ctx.state === "closed" || !dest) return;
       if (ctx.state === "suspended") {
         await ctx.resume().catch(() => {});
       }
@@ -2510,7 +2539,7 @@ export function useVoiceMode({
         if (rate !== 1.0 && source.playbackRate && typeof source.playbackRate.value === "number") {
           source.playbackRate.value = rate;
         }
-        source.connect(outAnalyser);
+        source.connect(dest);
         activeSourceRef.current = source;
         source.onended = () => {
           if (activeSourceRef.current === source) activeSourceRef.current = null;
@@ -2528,8 +2557,16 @@ export function useVoiceMode({
 
     // Use pitch-preserving HTMLAudioElement when speechRate !== 1.0 so speed shifts don't alter voice pitch.
     const preferHtmlForPitch = speechRate !== 1.0 && typeof Audio !== "undefined" && typeof URL.createObjectURL === "function";
-    if (!preferHtmlForPitch && decoded.buffer && ctx && ctx.state !== "closed" && outAnalyser) {
+    const webAudioDest: AudioNode | null = outAnalyser ?? outputGainRef.current ?? ctx?.destination ?? null;
+    if (!preferHtmlForPitch && decoded.buffer && ctx && ctx.state !== "closed" && webAudioDest) {
       await playViaWebAudio(1.0);
+      return;
+    }
+
+    if (typeof Audio === "undefined" || typeof URL.createObjectURL !== "function") {
+      if (decoded.buffer && ctx && ctx.state !== "closed" && webAudioDest) {
+        await playViaWebAudio(speechRate);
+      }
       return;
     }
 
@@ -2600,6 +2637,7 @@ export function useVoiceMode({
       if (readAloudMessageIdRef.current !== null) {
         readAloudMessageIdRef.current = null;
         setReadingMessageId(null);
+        restoreLiveGateAfterReadAloud();
       }
       if (!activeSessionRef.current) return;
       if (blockedRef.current?.dialogUp) {
@@ -2671,6 +2709,7 @@ export function useVoiceMode({
             if (wasReadAloud) {
               readAloudMessageIdRef.current = null;
               setReadingMessageId(null);
+              restoreLiveGateAfterReadAloud();
             }
             if (!activeSessionRef.current) {
               // Standalone Read Aloud completed while Voice Mode is idle.
@@ -2693,7 +2732,7 @@ export function useVoiceMode({
         }
       }
     })();
-  }, [endRecentTts, fetchTtsAudio, finishAwaitingReplyAndListen, playResolvedAudio, setVoiceState, startRecentTts]);
+  }, [endRecentTts, fetchTtsAudio, finishAwaitingReplyAndListen, playResolvedAudio, restoreLiveGateAfterReadAloud, setVoiceState, startRecentTts]);
 
   playResolvedAudioRef.current = playResolvedAudio;
   pumpTtsQueueRef.current = pumpTtsQueue;
@@ -2741,6 +2780,11 @@ export function useVoiceMode({
       showVoiceToast("Nothing speakable in that message");
       return;
     }
+    const shouldGateLive =
+      activeSessionRef.current &&
+      prefsRef.current.mode === "live" &&
+      !pausedAwayRef.current &&
+      !mutedRef.current;
     if (activeSessionRef.current && prefsRef.current.mode === "live") {
       liveVoiceRef.current.bargeIn();
     }
@@ -2748,6 +2792,11 @@ export function useVoiceMode({
       stopRecorder("discard");
     }
     clearSpeechQueue();
+    if (shouldGateLive) {
+      // Mute/gate Live WebRTC input while standalone Read Aloud plays so speaker audio never triggers self-echo or attention flushes.
+      readAloudGatedLiveRef.current = true;
+      liveVoiceRef.current.setGated(true, "muted");
+    }
     if ((!audioCtxRef.current || audioCtxRef.current.state === "closed") && typeof AudioContext !== "undefined") {
       try {
         const ctx = new AudioContext();
@@ -2762,7 +2811,14 @@ export function useVoiceMode({
     enqueueSpeechChunks(chunks);
   }, [clearSpeechQueue, enqueueSpeechChunks, setupOutputBus, showVoiceToast, stopReadAloud, stopRecorder]);
 
-  // Stop standalone Read Aloud cleanly when switching threads.
+  // Stop standalone Read Aloud cleanly when switching threads, and keep pull state strictly thread-scoped.
+  const effectivePullThreadId = voiceThreadId ?? activeThreadId;
+  useEffect(() => {
+    if (pullStateThreadIdRef.current !== effectivePullThreadId) {
+      resetPullState(effectivePullThreadId);
+    }
+  }, [effectivePullThreadId, resetPullState]);
+
   useEffect(() => {
     if (!activeSessionRef.current && readAloudMessageIdRef.current !== null) {
       clearSpeechQueue();
@@ -3320,14 +3376,15 @@ export function useVoiceMode({
       }
 
       // Pull-on-demand verbal commands ("read the whole thing", "give me the rundown") play clean stripped text directly without an extra LLM call.
-      const pullCmd = matchVoicePullCommand(text);
+      // Bare "read it"/"read that" only match shortly after a spoken pull offer; empty rundowns pass through to the brain as normal prompts.
+      const currentPullThread = voiceThreadIdRef.current ?? activeThreadIdRef.current;
+      const pullScopeMatches = pullStateThreadIdRef.current === currentPullThread;
+      const allowBarePronoun =
+        pullScopeMatches &&
+        lastPullOfferAtRef.current !== null &&
+        Date.now() - lastPullOfferAtRef.current <= VOICE_PULL_OFFER_WINDOW_MS;
+      const pullCmd = matchVoicePullCommand(text, { allowBarePronoun });
       if (pullCmd.matched) {
-        dictateSpeechStoppedPerfRef.current = null;
-        lastDictateSpeechStoppedAtRef.current = null;
-        resetDraft();
-        if (commitTokenRef.current === commitToken) {
-          committingDraftRef.current = false;
-        }
         const msgs = assistantMessagesRef.current;
         if (pullCmd.kind === "rundown") {
           let rundownMsgs: VoiceAssistantMessage[] = [];
@@ -3342,12 +3399,19 @@ export function useVoiceMode({
             setDictatePendingUpdatesCount(0);
             listeningBaselineRef.current = createListeningBaseline(msgs);
             if (rundownMsgs.length > 0) {
+              pullStateThreadIdRef.current = currentPullThread;
               lastRundownMessagesRef.current = rundownMsgs.map((m) => ({ ...m }));
             }
-          } else if (lastRundownMessagesRef.current.length > 0) {
+          } else if (pullScopeMatches && lastRundownMessagesRef.current.length > 0) {
             rundownMsgs = lastRundownMessagesRef.current;
           }
           if (rundownMsgs.length > 0) {
+            dictateSpeechStoppedPerfRef.current = null;
+            lastDictateSpeechStoppedAtRef.current = null;
+            resetDraft();
+            if (commitTokenRef.current === commitToken) {
+              committingDraftRef.current = false;
+            }
             const combined =
               rundownMsgs.length === 1
                 ? rundownMsgs[0].text
@@ -3357,39 +3421,47 @@ export function useVoiceMode({
             readMessageAloud(rundownMsgs[rundownMsgs.length - 1].id, combined);
             return;
           }
-        }
-        const targetId = lastSummarizedMessageIdRef.current;
-        let targetMsg: { id: string; text: string } | null = null;
-        if (targetId) {
-          const fromList = msgs.find((m) => m.id === targetId && stripMarkdownForSpeech(m.text).length > 0);
-          if (fromList) {
-            targetMsg = { id: fromList.id, text: fromList.text };
-          } else {
-            const cached = summarizedTextByIdRef.current.get(targetId);
-            if (cached && stripMarkdownForSpeech(cached).length > 0) {
-              targetMsg = { id: targetId, text: cached };
+          // Nothing queued or recently coalesced: let "catch me up" / "what are the updates" pass through to the brain.
+        } else {
+          dictateSpeechStoppedPerfRef.current = null;
+          lastDictateSpeechStoppedAtRef.current = null;
+          resetDraft();
+          if (commitTokenRef.current === commitToken) {
+            committingDraftRef.current = false;
+          }
+          const targetId = pullScopeMatches ? lastSummarizedMessageIdRef.current : null;
+          let targetMsg: { id: string; text: string } | null = null;
+          if (targetId) {
+            const fromList = msgs.find((m) => m.id === targetId && stripMarkdownForSpeech(m.text).length > 0);
+            if (fromList) {
+              targetMsg = { id: fromList.id, text: fromList.text };
+            } else {
+              const cached = summarizedTextByIdRef.current.get(targetId);
+              if (cached && stripMarkdownForSpeech(cached).length > 0) {
+                targetMsg = { id: targetId, text: cached };
+              }
             }
           }
-        }
-        if (!targetMsg) {
-          for (let i = msgs.length - 1; i >= 0; i--) {
-            if (stripMarkdownForSpeech(msgs[i].text).length > 0) {
-              targetMsg = { id: msgs[i].id, text: msgs[i].text };
-              break;
+          if (!targetMsg) {
+            for (let i = msgs.length - 1; i >= 0; i--) {
+              if (stripMarkdownForSpeech(msgs[i].text).length > 0) {
+                targetMsg = { id: msgs[i].id, text: msgs[i].text };
+                break;
+              }
             }
           }
-        }
-        if (targetMsg) {
-          playEarcon("ready");
-          showVoiceToast(pullCmd.kind === "rundown" ? "Reading rundown" : "Reading full reply");
-          readMessageAloud(targetMsg.id, targetMsg.text);
+          if (targetMsg) {
+            playEarcon("ready");
+            showVoiceToast("Reading full reply");
+            readMessageAloud(targetMsg.id, targetMsg.text);
+            return;
+          }
+          showVoiceToast("Nothing to read aloud yet");
+          if (midTurn) return;
+          setCaption("");
+          beginListeningRef.current({ preRollMs: DEFAULT_PRE_ROLL_MS });
           return;
         }
-        showVoiceToast(pullCmd.kind === "rundown" ? "No queued updates to read" : "Nothing to read aloud yet");
-        if (midTurn) return;
-        setCaption("");
-        beginListeningRef.current({ preRollMs: DEFAULT_PRE_ROLL_MS });
-        return;
       }
 
       // M2: Deterministic pre-submit verbal voice-output command interceptor ("speak slower", "go quiet", "be more concise", etc.).
@@ -4283,8 +4355,15 @@ export function useVoiceMode({
           const latestBubble = speakableBubbles[speakableBubbles.length - 1];
 
           const recordSummarizedTarget = () => {
+            const activePullThread = voiceThreadIdRef.current ?? activeThreadIdRef.current;
+            if (pullStateThreadIdRef.current !== activePullThread) {
+              summarizedTextByIdRef.current.clear();
+              lastRundownMessagesRef.current = [];
+              pullStateThreadIdRef.current = activePullThread;
+            }
             lastSummarizedMessageIdRef.current = latestBubble.id;
             setLastSummarizedMessageId(latestBubble.id);
+            lastPullOfferAtRef.current = Date.now();
             const map = summarizedTextByIdRef.current;
             for (const b of speakableBubbles) {
               map.set(b.id, b.text);
@@ -4337,7 +4416,7 @@ export function useVoiceMode({
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({
-                    text: combinedRaw,
+                    text: combinedRaw.slice(0, VOICE_SUMMARIZE_CLIENT_MAX_CHARS),
                     verbosity: activeVerbosity,
                     isOrchestratorThread: isOrchestratorThreadRef.current,
                     coalescedCount: speakableBubbles.length,
@@ -4491,6 +4570,7 @@ export function useVoiceMode({
     const gen = ++sessionGenRef.current;
     const stale = () => gen !== sessionGenRef.current;
     const pinnedThread = activeThreadIdRef.current;
+    resetPullState(pinnedThread);
     activeSessionRef.current = true;
     voiceThreadIdRef.current = pinnedThread;
     pausedAwayRef.current = false;
@@ -4668,7 +4748,7 @@ export function useVoiceMode({
     syncActiveEngineUi();
     setCaption("");
     beginListening({ playEarcon: true });
-  }, [available, beginAmbientLiveStandby, beginListening, clearSpeechQueue, isAmbientLiveActive, loadVoiceConfig, resetDraft, setHeardSpeechState, setVoiceState, setupOutputBus, stop, syncActiveEngineUi, teardownOutputChain]);
+  }, [available, beginAmbientLiveStandby, beginListening, clearSpeechQueue, isAmbientLiveActive, loadVoiceConfig, resetDraft, resetPullState, setHeardSpeechState, setVoiceState, setupOutputBus, stop, syncActiveEngineUi, teardownOutputChain]);
 
   const toggleMute = useCallback(() => {
     if (!activeSessionRef.current) return;
@@ -5529,8 +5609,17 @@ export function useVoiceMode({
   }, [enabled, featureSupported, activeThreadId, stop]);
 
   useEffect(() => () => {
-    if (activeSessionRef.current) stop();
-  }, [stop]);
+    if (activeSessionRef.current) {
+      stop();
+      return;
+    }
+    clearSpeechQueue();
+    dspPlayerRef.current?.dispose();
+    dspPlayerRef.current = null;
+    teardownOutputChain();
+    void audioCtxRef.current?.close().catch(() => {});
+    audioCtxRef.current = null;
+  }, [clearSpeechQueue, stop, teardownOutputChain]);
 
   // Clear startup mic errors automatically when idle so the composer stays clean.
   useEffect(() => {

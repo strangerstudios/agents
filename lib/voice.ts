@@ -561,6 +561,11 @@ export function appendSpokenPullOffer(
   return `${withPunct} ${offer}`;
 }
 
+/** Max input length (chars) sent to POST /api/voice/summarize to stay well below the 32 KB body cap. */
+export const VOICE_SUMMARIZE_CLIENT_MAX_CHARS = 12_000;
+/** Time window (ms) after a spoken pull offer during which bare "read it" / "read that" acts as a pull command. */
+export const VOICE_PULL_OFFER_WINDOW_MS = 60_000;
+
 export type VoicePullCommandKind = "read_full" | "rundown";
 
 export type VoicePullCommandMatch =
@@ -571,17 +576,23 @@ const PULL_LEADING_AFFIRM_RE =
   /^(?:(?:yes|yeah|yep|yup|sure|ok|okay|alright|hey|please|can\s+you|could\s+you|would\s+you)(?:[\s,!?:;]+|$))+/i;
 const PULL_TRAILING_POLITE_RE = /[\s,.;:!?]*(?:please)?[\s,.;:!?]*$/i;
 
-const READ_FULL_COMMAND_RE =
-  /^(?:read\s+(?:me\s+)?(?:the\s+)?(?:whole|full|entire)\s+(?:thing|message|reply|response|answer|update)|read\s+(?:all\s+of\s+it|the\s+rest|that(?:\s+(?:back|aloud|out\s+loud))?|it(?:\s+(?:all|aloud|out\s+loud))?)|(?:hear|speak|say)\s+(?:the\s+)?(?:whole|full|entire)\s+(?:thing|message|reply|response)|read\s+aloud|read\s+out\s+loud)$/i;
+const EXPLICIT_READ_FULL_COMMAND_RE =
+  /^(?:read\s+(?:me\s+)?(?:the\s+)?(?:whole|full|entire)\s+(?:thing|message|reply|response|answer|update)|read\s+(?:all\s+of\s+it|the\s+rest|that\s+(?:back|aloud|out\s+loud)|it\s+(?:all|aloud|out\s+loud))|(?:hear|speak|say)\s+(?:the\s+)?(?:whole|full|entire)\s+(?:thing|message|reply|response)|read\s+aloud|read\s+out\s+loud)$/i;
+
+const BARE_READ_PRONOUN_COMMAND_RE = /^read\s+(?:it|that)$/i;
 
 const RUNDOWN_COMMAND_RE =
   /^(?:(?:give\s+me\s+|let(?:'s|\s+us)\s+hear\s+|what(?:'s|s|\s+is)\s+)?(?:the\s+)?(?:full\s+)?rundown|catch\s+me\s+up(?:\s+on\s+(?:the\s+)?(?:updates?|workers?|everything))?|what(?:'s|\s+is|\s+are)\s+(?:the\s+)?(?:queued\s+|pending\s+)?updates?|read\s+(?:me\s+)?(?:the\s+)?(?:queued\s+|pending\s+)?updates?)$/i;
 
 /**
  * Deterministic pull-on-demand command matcher ("read the whole thing", "give me the rundown").
- * Never matches bare affirmations ("yes", "sure") or prompts with trailing follow-up instructions.
+ * Bare pronoun phrases ("read it", "read that") only match when `opts.allowBarePronoun` is true
+ * (within a short window after a spoken pull offer); bare affirmations and mixed prompts never match.
  */
-export function matchVoicePullCommand(text: string): VoicePullCommandMatch {
+export function matchVoicePullCommand(
+  text: string,
+  opts: { allowBarePronoun?: boolean } = {},
+): VoicePullCommandMatch {
   const raw = String(text || "")
     .replace(/[\u2018\u2019]/g, "'")
     .trim();
@@ -593,7 +604,10 @@ export function matchVoicePullCommand(text: string): VoicePullCommandMatch {
     .trim();
   if (!stripped) return { matched: false };
 
-  if (READ_FULL_COMMAND_RE.test(stripped)) {
+  if (EXPLICIT_READ_FULL_COMMAND_RE.test(stripped)) {
+    return { matched: true, kind: "read_full" };
+  }
+  if (opts.allowBarePronoun && BARE_READ_PRONOUN_COMMAND_RE.test(stripped)) {
     return { matched: true, kind: "read_full" };
   }
   if (RUNDOWN_COMMAND_RE.test(stripped)) {
@@ -609,12 +623,6 @@ export const LIVE_TONE_PRESET_RULES: Record<VoiceTonePreset, string> = {
   conversational: "Delivery tone: conversational — speak warmly and naturally like chatting with a teammate.",
   detailed: "Delivery tone: detailed — give fuller, well-paced spoken explanations covering key details.",
 };
-
-/** Return the Live delivery-tone instruction line for `tonePreset` (empty string for `"default"`). */
-export function formatLiveTonePresetRule(tonePreset?: VoiceTonePreset): string {
-  const normalized = tonePreset ? normalizeVoiceTonePreset(tonePreset) : "default";
-  return LIVE_TONE_PRESET_RULES[normalized] ?? "";
-}
 
 /** Join all `type === "text"` parts of a UIMessage into a single markdown string. */
 export function extractAssistantText(parts: Array<{ type: string; text?: string }> | undefined): string {
