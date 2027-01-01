@@ -416,6 +416,113 @@ test("POST /api/threads/[id]/ui-action: validates show_view allowlist and resolv
   assert.equal(stolenPane.status, 404);
 });
 
+// ─── 5b. Full-screen control (`set_fullscreen` + optional `fullscreen` on `open_file`/`show_view`) ───
+
+test("POST /api/threads/[id]/ui-action: validates set_fullscreen and optional fullscreen on open_file/show_view", async () => {
+  const received: UiEventsModule.WorkspaceUiActionEvent[] = [];
+  const unsub = uiEvents.subscribeWorkspaceUiAction(1, (ev) => received.push(ev));
+  try {
+    // set_fullscreen true/false without view
+    const fsOn = await postUiAction("t-local", { action: "set_fullscreen", fullscreen: true }, adminKey);
+    assert.equal(fsOn.status, 200);
+    const fsOnJson = (await fsOn.json()) as { ok: boolean; action: string; fullscreen: boolean; view?: string; delivered: number };
+    assert.equal(fsOnJson.ok, true);
+    assert.equal(fsOnJson.action, "set_fullscreen");
+    assert.equal(fsOnJson.fullscreen, true);
+    assert.equal(fsOnJson.view, undefined);
+    assert.equal(fsOnJson.delivered, 1);
+
+    const fsOff = await postUiAction("t-local", { action: "set_fullscreen", fullscreen: false }, adminKey);
+    assert.equal(fsOff.status, 200);
+    const fsOffJson = (await fsOff.json()) as { ok: boolean; action: string; fullscreen: boolean };
+    assert.equal(fsOffJson.action, "set_fullscreen");
+    assert.equal(fsOffJson.fullscreen, false);
+
+    // set_fullscreen with optional view
+    for (const view of ["files", "artifacts", "changed", "decisions", "browser"]) {
+      const res = await postUiAction("t-local", { action: "set_fullscreen", fullscreen: true, view }, adminKey);
+      assert.equal(res.status, 200, `expected 200 for set_fullscreen view=${view}`);
+      const j = (await res.json()) as { action: string; fullscreen: boolean; view: string };
+      assert.equal(j.action, "set_fullscreen");
+      assert.equal(j.fullscreen, true);
+      assert.equal(j.view, view);
+    }
+
+    // open_file + fullscreen: true/false
+    const openFs = await postUiAction(
+      "t-local",
+      { action: "open_file", path: "artifacts/report.md", fullscreen: true },
+      adminKey,
+    );
+    assert.equal(openFs.status, 200);
+    const openFsJson = (await openFs.json()) as { action: string; path: string; fullscreen: boolean };
+    assert.equal(openFsJson.action, "open_file");
+    assert.equal(openFsJson.path, "artifacts/report.md");
+    assert.equal(openFsJson.fullscreen, true);
+
+    const openFsOff = await postUiAction(
+      "t-local",
+      { action: "open_file", path: "README.md", fullscreen: false },
+      adminKey,
+    );
+    assert.equal(openFsOff.status, 200);
+    assert.equal(((await openFsOff.json()) as { fullscreen: boolean }).fullscreen, false);
+
+    // show_view + fullscreen: true/false
+    const viewFs = await postUiAction(
+      "t-local",
+      { action: "show_view", view: "browser", fullscreen: true },
+      adminKey,
+    );
+    assert.equal(viewFs.status, 200);
+    const viewFsJson = (await viewFs.json()) as { action: string; view: string; fullscreen: boolean };
+    assert.equal(viewFsJson.action, "show_view");
+    assert.equal(viewFsJson.view, "browser");
+    assert.equal(viewFsJson.fullscreen, true);
+
+    const viewFsOff = await postUiAction(
+      "t-local",
+      { action: "show_view", view: "changed", fullscreen: false },
+      adminKey,
+    );
+    assert.equal(viewFsOff.status, 200);
+    assert.equal(((await viewFsOff.json()) as { fullscreen: boolean }).fullscreen, false);
+
+    // id="current" works with set_fullscreen
+    const currentFs = await postUiAction(
+      "current",
+      { action: "set_fullscreen", fullscreen: true },
+      adminKey,
+      { "X-Agents-Thread": "t-local" },
+    );
+    assert.equal(currentFs.status, 200);
+    const currentFsJson = (await currentFs.json()) as { threadId: string; fullscreen: boolean };
+    assert.equal(currentFsJson.threadId, "t-local");
+    assert.equal(currentFsJson.fullscreen, true);
+
+    const countBeforeBad = received.length;
+
+    // Invalid fullscreen types & missing fullscreen on set_fullscreen -> 400
+    for (const badBody of [
+      { action: "set_fullscreen" },
+      { action: "set_fullscreen", fullscreen: "true" },
+      { action: "set_fullscreen", fullscreen: 1 },
+      { action: "set_fullscreen", fullscreen: null },
+      { action: "set_fullscreen", fullscreen: true, view: "terminal" },
+      { action: "set_fullscreen", fullscreen: true, view: "voice-debug" },
+      { action: "set_fullscreen", fullscreen: true, view: "" },
+      { action: "open_file", path: "README.md", fullscreen: "yes" },
+      { action: "show_view", view: "files", fullscreen: 0 },
+    ]) {
+      const res = await postUiAction("t-local", badBody, adminKey);
+      assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(badBody)}, got ${res.status}`);
+    }
+    assert.equal(received.length, countBeforeBad, "invalid payloads must not publish events");
+  } finally {
+    unsub();
+  }
+});
+
 // ─── 6. SSE delivery: cookie sessions only, user-isolated, never inbox:read API keys ───
 
 test("GET /api/inbox/stream: cookie session receives own ui_action events; inbox:read API key does NOT", async () => {
@@ -546,6 +653,37 @@ test("createFileTools: exposes show_in_workspace only with workspace, validates 
     const voiceDebugRes = await withWs.show_in_workspace.execute({ action: "show_view", view: "voice-debug" });
     assert.equal(voiceDebugRes.ok, false);
     assert.equal(received.length, 2, "disallowed views must not publish events");
+
+    const openFsRes = await withWs.show_in_workspace.execute({
+      action: "open_file",
+      path: "artifacts/report.md",
+      fullscreen: true,
+    });
+    assert.equal(openFsRes.ok, true);
+    assert.equal(openFsRes.path, "artifacts/report.md");
+    assert.equal(openFsRes.fullscreen, true);
+    assert.equal(received[2].fullscreen, true);
+
+    const setFsRes = await withWs.show_in_workspace.execute({
+      action: "set_fullscreen",
+      fullscreen: true,
+      view: "browser",
+    });
+    assert.equal(setFsRes.ok, true);
+    assert.equal(setFsRes.action, "set_fullscreen");
+    assert.equal(setFsRes.view, "browser");
+    assert.equal(setFsRes.fullscreen, true);
+
+    const exitFsRes = await withWs.show_in_workspace.execute({
+      action: "set_fullscreen",
+      fullscreen: false,
+    });
+    assert.equal(exitFsRes.ok, true);
+    assert.equal(exitFsRes.fullscreen, false);
+
+    const badFsRes = await withWs.show_in_workspace.execute({ action: "set_fullscreen" });
+    assert.equal(badFsRes.ok, false);
+    assert.equal(received.length, 5);
   } finally {
     unsub();
   }
@@ -691,6 +829,180 @@ test("workspace-ui-client: bounded event-ID dedupe and non-destructive apply-vs-
     assert.equal(meta.warning, null);
     assert.equal(meta.openLabel, "Open");
   }
+
+  // Fullscreen targets: open_file + fullscreen preserves dirty guard; set_fullscreen exit is non-destructive
+  const openFsEv: UiEventsModule.WorkspaceUiActionEvent = {
+    id: "ev-open-fs",
+    threadId: "t-1",
+    userId: 1,
+    action: "open_file",
+    path: "artifacts/report.md",
+    fullscreen: true,
+    ts: 2,
+  };
+  assert.deepEqual(uiClient.decideWorkspaceUiAction(openFsEv, baseState), {
+    kind: "apply",
+    target: { kind: "open_file", path: "artifacts/report.md", fullscreen: true },
+  });
+  const dirtyOpenFs = uiClient.decideWorkspaceUiAction(openFsEv, { ...baseState, filesEditorDirty: true });
+  assert.equal(dirtyOpenFs.kind, "prompt");
+  if (dirtyOpenFs.kind === "prompt") {
+    assert.equal(dirtyOpenFs.reason, "files_dirty");
+    const meta = uiClient.formatWorkspaceUiPromptMeta(dirtyOpenFs.target, dirtyOpenFs.reason, "Flint");
+    assert.equal(meta.title, "Flint wants to show artifacts/report.md in full screen");
+    assert.equal(meta.warning, "Unsaved changes will be lost.");
+    assert.equal(meta.openLabel, "Discard & Open");
+  }
+
+  // show_view + fullscreen: true/false
+  assert.deepEqual(
+    uiClient.decideWorkspaceUiAction(
+      { id: "ev-view-fs", threadId: "t-1", userId: 1, action: "show_view", view: "browser", fullscreen: true, ts: 3 },
+      baseState,
+    ),
+    { kind: "apply", target: { kind: "show_view", view: "browser", fullscreen: true } },
+  );
+  assert.deepEqual(
+    uiClient.decideWorkspaceUiAction(
+      { id: "ev-view-fs-off", threadId: "t-1", userId: 1, action: "show_view", view: "changed", fullscreen: false, ts: 4 },
+      baseState,
+    ),
+    { kind: "apply", target: { kind: "show_view", view: "changed", fullscreen: false } },
+  );
+
+  // set_fullscreen exit always applies immediately (never discards edits or steals focus)
+  assert.deepEqual(
+    uiClient.decideWorkspaceUiAction(
+      { id: "ev-fs-off", threadId: "t-1", userId: 1, action: "set_fullscreen", fullscreen: false, ts: 5 },
+      { ...baseState, filesEditorDirty: true, centerView: "settings", isMobile: true },
+    ),
+    { kind: "apply", target: { kind: "set_fullscreen", fullscreen: false } },
+  );
+
+  // set_fullscreen enter without view applies even when filesEditorDirty (mounted editor is preserved)
+  assert.deepEqual(
+    uiClient.decideWorkspaceUiAction(
+      { id: "ev-fs-on", threadId: "t-1", userId: 1, action: "set_fullscreen", fullscreen: true, ts: 6 },
+      { ...baseState, filesEditorDirty: true },
+    ),
+    { kind: "apply", target: { kind: "set_fullscreen", fullscreen: true } },
+  );
+  // set_fullscreen enter switching to another view while filesEditorDirty prompts
+  assert.equal(
+    uiClient.decideWorkspaceUiAction(
+      { id: "ev-fs-browser-dirty", threadId: "t-1", userId: 1, action: "set_fullscreen", fullscreen: true, view: "browser", ts: 7 },
+      { ...baseState, filesEditorDirty: true },
+    ).kind,
+    "prompt",
+  );
+  // set_fullscreen enter maps artifacts -> files when wsCanFiles=true, artifacts when wsCanFiles=false
+  assert.deepEqual(
+    uiClient.decideWorkspaceUiAction(
+      { id: "ev-fs-art-1", threadId: "t-1", userId: 1, action: "set_fullscreen", fullscreen: true, view: "artifacts", ts: 8 },
+      { ...baseState, wsCanFiles: true },
+    ),
+    { kind: "apply", target: { kind: "set_fullscreen", fullscreen: true, view: "files" } },
+  );
+  assert.deepEqual(
+    uiClient.decideWorkspaceUiAction(
+      { id: "ev-fs-art-2", threadId: "t-1", userId: 1, action: "set_fullscreen", fullscreen: true, view: "artifacts", ts: 9 },
+      { ...baseState, wsCanFiles: false },
+    ),
+    { kind: "apply", target: { kind: "set_fullscreen", fullscreen: true, view: "artifacts" } },
+  );
+  // set_fullscreen enter while away_from_chat prompts with "Full screen" CTA
+  const awayFs = uiClient.decideWorkspaceUiAction(
+    { id: "ev-fs-away", threadId: "t-1", userId: 1, action: "set_fullscreen", fullscreen: true, ts: 10 },
+    { ...baseState, centerView: "settings" },
+  );
+  assert.equal(awayFs.kind, "prompt");
+  if (awayFs.kind === "prompt") {
+    const meta = uiClient.formatWorkspaceUiPromptMeta(awayFs.target, awayFs.reason, "Flint");
+    assert.equal(meta.title, "Flint wants to enter full screen");
+    assert.equal(meta.warning, null);
+    assert.equal(meta.openLabel, "Full screen");
+  }
+
+  // resolveFullscreenTargetPanel covers every panel state without ever landing on a blank panel
+  assert.deepEqual(
+    uiClient.resolveFullscreenTargetPanel("browser", {
+      canStackViews: true,
+      effectiveFullscreenView: null,
+      openIds: ["files"],
+      collapsedIds: [],
+      maximizedId: null,
+      wsCanFiles: true,
+      wsView: "files",
+      wsDefaultView: "changed",
+    }),
+    { fullscreenId: "browser", openViewId: "browser" },
+  );
+  assert.deepEqual(
+    uiClient.resolveFullscreenTargetPanel(undefined, {
+      canStackViews: true,
+      effectiveFullscreenView: null,
+      openIds: ["changed", "files"],
+      collapsedIds: [],
+      maximizedId: null,
+      wsCanFiles: true,
+      wsView: "changed",
+      wsDefaultView: "changed",
+      hasOpenFile: true,
+    }),
+    { fullscreenId: "files" },
+  );
+  assert.deepEqual(
+    uiClient.resolveFullscreenTargetPanel(undefined, {
+      canStackViews: true,
+      effectiveFullscreenView: null,
+      openIds: ["voice-debug"],
+      collapsedIds: [],
+      maximizedId: null,
+      wsCanFiles: true,
+      wsView: "changed",
+      wsDefaultView: "changed",
+    }),
+    { fullscreenId: "voice-debug" },
+  );
+  assert.deepEqual(
+    uiClient.resolveFullscreenTargetPanel(undefined, {
+      canStackViews: true,
+      effectiveFullscreenView: null,
+      openIds: ["changed", "files"],
+      collapsedIds: ["changed", "files"],
+      maximizedId: null,
+      wsCanFiles: true,
+      wsView: "changed",
+      wsDefaultView: "changed",
+    }),
+    { fullscreenId: "files" },
+  );
+  assert.deepEqual(
+    uiClient.resolveFullscreenTargetPanel(undefined, {
+      canStackViews: true,
+      effectiveFullscreenView: null,
+      openIds: [],
+      collapsedIds: [],
+      maximizedId: null,
+      wsCanFiles: true,
+      wsView: "changed",
+      wsDefaultView: "changed",
+    }),
+    { fullscreenId: "files", openViewId: "files" },
+  );
+  assert.deepEqual(
+    uiClient.resolveFullscreenTargetPanel(undefined, {
+      canStackViews: false,
+      effectiveFullscreenView: null,
+      openIds: ["files"],
+      collapsedIds: [],
+      maximizedId: null,
+      wsCanFiles: true,
+      wsView: "files",
+      wsDefaultView: "changed",
+    }),
+    { fullscreenId: "__pane__" },
+  );
 });
 
 // ─── 9. CLI `agents-cli show` end-to-end ───
@@ -761,9 +1073,31 @@ test("agents-cli show: builds correct requests for <path>, --view, --thread, and
     assert.equal(recorded[5].path, "/api/threads/t_xyz/ui-action");
     assert.deepEqual(recorded[5].body, { action: "open_file", path: join(localRoot, "README.md") });
 
+    // 5b. --fullscreen and --exit-fullscreen flags (standalone, with <path>, and with --view)
+    await runShow(["artifacts/report.md", "--fullscreen", "--thread", "t_fs"], {}, localRoot);
+    assert.equal(recorded[6].path, "/api/threads/t_fs/ui-action");
+    assert.deepEqual(recorded[6].body, {
+      action: "open_file",
+      path: join(localRoot, "artifacts", "report.md"),
+      fullscreen: true,
+    });
+
+    await runShow(["--view", "browser", "--fullscreen", "--thread", "t_fs"]);
+    assert.deepEqual(recorded[7].body, { action: "show_view", view: "browser", fullscreen: true });
+
+    await runShow(["--fullscreen", "--thread", "t_fs"]);
+    assert.deepEqual(recorded[8].body, { action: "set_fullscreen", fullscreen: true });
+
+    await runShow(["--exit-fullscreen", "--thread", "t_fs"]);
+    assert.deepEqual(recorded[9].body, { action: "set_fullscreen", fullscreen: false });
+
+    await runShow(["--no-fullscreen", "--thread", "t_fs"]);
+    assert.deepEqual(recorded[10].body, { action: "set_fullscreen", fullscreen: false });
+
     // 6. Invalid args rejected with non-zero exit (including UI-only terminal & voice-debug)
     await assert.rejects(() => runShow([]), /Usage: agents-cli show/);
     await assert.rejects(() => runShow(["README.md", "--view", "files"]), /not both/);
+    await assert.rejects(() => runShow(["--fullscreen", "--exit-fullscreen"]), /not both/);
     await assert.rejects(() => runShow(["--view", "bogus"]), /Invalid view/);
     await assert.rejects(() => runShow(["--view", "terminal"]), /Invalid view/);
     await assert.rejects(() => runShow(["--view", "voice-debug"]), /Invalid view/);

@@ -216,7 +216,7 @@ export function buildGptLiveInstructions(ctx: LiveSessionContext = {}): string {
   const delegationRules = [
     "GPT-Live 1.2 client-delegation and screen-vision rules:",
     "- Your only action tool in this session is `delegate`, which routes the user's request directly to your main workspace brain (full access to files, code, terminals, browsers, APIs, workers, and decisions).",
-    "- Delegate immediately whenever the user asks to investigate, look into, debug, check, change, fix, verify, or act on anything — including coding, file edits, lookups, research, terminal commands, checking workers/decisions, or questions/bugs about Voice Mode, settings, Ambient mode, or models. Never try to troubleshoot or figure it out yourself.",
+    "- Delegate immediately whenever the user asks to investigate, look into, debug, check, change, fix, verify, or act on anything — including coding, file edits, opening files or toggling full-screen mode, lookups, research, terminal commands, checking workers/decisions, or questions/bugs about Voice Mode, settings, Ambient mode, or models. Never try to troubleshoot or figure it out yourself.",
     "- When delegating, briefly acknowledge in first person and wait for commentary updates from the workspace brain; never claim an action was completed before commentary confirms it.",
     "- When the user shares a browser tab or window, you receive live video frames and may describe or answer questions about what is on screen directly. When they stop sharing, treat earlier frames as history and do not pretend you still have a live view.",
   ].join("\n");

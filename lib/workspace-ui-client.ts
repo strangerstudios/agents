@@ -7,6 +7,7 @@
  * Zero DOM/Node imports so unit tests can exercise every branch directly.
  */
 
+import { WORKSPACE_PANE_FULLSCREEN } from "./workspace-layout";
 import type { WorkspaceUiActionEvent, WorkspaceUiView } from "./workspace-ui-events";
 
 export const DEFAULT_UI_EVENT_DEDUPE_MAX = 50;
@@ -57,9 +58,29 @@ export type WorkspaceUiClientState = {
 };
 
 export type WorkspaceUiResolvedTarget =
-  | { kind: "open_file"; path: string }
-  | { kind: "open_artifact"; path: string }
-  | { kind: "show_view"; view: WorkspaceUiView };
+  | { kind: "open_file"; path: string; fullscreen?: boolean }
+  | { kind: "open_artifact"; path: string; fullscreen?: boolean }
+  | { kind: "show_view"; view: WorkspaceUiView; fullscreen?: boolean }
+  | { kind: "set_fullscreen"; fullscreen: boolean; view?: WorkspaceUiView };
+
+export type ActiveFullscreenPanelContext = {
+  canStackViews: boolean;
+  effectiveFullscreenView: string | null;
+  openIds: readonly string[];
+  collapsedIds: readonly string[];
+  maximizedId: string | null;
+  wsCanFiles: boolean;
+  wsView: string;
+  wsDefaultView: string;
+  hasOpenFile?: boolean;
+  hasActiveArtifact?: boolean;
+};
+
+export type FullscreenTargetResolution = {
+  fullscreenId: string;
+  /** View to open via showWsView when targeting a specific view or recovering from an empty stack. */
+  openViewId?: WorkspaceUiView;
+};
 
 export type WorkspaceUiGuardReason =
   | "context_edit"
@@ -81,6 +102,31 @@ const VIEW_LABELS: Record<WorkspaceUiView, string> = {
   browser: "Browser",
 };
 
+function resolveEligibleUiView(
+  view: unknown,
+  state: WorkspaceUiClientState,
+): { ok: true; view: WorkspaceUiView } | { ok: false; reason: string } {
+  if (view === "decisions") {
+    if (!state.decisionsViewOn) return { ok: false, reason: "decisions_unavailable" };
+    return { ok: true, view: "decisions" };
+  }
+  if (view === "files") {
+    return { ok: true, view: state.wsCanFiles ? "files" : "artifacts" };
+  }
+  if (view === "artifacts") {
+    // When Files access is enabled, the workspace panel renders Files (including artifacts/) rather than a separate Artifacts tab.
+    return { ok: true, view: state.wsCanFiles ? "files" : "artifacts" };
+  }
+  if (view === "changed") {
+    return { ok: true, view: "changed" };
+  }
+  if (view === "browser") {
+    if (!state.browserViewOn) return { ok: false, reason: "browser_unavailable" };
+    return { ok: true, view: "browser" };
+  }
+  return { ok: false, reason: "invalid_view" };
+}
+
 /**
  * Decide whether an incoming `WorkspaceUiActionEvent` should be ignored,
  * applied immediately, or offered via a non-destructive confirmation banner.
@@ -95,6 +141,10 @@ export function decideWorkspaceUiAction(
   if (!state.wsHasPanel) {
     return { kind: "ignore", reason: "no_panel" };
   }
+  if (ev.fullscreen !== undefined && typeof ev.fullscreen !== "boolean") {
+    return { kind: "ignore", reason: "invalid_fullscreen" };
+  }
+  const fullscreenPatch = typeof ev.fullscreen === "boolean" ? { fullscreen: ev.fullscreen } : {};
 
   let target: WorkspaceUiResolvedTarget;
   if (ev.action === "open_file") {
@@ -103,33 +153,48 @@ export function decideWorkspaceUiAction(
       return { kind: "ignore", reason: "missing_path" };
     }
     if (state.wsCanFiles) {
-      target = { kind: "open_file", path: cleanPath };
+      target = { kind: "open_file", path: cleanPath, ...fullscreenPatch };
     } else if (cleanPath.startsWith("artifacts/")) {
-      target = { kind: "open_artifact", path: cleanPath };
+      target = { kind: "open_artifact", path: cleanPath, ...fullscreenPatch };
     } else {
       return { kind: "ignore", reason: "files_unavailable" };
     }
   } else if (ev.action === "show_view") {
-    if (ev.view === "decisions") {
-      if (!state.decisionsViewOn) {
-        return { kind: "ignore", reason: "decisions_unavailable" };
-      }
-      target = { kind: "show_view", view: "decisions" };
-    } else if (ev.view === "files") {
-      target = { kind: "show_view", view: state.wsCanFiles ? "files" : "artifacts" };
-    } else if (ev.view === "artifacts") {
-      // When Files access is enabled, the workspace panel renders Files (including artifacts/) rather than a separate Artifacts tab.
-      target = { kind: "show_view", view: state.wsCanFiles ? "files" : "artifacts" };
-    } else if (ev.view === "changed") {
-      target = { kind: "show_view", view: "changed" };
-    } else if (ev.view === "browser") {
-      if (!state.browserViewOn) {
-        return { kind: "ignore", reason: "browser_unavailable" };
-      }
-      target = { kind: "show_view", view: "browser" };
-    } else {
-      return { kind: "ignore", reason: "invalid_view" };
+    const resolved = resolveEligibleUiView(ev.view, state);
+    if (!resolved.ok) {
+      return { kind: "ignore", reason: resolved.reason };
     }
+    target = { kind: "show_view", view: resolved.view, ...fullscreenPatch };
+  } else if (ev.action === "set_fullscreen") {
+    if (typeof ev.fullscreen !== "boolean") {
+      return { kind: "ignore", reason: "invalid_fullscreen" };
+    }
+    let resolvedView: WorkspaceUiView | undefined;
+    if (ev.view !== undefined) {
+      const resolved = resolveEligibleUiView(ev.view, state);
+      if (!resolved.ok) {
+        return { kind: "ignore", reason: resolved.reason };
+      }
+      resolvedView = resolved.view;
+    }
+    target = {
+      kind: "set_fullscreen",
+      fullscreen: ev.fullscreen,
+      ...(resolvedView ? { view: resolvedView } : {}),
+    };
+    // Exiting full screen never switches views or discards edits, so apply immediately.
+    if (!ev.fullscreen) {
+      return { kind: "apply", target };
+    }
+    if (state.contextEditOpen) return { kind: "prompt", target, reason: "context_edit" };
+    if (state.skillEditOpen) return { kind: "prompt", target, reason: "skill_edit" };
+    // Entering full screen on the currently active Files editor preserves mounted state; only prompt if switching away.
+    if (state.filesEditorDirty && resolvedView && resolvedView !== "files") {
+      return { kind: "prompt", target, reason: "files_dirty" };
+    }
+    if (state.centerView !== "chat") return { kind: "prompt", target, reason: "away_from_chat" };
+    if (state.isMobile) return { kind: "prompt", target, reason: "mobile" };
+    return { kind: "apply", target };
   } else {
     return { kind: "ignore", reason: "invalid_action" };
   }
@@ -141,6 +206,59 @@ export function decideWorkspaceUiAction(
   if (state.isMobile) return { kind: "prompt", target, reason: "mobile" };
 
   return { kind: "apply", target };
+}
+
+/**
+ * Pick the concrete panel ID to enter full-window mode on (and optional view to open first)
+ * so remote `set_fullscreen: true` never lands on a blank or closed panel.
+ */
+export function resolveFullscreenTargetPanel(
+  requestedView: WorkspaceUiView | undefined,
+  ctx: ActiveFullscreenPanelContext,
+): FullscreenTargetResolution {
+  if (!ctx.canStackViews) {
+    return {
+      fullscreenId: WORKSPACE_PANE_FULLSCREEN,
+      ...(requestedView ? { openViewId: requestedView } : {}),
+    };
+  }
+  if (requestedView) {
+    return { fullscreenId: requestedView, openViewId: requestedView };
+  }
+  if (
+    ctx.effectiveFullscreenView &&
+    ctx.effectiveFullscreenView !== WORKSPACE_PANE_FULLSCREEN &&
+    ctx.openIds.includes(ctx.effectiveFullscreenView)
+  ) {
+    return { fullscreenId: ctx.effectiveFullscreenView };
+  }
+  if (ctx.maximizedId && ctx.openIds.includes(ctx.maximizedId)) {
+    return { fullscreenId: ctx.maximizedId };
+  }
+  const expanded = ctx.openIds.filter((id) => !ctx.collapsedIds.includes(id));
+  if (ctx.hasOpenFile && ctx.wsCanFiles && expanded.includes("files")) {
+    return { fullscreenId: "files" };
+  }
+  if (ctx.hasActiveArtifact && !ctx.wsCanFiles && expanded.includes("artifacts")) {
+    return { fullscreenId: "artifacts" };
+  }
+  const mappedWsView =
+    ctx.wsView === "files" && !ctx.wsCanFiles
+      ? "artifacts"
+      : ctx.wsView === "artifacts" && ctx.wsCanFiles
+        ? "files"
+        : ctx.wsView;
+  if (expanded.includes(mappedWsView)) {
+    return { fullscreenId: mappedWsView };
+  }
+  if (expanded.length > 0) {
+    return { fullscreenId: expanded[expanded.length - 1] };
+  }
+  if (ctx.openIds.length > 0) {
+    return { fullscreenId: ctx.openIds[ctx.openIds.length - 1] };
+  }
+  const fallback: WorkspaceUiView = ctx.wsCanFiles ? "files" : "artifacts";
+  return { fullscreenId: fallback, openViewId: fallback };
 }
 
 /** True when opening the requested file/view immediately would discard unsaved edits in an open editor. */
@@ -155,9 +273,19 @@ export function formatWorkspaceUiPromptLabel(
 ): string {
   const actor = (agentName || "").trim() || "Assistant";
   if (target.kind === "open_file" || target.kind === "open_artifact") {
-    return `${actor} wants to show ${target.path}`;
+    return target.fullscreen
+      ? `${actor} wants to show ${target.path} in full screen`
+      : `${actor} wants to show ${target.path}`;
   }
-  return `${actor} wants to open ${VIEW_LABELS[target.view]}`;
+  if (target.kind === "set_fullscreen") {
+    if (!target.fullscreen) return `${actor} wants to exit full screen`;
+    return target.view
+      ? `${actor} wants to make ${VIEW_LABELS[target.view]} full screen`
+      : `${actor} wants to enter full screen`;
+  }
+  return target.fullscreen
+    ? `${actor} wants to open ${VIEW_LABELS[target.view]} in full screen`
+    : `${actor} wants to open ${VIEW_LABELS[target.view]}`;
 }
 
 /** Banner copy and primary action label accounting for whether opening discards unsaved edits. */
@@ -167,9 +295,13 @@ export function formatWorkspaceUiPromptMeta(
   agentName?: string | null,
 ): { title: string; warning: string | null; openLabel: string } {
   const destructive = isDestructiveUiGuardReason(reason);
+  let openLabel = destructive ? "Discard & Open" : "Open";
+  if (!destructive && target.kind === "set_fullscreen") {
+    openLabel = target.fullscreen ? "Full screen" : "Exit full screen";
+  }
   return {
     title: formatWorkspaceUiPromptLabel(target, agentName),
     warning: destructive ? "Unsaved changes will be lost." : null,
-    openLabel: destructive ? "Discard & Open" : "Open",
+    openLabel,
   };
 }

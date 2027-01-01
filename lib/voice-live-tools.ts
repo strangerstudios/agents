@@ -635,11 +635,19 @@ export class LiveToolDispatcher {
           };
         }
         const action = args.action;
-        if (action !== "open_file" && action !== "show_view") {
+        if (action !== "open_file" && action !== "show_view" && action !== "set_fullscreen") {
           return {
             ok: false,
             error: "invalid_action",
-            message: "Tell me whether to open a file or switch to a workspace view.",
+            message: "Tell me whether to open a file, switch views, or change full-screen mode.",
+          };
+        }
+
+        if (args.fullscreen !== undefined && typeof args.fullscreen !== "boolean") {
+          return {
+            ok: false,
+            error: "invalid_fullscreen",
+            message: "Tell me whether to enter or exit full screen.",
           };
         }
 
@@ -654,7 +662,10 @@ export class LiveToolDispatcher {
             };
           }
           payload.path = rawPath;
-        } else {
+          if (typeof args.fullscreen === "boolean") {
+            payload.fullscreen = args.fullscreen;
+          }
+        } else if (action === "show_view") {
           const view = typeof args.view === "string" ? args.view.trim() : "";
           if (!ALLOWED_UI_VIEWS.has(view)) {
             return {
@@ -664,6 +675,29 @@ export class LiveToolDispatcher {
             };
           }
           payload.view = view;
+          if (typeof args.fullscreen === "boolean") {
+            payload.fullscreen = args.fullscreen;
+          }
+        } else {
+          if (typeof args.fullscreen !== "boolean") {
+            return {
+              ok: false,
+              error: "invalid_fullscreen",
+              message: "Tell me whether to enter or exit full screen.",
+            };
+          }
+          payload.fullscreen = args.fullscreen;
+          if (args.view !== undefined) {
+            const view = typeof args.view === "string" ? args.view.trim() : "";
+            if (!ALLOWED_UI_VIEWS.has(view)) {
+              return {
+                ok: false,
+                error: "invalid_view",
+                message: "I can target files, artifacts, changed, decisions, or browser.",
+              };
+            }
+            payload.view = view;
+          }
         }
 
         const res = await this.fetchImpl(
@@ -678,9 +712,10 @@ export class LiveToolDispatcher {
           ok?: boolean;
           id?: string;
           threadId?: string;
-          action?: "open_file" | "show_view";
+          action?: "open_file" | "show_view" | "set_fullscreen";
           path?: string;
           view?: WorkspaceUiView;
+          fullscreen?: boolean;
           delivered?: number;
           error?: string;
         };
@@ -700,7 +735,9 @@ export class LiveToolDispatcher {
           } else if (res.status === 400) {
             spoken = action === "open_file"
               ? "That isn't a file I can open in the workspace."
-              : "I couldn't switch to that workspace view.";
+              : action === "set_fullscreen"
+                ? "I couldn't change full-screen mode right now."
+                : "I couldn't switch to that workspace view.";
           }
           return {
             ok: false,
@@ -710,13 +747,18 @@ export class LiveToolDispatcher {
           };
         }
 
+        const resolvedAction =
+          data.action === "show_view" || data.action === "set_fullscreen" || data.action === "open_file"
+            ? data.action
+            : action;
         const ev: WorkspaceUiActionEvent = {
           id: typeof data.id === "string" && data.id ? data.id : `voice-${this.now()}`,
           threadId: typeof data.threadId === "string" && data.threadId ? data.threadId : threadId,
           userId: 0,
-          action: data.action === "show_view" ? "show_view" : "open_file",
+          action: resolvedAction,
           ...(typeof data.path === "string" ? { path: data.path } : {}),
           ...(data.view && ALLOWED_UI_VIEWS.has(data.view) ? { view: data.view } : {}),
+          ...(typeof data.fullscreen === "boolean" ? { fullscreen: data.fullscreen } : {}),
           source: "voice",
           ts: this.now(),
         };
@@ -728,6 +770,7 @@ export class LiveToolDispatcher {
           action: ev.action,
           ...(ev.path ? { path: ev.path } : {}),
           ...(ev.view ? { view: ev.view } : {}),
+          ...(typeof ev.fullscreen === "boolean" ? { fullscreen: ev.fullscreen } : {}),
           delivered: typeof data.delivered === "number" ? data.delivered : 0,
         };
       }

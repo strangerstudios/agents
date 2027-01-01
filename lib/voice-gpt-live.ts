@@ -8,6 +8,7 @@
 
 import { stripMarkdownForSpeech } from "./voice";
 import { estimateGptLiveUsage, type GptLiveUsageEstimate } from "./voice-debug";
+import type { WorkspaceUiView } from "./workspace-ui-events";
 
 /** Stay safely below OpenAI's 500-token per-append ceiling for commentary/thinking events (~300 tokens). */
 export const GPT_LIVE_MAX_APPEND_CHARS = 1_200;
@@ -376,6 +377,73 @@ export function buildGptLiveThinkingAppendEvent(opts: {
 /** Build a graceful `session.close` client event before tearing down the WebRTC peer connection. */
 export function buildGptLiveCloseEvent(): Record<string, unknown> {
   return { type: "session.close" };
+}
+
+export type VoiceFullscreenCommandMatch =
+  | { matched: false }
+  | { matched: true; fullscreen: boolean; view?: WorkspaceUiView };
+
+const FULLSCREEN_LEADING_POLITE_RE =
+  /^(?:(?:hey|ok|okay|alright|so|um|uh|well)\s*,?\s*)*(?:(?:can|could|would|will)\s+you\s+)?(?:(?:please|just|go\s+ahead\s+and)\s+)*/i;
+
+const FULLSCREEN_TRAILING_POLITE_RE =
+  /(?:\s*,?\s*(?:please|thanks|thank\s+you|for\s+me|right\s+now|now))+[.!?]*$|[.!?]+$/i;
+
+const FULLSCREEN_EXIT_RE =
+  /^(?:(?:exit|leave|close|stop|quit|end|turn\s+off|disable|get\s+out\s+of|come\s+out\s+of|back\s+out\s+of|out\s+of)\s+(?:the\s+)?(?:full[\s-]?screen|full[\s-]?window)(?:\s+(?:mode|view))?|un[\s-]?full[\s-]?screen(?:\s+(?:that|it|this|the\s+(?:panel|view|artifact|file|browser)))?|minimize\s+(?:the\s+)?(?:full[\s-]?screen|full[\s-]?window)|(?:go\s+|switch\s+)?back\s+to\s+(?:normal|regular|split)(?:\s+(?:mode|view|size))?)$/i;
+
+const FULLSCREEN_ENTER_BARE_RE =
+  /^(?:(?:go|enter|open|switch\s+to|turn\s+on|enable)\s+)?(?:full[\s-]?screen|full[\s-]?window)(?:\s+(?:mode|view))?$/i;
+
+const FULLSCREEN_ENTER_SUBJECT_RE =
+  /^(?:(?:make|put|show|open|view|expand|maximize|blow\s+up|pop)\s+(.+?)\s+(?:(?:in|into|to)\s+)?(?:full[\s-]?screen|full[\s-]?window)(?:\s+(?:mode|view))?|(?:full[\s-]?screen|full[\s-]?window)\s+(.+?))$/i;
+
+const FULLSCREEN_SUBJECT_VIEW_MAP: ReadonlyArray<[RegExp, WorkspaceUiView | undefined]> = [
+  [/^(?:that|it|this|that\s+one|this\s+one|(?:the|this|that)\s+(?:panel|pane|view|preview|window|screen|thing))$/i, undefined],
+  [/^(?:(?:the|this|that)\s+)?artifacts?(?:\s+(?:panel|pane|view|preview))?$/i, "artifacts"],
+  [/^(?:(?:the|this|that)\s+)?files?(?:\s+(?:panel|pane|view|viewer|preview))?$/i, "files"],
+  [/^(?:(?:the|this|that)\s+)?browser(?:\s+(?:panel|pane|view|window))?$/i, "browser"],
+  [/^(?:(?:the|this|that)\s+)?decisions?(?:\s+(?:panel|pane|view))?$/i, "decisions"],
+  [/^(?:(?:the|this|that)\s+)?(?:changed|changes|changed\s+files)(?:\s+(?:panel|pane|view))?$/i, "changed"],
+];
+
+/**
+ * Deterministic voice matcher for pure enter/exit full-screen commands (used by GPT-Live 1.2
+ * to toggle full screen immediately without waiting for a full smart-brain turn).
+ * Mixed or file-specific requests ("open README.md full screen", "make it full screen and edit it")
+ * deliberately return `{ matched: false }` so they flow to the smart brain.
+ */
+export function matchVoiceFullscreenCommand(text: string): VoiceFullscreenCommandMatch {
+  const raw = String(text || "")
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!raw) return { matched: false };
+
+  const stripped = raw
+    .replace(FULLSCREEN_LEADING_POLITE_RE, "")
+    .replace(FULLSCREEN_TRAILING_POLITE_RE, "")
+    .trim();
+  if (!stripped) return { matched: false };
+
+  if (FULLSCREEN_EXIT_RE.test(stripped)) {
+    return { matched: true, fullscreen: false };
+  }
+  if (FULLSCREEN_ENTER_BARE_RE.test(stripped)) {
+    return { matched: true, fullscreen: true };
+  }
+
+  const subjectMatch = FULLSCREEN_ENTER_SUBJECT_RE.exec(stripped);
+  if (subjectMatch) {
+    const subject = (subjectMatch[1] || subjectMatch[2] || "").trim();
+    for (const [pattern, view] of FULLSCREEN_SUBJECT_VIEW_MAP) {
+      if (pattern.test(subject)) {
+        return view ? { matched: true, fullscreen: true, view } : { matched: true, fullscreen: true };
+      }
+    }
+  }
+
+  return { matched: false };
 }
 
 export type GptLiveTranscriptTurn = {

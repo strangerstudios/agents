@@ -581,8 +581,9 @@ const SHOW_VALUE_FLAGS = new Set(["view", "thread", "url", "key", "link-thread"]
 
 /**
  * Parse `agents-cli show` arguments:
- *   agents-cli show <path> [--thread <id>]
- *   agents-cli show --view <files|artifacts|changed|decisions|browser> [--thread <id>]
+ *   agents-cli show <path> [--fullscreen|--exit-fullscreen] [--thread <id>]
+ *   agents-cli show --view <files|artifacts|changed|decisions|browser> [--fullscreen|--exit-fullscreen] [--thread <id>]
+ *   agents-cli show --fullscreen|--exit-fullscreen [--thread <id>]
  *
  * Requires STRANGER_AGENTS_URL and STRANGER_AGENTS_API_KEY (or --url / --key),
  * matching other agents-cli commands; without --thread, targets `current` and
@@ -591,11 +592,18 @@ const SHOW_VALUE_FLAGS = new Set(["view", "thread", "url", "key", "link-thread"]
 function parseShowArgs(argv) {
   const pos = [];
   const flags = {};
+  let fullscreen;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg.startsWith("--")) {
       const key = arg.slice(2);
-      if (SHOW_VALUE_FLAGS.has(key)) {
+      if (key === "fullscreen") {
+        if (fullscreen === false) return { error: "Pass either --fullscreen or --exit-fullscreen, not both." };
+        fullscreen = true;
+      } else if (key === "exit-fullscreen" || key === "no-fullscreen") {
+        if (fullscreen === true) return { error: "Pass either --fullscreen or --exit-fullscreen, not both." };
+        fullscreen = false;
+      } else if (SHOW_VALUE_FLAGS.has(key)) {
         if (i + 1 >= argv.length || argv[i + 1].startsWith("--")) {
           return { error: `Flag --${key} requires a value.` };
         }
@@ -611,11 +619,11 @@ function parseShowArgs(argv) {
   if (flags.view && pos.length > 0) {
     return { error: "Pass either a file <path> or --view <view>, not both." };
   }
-  if (!flags.view && pos.length === 0) {
-    return { error: "Usage: agents-cli show <path> | --view <files|artifacts|changed|decisions|browser> [--thread <id>]" };
+  if (!flags.view && pos.length === 0 && fullscreen === undefined) {
+    return { error: "Usage: agents-cli show <path> | --view <files|artifacts|changed|decisions|browser> | --fullscreen | --exit-fullscreen [--thread <id>]" };
   }
   if (pos.length > 1) {
-    return { error: "Too many positional arguments. Usage: agents-cli show <path> [--thread <id>]" };
+    return { error: "Too many positional arguments. Usage: agents-cli show <path> [--fullscreen|--exit-fullscreen] [--thread <id>]" };
   }
 
   const threadId = flags.thread || "current";
@@ -623,12 +631,30 @@ function parseShowArgs(argv) {
     if (!SHOW_VIEWS.has(flags.view)) {
       return { error: `Invalid view "${flags.view}". Expected one of: files, artifacts, changed, decisions, browser.` };
     }
-    return { threadId, body: { action: "show_view", view: flags.view } };
+    return {
+      threadId,
+      body: {
+        action: "show_view",
+        view: flags.view,
+        ...(fullscreen !== undefined ? { fullscreen } : {}),
+      },
+    };
+  }
+
+  if (pos.length === 0) {
+    return { threadId, body: { action: "set_fullscreen", fullscreen } };
   }
 
   const rawPath = pos[0];
   const resolvedPath = /^file:\/\//i.test(rawPath) ? rawPath : resolve(process.cwd(), rawPath);
-  return { threadId, body: { action: "open_file", path: resolvedPath } };
+  return {
+    threadId,
+    body: {
+      action: "open_file",
+      path: resolvedPath,
+      ...(fullscreen !== undefined ? { fullscreen } : {}),
+    },
+  };
 }
 
 const [,, resource, action, ...rest] = process.argv;
@@ -708,9 +734,12 @@ Drive (Google Drive via AGENTS_GOOGLE_API in workspace sessions):
   drive trash <fileId> / restore <fileId>       Move to or restore from Trash (no permanent delete)
 
 Show (3rd-column workspace UI control; requires STRANGER_AGENTS_URL + STRANGER_AGENTS_API_KEY):
-  show <path> [--thread <id>]                   Open a workspace file in the chat's 3rd column
-  show --view <files|artifacts|changed|decisions|browser> [--thread <id>]
-                                                Switch the chat's 3rd-column workspace panel view
+  show <path> [--fullscreen|--exit-fullscreen] [--thread <id>]
+                                                Open a workspace file in the chat's 3rd column (optionally full screen)
+  show --view <files|artifacts|changed|decisions|browser> [--fullscreen|--exit-fullscreen] [--thread <id>]
+                                                Switch the chat's 3rd-column workspace panel view (optionally full screen)
+  show --fullscreen | --exit-fullscreen [--thread <id>]
+                                                Enter or exit full-screen mode on the active 3rd-column panel
 
   Without --thread, targets the current session chat via STRANGER_AGENTS_THREAD_ID
   or HERDR_PANE_ID (sent as X-Agents-Thread / X-Agents-Pane to /api/threads/current/ui-action).

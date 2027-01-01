@@ -1,6 +1,6 @@
 /**
  * Shared server-side validator and publisher for Agent-to-Browser 3rd-column
- * workspace control (`open_file` and `show_view`).
+ * workspace control (`open_file`, `show_view`, and `set_fullscreen`).
  *
  * Used by:
  * - POST /api/threads/[id]/ui-action (CLI, external API callers, Live Voice)
@@ -289,6 +289,11 @@ export async function executeWorkspaceUiAction(opts: {
   const body = opts.input as Record<string, unknown>;
   const action = body.action;
 
+  if (body.fullscreen !== undefined && typeof body.fullscreen !== "boolean") {
+    return { ok: false, status: 400, error: "fullscreen must be a boolean." };
+  }
+  const fullscreen = typeof body.fullscreen === "boolean" ? body.fullscreen : undefined;
+
   if (action === "open_file") {
     const runAs = workspaceRunAs(access.workspace);
     const normalized = normalizeCandidatePath(body.path, access.workspace, runAs);
@@ -303,6 +308,7 @@ export async function executeWorkspaceUiAction(opts: {
       userId: opts.caller.userId,
       action: "open_file",
       path: verified.relPath,
+      ...(fullscreen !== undefined ? { fullscreen } : {}),
       source: opts.source ?? "api",
       ts: Date.now(),
     };
@@ -324,6 +330,7 @@ export async function executeWorkspaceUiAction(opts: {
       userId: opts.caller.userId,
       action: "show_view",
       view: body.view,
+      ...(fullscreen !== undefined ? { fullscreen } : {}),
       source: opts.source ?? "api",
       ts: Date.now(),
     };
@@ -331,5 +338,42 @@ export async function executeWorkspaceUiAction(opts: {
     return { ok: true, event, delivered };
   }
 
-  return { ok: false, status: 400, error: "Invalid action. Must be 'open_file' or 'show_view'." };
+  if (action === "set_fullscreen") {
+    if (fullscreen === undefined) {
+      return {
+        ok: false,
+        status: 400,
+        error: "set_fullscreen requires a boolean 'fullscreen' field.",
+      };
+    }
+    let view: WorkspaceUiView | undefined;
+    if (body.view !== undefined) {
+      if (!isWorkspaceUiView(body.view)) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Invalid view. Must be one of: ${WORKSPACE_UI_VIEWS.join(", ")}.`,
+        };
+      }
+      view = body.view;
+    }
+    const event: WorkspaceUiActionEvent = {
+      id: randomUUID(),
+      threadId: access.thread.id,
+      userId: opts.caller.userId,
+      action: "set_fullscreen",
+      ...(view !== undefined ? { view } : {}),
+      fullscreen,
+      source: opts.source ?? "api",
+      ts: Date.now(),
+    };
+    const delivered = publishWorkspaceUiAction(event);
+    return { ok: true, event, delivered };
+  }
+
+  return {
+    ok: false,
+    status: 400,
+    error: "Invalid action. Must be 'open_file', 'show_view', or 'set_fullscreen'.",
+  };
 }

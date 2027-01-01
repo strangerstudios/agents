@@ -10,17 +10,20 @@
 export const WORKSPACE_UI_VIEWS = ["files", "artifacts", "changed", "decisions", "browser"] as const;
 export type WorkspaceUiView = (typeof WORKSPACE_UI_VIEWS)[number];
 export type WorkspaceUiActionSource = "api" | "chat" | "voice";
+export type WorkspaceUiActionType = "open_file" | "show_view" | "set_fullscreen";
 
 export type WorkspaceUiActionEvent = {
   /** Unique event id (e.g. randomUUID()) used by the client to deduplicate direct + SSE delivery. */
   id: string;
   threadId: string;
   userId: number;
-  action: "open_file" | "show_view";
+  action: WorkspaceUiActionType;
   /** Canonical workspace-relative path when action === "open_file". */
   path?: string;
-  /** Target 3rd-column view when action === "show_view". */
+  /** Target 3rd-column view when action === "show_view" (required) or "set_fullscreen" (optional). */
   view?: WorkspaceUiView;
+  /** Enter (true) or exit (false) full-window mode on the target or active 3rd-column panel. */
+  fullscreen?: boolean;
   source?: WorkspaceUiActionSource;
   ts: number;
 };

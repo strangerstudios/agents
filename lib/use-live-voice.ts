@@ -78,6 +78,7 @@ import {
   buildGptLiveThinkingAppendEvent,
   GptLiveTranscriptBuffer,
   GptLiveUsageTracker,
+  matchVoiceFullscreenCommand,
   parseGptLiveServerEvent,
 } from "./voice-gpt-live";
 import {
@@ -2842,6 +2843,55 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           // Empty rundown ("catch me up", "what are the updates"): fall through to normal delegation.
         }
 
+        // Pure full-screen commands ("make that artifact full screen", "exit full screen") apply
+        // directly via show_in_workspace without waiting on a full smart-brain turn.
+        const fsMatch = matchVoiceFullscreenCommand(pullCandidate);
+        if (fsMatch.matched && optsRef.current.hasWorkspaceFiles !== false) {
+          const callId = delegationId ? `gpt_live_fs_${delegationId}` : `gpt_live_fs_${Date.now()}`;
+          const fsArgs = {
+            action: "set_fullscreen",
+            fullscreen: fsMatch.fullscreen,
+            ...(fsMatch.view ? { view: fsMatch.view } : {}),
+          };
+          optsRef.current.debugBus?.emit({
+            kind: "tool",
+            code: "show_in_workspace",
+            label: fsMatch.fullscreen ? "full screen" : "exit full screen",
+            turnId: delegationId || undefined,
+            text: pullCandidate,
+            counters: { toolCalls: 1 },
+          });
+          resetIdleTimer();
+          void ensureDispatcher()
+            .dispatchToolCall(callId, "show_in_workspace", fsArgs)
+            .then((res) => {
+              if (!connectedRef.current || clientRef.current !== client) return;
+              if (res.ok === true) {
+                optsRef.current.onVoiceToast?.(fsMatch.fullscreen ? "Full screen" : "Exited full screen");
+                client.send(
+                  buildGptLiveCommentaryAppendEvent({
+                    delegationId: delegationId || null,
+                    content: fsMatch.fullscreen
+                      ? "Entered full-screen mode on the workspace panel."
+                      : "Exited full-screen mode.",
+                  }),
+                );
+              } else {
+                const errMsg =
+                  typeof res.message === "string" && res.message
+                    ? res.message
+                    : "I couldn't change full-screen mode right now.";
+                client.send(
+                  buildGptLiveCommentaryAppendEvent({
+                    delegationId: delegationId || null,
+                    content: errMsg,
+                  }),
+                );
+              }
+            });
+          return;
+        }
+
         optsRef.current.debugBus?.emit({
           kind: "tool",
           code: "gpt_live_delegation",
@@ -2879,7 +2929,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
         }
       }
     },
-    [getActiveAmbientWakePhrase, isAmbientGatingActive, resetIdleTimer, resolveReadAloudPayload, sleepLiveToAmbientStandby],
+    [ensureDispatcher, getActiveAmbientWakePhrase, isAmbientGatingActive, resetIdleTimer, resolveReadAloudPayload, sleepLiveToAmbientStandby],
   );
 
   const handleGptLiveEvent = useCallback(

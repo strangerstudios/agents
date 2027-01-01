@@ -604,14 +604,14 @@ export function buildLiveSessionTools(
       type: "function",
       name: "show_in_workspace",
       description:
-        "Open a file or switch the workspace panel view (files, artifacts, changed, decisions, browser) on the user's screen in this chat thread.",
+        "Open a file, switch the workspace panel view (files, artifacts, changed, decisions, browser), or enter/exit full-screen mode on the user's screen in this chat thread.",
       parameters: {
         type: "object",
         properties: {
           action: {
             type: "string",
-            enum: ["open_file", "show_view"],
-            description: "Whether to open a file or switch to a workspace panel view.",
+            enum: ["open_file", "show_view", "set_fullscreen"],
+            description: "Whether to open a file, switch to a workspace panel view, or enter/exit full-screen mode.",
           },
           path: {
             type: "string",
@@ -621,7 +621,13 @@ export function buildLiveSessionTools(
           view: {
             type: "string",
             enum: [...WORKSPACE_UI_VIEWS],
-            description: "Workspace panel view when action is show_view.",
+            description:
+              "Workspace panel view when action is show_view (required) or set_fullscreen (optional target panel; omit to act on whichever panel is currently open).",
+          },
+          fullscreen: {
+            type: "boolean",
+            description:
+              "Set true to enter full-screen mode or false to exit full-screen mode (required for set_fullscreen; optional with open_file or show_view to open directly in full screen).",
           },
         },
         required: ["action"],
@@ -801,7 +807,7 @@ export function buildLiveSessionInstructions(ctx: LiveSessionContext = {}): stri
 
     if (ctx.hasWorkspaceFiles) {
       ruleLines.push(
-        "- Use show_in_workspace to open a workspace file (action: 'open_file', path) or switch the workspace panel view (action: 'show_view', view: 'files' | 'artifacts' | 'changed' | 'decisions' | 'browser') on screen when asked to show a file or panel view.",
+        "- Use show_in_workspace to open a workspace file (action: 'open_file', path, optional fullscreen: true/false), switch the workspace panel view (action: 'show_view', view: 'files' | 'artifacts' | 'changed' | 'decisions' | 'browser', optional fullscreen: true/false), or enter/exit full-screen mode (action: 'set_fullscreen', fullscreen: true | false, optional view) on screen when asked to show a file, switch views, make something full screen, or exit full screen.",
       );
     }
 

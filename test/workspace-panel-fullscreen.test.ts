@@ -355,3 +355,25 @@ test("FloatingVoicePill: elevates above fullscreen panel (z-[54] > z-[52]) with 
   await act(async () => { root.unmount(); });
   container.remove();
 });
+
+test("BrewChatWorkspace fullscreen polish: Esc/shortcuts gate on effectiveFullscreenView and pendingUiAction toast stacks above z-[52]", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const { resolveFullscreenView } = await import("../lib/workspace-layout" + ".ts");
+
+  // When stacked mode flips off while a stacked view id is stored, effective fullscreen becomes null.
+  assert.equal(
+    resolveFullscreenView("files", { openIds: ["files"], rightPaneOpen: true, stack: false }),
+    null,
+  );
+
+  // Verify BrewChatWorkspace gates Escape & single-key shortcuts on effectiveFullscreenViewRef (not raw wsFullscreenView)
+  // and elevates the remote pendingUiAction banner above the z-[52] fullscreen panel (z-[55], below z-[60] modals).
+  const repo = fileURLToPath(new URL("..", import.meta.url));
+  const src = readFileSync(resolve(repo, "components/brew-chat-workspace.tsx"), "utf8");
+  assert.match(src, /if \(effectiveFullscreenViewRef\.current\)\s*\{\s*if \(wsFullscreenBlockedRef\.current/);
+  assert.match(src, /paletteOpen \|\| shortcutsOpen \|\| effectiveFullscreenViewRef\.current/);
+  const toastBlock = src.slice(src.indexOf("{pendingUiAction &&"), src.indexOf("{pendingUiAction &&") + 900);
+  assert.match(toastBlock, /[\s"]z-\[55\][\s"]/, "pendingUiAction toast must stack above z-[52] fullscreen panel");
+});
