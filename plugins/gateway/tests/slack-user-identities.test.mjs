@@ -94,12 +94,145 @@ test("start: bot tokens and refused tokens are skipped, never fatal", async () =
   assert.equal(ready[0].name, "helper");
 });
 
-test("route: without identities every event stays on the bot, with no API call", async () => {
-  const bot = fakeClient();
+test("route: without identities, channel messages stay on the bot with no API call", async () => {
+  const bot = fakeClient({ readable: ["D_BOT"] });
   const identities = new SlackUserIdentities({ identities: [], botClient: bot, createClient: () => fakeClient(), logger: quiet });
   await identities.start();
-  assert.deepEqual(await identities.route({ channel_type: "im", channel: "D_ANY", user: "U_REQ" }), { kind: "bot" });
+  assert.deepEqual(await identities.route({ channel_type: "channel", channel: "C_TEST_001", user: "U_REQ", text: "hi" }), { kind: "bot" });
+  assert.deepEqual(await identities.route({ channel_type: "group", channel: "G_TEST_001", user: "U_REQ", text: "hi" }), { kind: "bot" });
   assert.deepEqual(bot.calls, []);
+});
+
+test("route: 0 configured identities + non-bot DM (channel_not_found / not_in_channel) is ignored, never routed to bot", async () => {
+  let clock = 0;
+  const bot = fakeClient({ readable: [] });
+  const identities = new SlackUserIdentities({ identities: [], botClient: bot, createClient: () => fakeClient(), logger: quiet, now: () => clock });
+  await identities.start();
+
+  const event = { channel_type: "im", channel: "D_OTHER_PEOPLE", user: "U_REQ", text: "private dm" };
+  assert.equal((await identities.route(event)).kind, "ignore");
+  // Confirmed negative result is cached for the TTL.
+  assert.equal((await identities.route(event)).kind, "ignore");
+  assert.deepEqual(bot.calls, ["history:D_OTHER_PEOPLE"]);
+
+  clock = 11 * 60 * 1000;
+  assert.equal((await identities.route(event)).kind, "ignore");
+  assert.deepEqual(bot.calls, ["history:D_OTHER_PEOPLE", "history:D_OTHER_PEOPLE"]);
+
+  // Also test explicit not_in_channel error and missing channel_type on D... channel.
+  const notInChannelBot = fakeClient();
+  notInChannelBot.conversations.history = async ({ channel }) => {
+    notInChannelBot.calls.push(`history:${channel}`);
+    throw Object.assign(new Error("An API error occurred: not_in_channel"), { data: { ok: false, error: "not_in_channel" } });
+  };
+  const ids2 = new SlackUserIdentities({ identities: [], botClient: notInChannelBot, createClient: () => fakeClient(), logger: quiet });
+  await ids2.start();
+  assert.equal((await ids2.route({ channel: "D_PRIVATE_NO_TYPE", user: "U_REQ" })).kind, "ignore");
+  assert.equal((await ids2.route({ channel: "D_PRIVATE_NO_TYPE", user: "U_REQ" })).kind, "ignore");
+  assert.deepEqual(notInChannelBot.calls, ["history:D_PRIVATE_NO_TYPE"]);
+});
+
+test("route: all configured user_identities revoked/invalid at startup + non-bot DM is ignored, never routed to bot", async () => {
+  const bot = fakeClient({ readable: ["D_BOT"] });
+  const revokedClient = fakeClient({
+    auth: Object.assign(new Error("token_revoked"), { data: { error: "token_revoked" } }),
+    readable: ["D_HELPER"],
+  });
+  const identities = new SlackUserIdentities({
+    identities: [{ token: "xoxp-revoked", name: "Helper" }],
+    botClient: bot,
+    createClient: () => revokedClient,
+    logger: quiet,
+  });
+  const ready = await identities.start();
+  assert.equal(ready.length, 0);
+  assert.equal(identities.enabled, false);
+
+  assert.equal((await identities.route({ channel_type: "im", channel: "D_OTHER_PEOPLE", user: "U_REQ" })).kind, "ignore");
+  assert.equal((await identities.route({ channel_type: "im", channel: "D_HELPER", user: "U_REQ" })).kind, "ignore");
+  assert.deepEqual(await identities.route({ channel_type: "im", channel: "D_BOT", user: "U_REQ" }), { kind: "bot" });
+});
+
+test("route: 0 configured identities + real bot DM routes to bot and caches (1 API call across multiple messages)", async () => {
+  const bot = fakeClient({ readable: ["D_BOT"] });
+  const identities = new SlackUserIdentities({ identities: [], botClient: bot, createClient: () => fakeClient(), logger: quiet });
+  await identities.start();
+
+  const event = { channel_type: "im", channel: "D_BOT", user: "U_REQ" };
+  assert.deepEqual(await identities.route(event), { kind: "bot" });
+  assert.deepEqual(await identities.route(event), { kind: "bot" });
+  assert.deepEqual(await identities.route({ ...event, ts: "2.0" }), { kind: "bot" });
+  assert.deepEqual(bot.calls, ["history:D_BOT"]);
+});
+
+test("route: transient Slack API errors fail closed and are NOT cached, so recovery succeeds immediately", async () => {
+  const transientErrors = [
+    Object.assign(new Error("ratelimited"), { code: "slack_webapi_rate_limited_error", data: { ok: false, error: "ratelimited" } }),
+    Object.assign(new Error("HTTP 503"), { code: "slack_webapi_http_error", statusCode: 503 }),
+    new Error("ECONNRESET"),
+    { ok: false, error: "internal_error" },
+  ];
+
+  for (const failure of transientErrors) {
+    let fail = true;
+    const calls = [];
+    const bot = {
+      calls,
+      conversations: {
+        history: async ({ channel }) => {
+          calls.push(`history:${channel}`);
+          if (fail) {
+            if (failure instanceof Error) throw failure;
+            return failure;
+          }
+          return { ok: true, messages: [] };
+        },
+      },
+    };
+    const identities = new SlackUserIdentities({ identities: [], botClient: bot, createClient: () => fakeClient(), logger: quiet });
+    await identities.start();
+
+    const event = { channel_type: "im", channel: "D_BOT", user: "U_REQ" };
+    // First attempt fails closed (ignored) and is NOT cached.
+    assert.equal((await identities.route(event)).kind, "ignore");
+    assert.equal((await identities.route(event)).kind, "ignore");
+    assert.deepEqual(calls, ["history:D_BOT", "history:D_BOT"]);
+
+    // Once Slack recovers, the very next message re-checks, succeeds, and caches.
+    fail = false;
+    assert.deepEqual(await identities.route(event), { kind: "bot" });
+    assert.deepEqual(await identities.route(event), { kind: "bot" });
+    assert.deepEqual(calls, ["history:D_BOT", "history:D_BOT", "history:D_BOT"]);
+  }
+
+  // Missing client also fails closed and never caches.
+  const noClient = new SlackUserIdentities({ identities: [], botClient: null, createClient: () => fakeClient(), logger: quiet });
+  await noClient.start();
+  assert.equal((await noClient.route({ channel_type: "im", channel: "D_BOT", user: "U_REQ" })).kind, "ignore");
+  assert.deepEqual(await noClient.route({ channel_type: "im", channel: "D_BOT", user: "U_REQ" }, { botClient: fakeClient({ readable: ["D_BOT"] }) }), { kind: "bot" });
+});
+
+test("route: transient bot error with active identities does not poison cache for bot DM", async () => {
+  let failBot = true;
+  const botCalls = [];
+  const bot = {
+    calls: botCalls,
+    conversations: {
+      history: async ({ channel }) => {
+        botCalls.push(`history:${channel}`);
+        if (failBot) throw Object.assign(new Error("service_unavailable"), { data: { ok: false, error: "service_unavailable" } });
+        return { ok: true, messages: [] };
+      },
+    },
+    users: { info: async () => ({ ok: true, user: { id: "U_REQ" } }) },
+  };
+  const { identities } = await makeIdentities({ bot, helperReadable: ["D_HELPER"] });
+
+  const botDm = { channel_type: "im", channel: "D_BOT", user: "U_REQ" };
+  assert.equal((await identities.route(botDm)).kind, "ignore");
+  failBot = false;
+  assert.deepEqual(await identities.route(botDm), { kind: "bot" });
+  assert.deepEqual(botCalls, ["history:D_BOT", "history:D_BOT"]);
 });
 
 test("route: channel messages without an identity mention stay on the bot, with no API call", async () => {
@@ -247,4 +380,305 @@ test("prompt: Current Context names the identity only when replying as one", () 
   assert.ok(as.includes("- Replying as: Helper"));
   const plain = buildSystemPromptParts({ ...args, context: base }).dynamic;
   assert.ok(!plain.includes("Replying as"));
+});
+
+test("onMessage: DM membership guard runs unconditionally even with 0 identities, before start(), or if userIdentities is null", async () => {
+  const ws = new SlackWorkspaceClient({
+    deployment: {},
+    workspace: "test-workspace",
+    botToken: "xoxb-test",
+    appToken: "xapp-test",
+    logger: quiet,
+  });
+  const processed = [];
+  ws.processMessage = async (args) => { processed.push(args.event); };
+
+  const botClient = fakeClient({ readable: ["D_BOT"] });
+  const say = async () => {};
+
+  // Non-bot DM events (plain message, file_share, message_changed, message_deleted, thread reply) are all dropped.
+  for (const event of [
+    { channel_type: "im", channel: "D_OTHER", user: "U_REQ", ts: "1.0", text: "secret" },
+    { channel_type: "im", channel: "D_OTHER", user: "U_REQ", ts: "1.1", subtype: "file_share", files: [{ id: "F1", name: "doc.pdf" }] },
+    { channel_type: "im", channel: "D_OTHER", ts: "1.2", subtype: "message_changed", message: { user: "U_REQ", text: "edited" } },
+    { channel_type: "im", channel: "D_OTHER", ts: "1.3", subtype: "message_deleted" },
+    { channel_type: "im", channel: "D_OTHER", user: "U_REQ", ts: "1.4", thread_ts: "1.0", text: "thread reply" },
+    { channel: "D_OTHER_NO_TYPE", user: "U_REQ", ts: "1.5", text: "missing channel_type" },
+  ]) {
+    await ws.onMessage({ event, client: botClient, say });
+  }
+  assert.equal(processed.length, 0);
+
+  // Real bot DM passes through and caches membership.
+  await ws.onMessage({ event: { channel_type: "im", channel: "D_BOT", user: "U_REQ", ts: "2.0", text: "hi bot" }, client: botClient, say });
+  await ws.onMessage({ event: { channel_type: "im", channel: "D_BOT", user: "U_REQ", ts: "2.1", text: "again" }, client: botClient, say });
+  assert.equal(processed.length, 2);
+  assert.deepEqual(botClient.calls.filter((c) => c === "history:D_BOT"), ["history:D_BOT"]);
+
+  // Even if userIdentities is explicitly cleared to null, DMs still fail closed.
+  ws.userIdentities = null;
+  await ws.onMessage({ event: { channel_type: "im", channel: "D_OTHER", user: "U_REQ", ts: "3.0", text: "secret" }, client: botClient, say });
+  await ws.onMessage({ event: { channel_type: "im", channel: "D_BOT", user: "U_REQ", ts: "3.1", text: "hi" }, client: null, say });
+  assert.equal(processed.length, 2);
+  await ws.onMessage({ event: { channel_type: "im", channel: "D_BOT", user: "U_REQ", ts: "3.2", text: "hi" }, client: botClient, say });
+  assert.equal(processed.length, 3);
+});
+
+test("onReactionAdded and handleConfiguredReactionTrigger: non-bot DM reactions are dropped before observers or triggers", async () => {
+  const observerCalls = [];
+  const processed = [];
+  const ws = new SlackWorkspaceClient({
+    deployment: {
+      reactions: {
+        triggers: [{
+          name: "always-match-emoji",
+          emojis: ["red_circle"],
+          prompt: "feedback from {user}",
+        }],
+      },
+    },
+    workspace: "test-workspace",
+    botToken: "xoxb-test",
+    appToken: "xapp-test",
+    logger: quiet,
+  });
+  ws.botUserId = "U_BOT";
+  ws.observers = [{
+    name: "probe",
+    onReaction: async ({ event }) => { observerCalls.push(event); return false; },
+  }];
+  ws.processMessage = async (args) => { processed.push(args.event); };
+
+  const botClient = fakeClient({ readable: ["D_BOT"] });
+  botClient.reactions = {
+    get: async ({ channel, timestamp }) => {
+      if (channel === "D_BOT") return { message: { ts: timestamp, text: "hello" } };
+      throw Object.assign(new Error("channel_not_found"), { data: { ok: false, error: "channel_not_found" } });
+    },
+  };
+
+  // Reaction in a private person-to-person DM must be dropped before observers and triggers.
+  const privateReaction = {
+    user: "U_REQ",
+    reaction: "red_circle",
+    event_ts: "200.0",
+    item: { type: "message", channel: "D_OTHER_PEOPLE", ts: "100.0" },
+  };
+  await ws.onReactionAdded({ event: privateReaction, client: botClient });
+  assert.equal(observerCalls.length, 0);
+  assert.equal(processed.length, 0);
+
+  // Direct call to handleConfiguredReactionTrigger on a non-bot DM is also blocked.
+  assert.equal(await ws.handleConfiguredReactionTrigger({ event: privateReaction, client: botClient }), false);
+  assert.equal(processed.length, 0);
+
+  // Reaction in a real bot DM is allowed (and tags channel_type: "im").
+  const botDmReaction = {
+    user: "U_REQ",
+    reaction: "red_circle",
+    event_ts: "201.0",
+    item: { type: "message", channel: "D_BOT", ts: "101.0" },
+  };
+  await ws.onReactionAdded({ event: botDmReaction, client: botClient });
+  assert.equal(observerCalls.length, 1);
+  assert.equal(processed.length, 1);
+  assert.equal(processed[0].channel, "D_BOT");
+  assert.equal(processed[0].channel_type, "im");
+  // Membership check for D_BOT was cached and only called once.
+  assert.deepEqual(botClient.calls.filter((c) => c === "history:D_BOT"), ["history:D_BOT"]);
+});
+
+test("onReactionAdded: identity-owned DM reaction is ignored by bot handlers, and transient errors fail closed without caching", async () => {
+  let failBot = true;
+  const botCalls = [];
+  const botClient = {
+    calls: botCalls,
+    conversations: {
+      history: async ({ channel }) => {
+        botCalls.push(`history:${channel}`);
+        if (failBot) throw new Error("ETIMEDOUT");
+        if (channel === "D_BOT") return { ok: true, messages: [] };
+        throw Object.assign(new Error("channel_not_found"), { data: { ok: false, error: "channel_not_found" } });
+      },
+    },
+    reactions: { get: async ({ timestamp }) => ({ message: { ts: timestamp, text: "hi" } }) },
+    users: { info: async () => ({ ok: true, user: { id: "U_REQ", real_name: "Req" } }) },
+  };
+  const { identities } = await makeIdentities({ bot: botClient, helperReadable: ["D_HELPER"] });
+
+  const processed = [];
+  const ws = new SlackWorkspaceClient({
+    deployment: {
+      reactions: {
+        triggers: [{ name: "t", emojis: ["red_circle"], prompt: "go" }],
+      },
+    },
+    workspace: "test-workspace",
+    botToken: "xoxb-test",
+    appToken: "xapp-test",
+    logger: quiet,
+  });
+  ws.botUserId = "U_BOT";
+  ws.userIdentities = identities;
+  ws.processMessage = async (args) => { processed.push(args.event); };
+
+  // Transient error on D_BOT fails closed and is NOT cached.
+  await ws.onReactionAdded({
+    event: { user: "U_REQ", reaction: "red_circle", event_ts: "1.0", item: { channel: "D_BOT", ts: "0.5" } },
+    client: botClient,
+  });
+  assert.equal(processed.length, 0);
+
+  // Recovery succeeds on the very next reaction.
+  failBot = false;
+  await ws.onReactionAdded({
+    event: { user: "U_REQ", reaction: "red_circle", event_ts: "2.0", item: { channel: "D_BOT", ts: "0.6" } },
+    client: botClient,
+  });
+  assert.equal(processed.length, 1);
+
+  // Identity-owned DM (D_HELPER) is not a bot DM, so bot reaction handler drops it.
+  await ws.onReactionAdded({
+    event: { user: "U_REQ", reaction: "red_circle", event_ts: "3.0", item: { channel: "D_HELPER", ts: "0.7" } },
+    client: botClient,
+  });
+  assert.equal(processed.length, 1);
+});
+
+test("route: persistent auth/scope errors (missing_scope, invalid_auth) log warn with code, fail closed, and back off for 60s before retrying", async () => {
+  for (const errorCode of ["missing_scope", "invalid_auth", "token_revoked", "account_inactive"]) {
+    let clock = 1000;
+    let fail = true;
+    const calls = [];
+    const warns = [];
+    const bot = {
+      conversations: {
+        history: async ({ channel }) => {
+          calls.push(`history:${channel}`);
+          if (fail) {
+            throw Object.assign(new Error(`An API error occurred: ${errorCode}`), { data: { ok: false, error: errorCode } });
+          }
+          return { ok: true, messages: [] };
+        },
+      },
+    };
+    const identities = new SlackUserIdentities({
+      identities: [],
+      botClient: bot,
+      createClient: () => fakeClient(),
+      workspace: "test-workspace",
+      logger: { log() {}, warn: (msg) => warns.push(msg), error() {} },
+      now: () => clock,
+    });
+    await identities.start();
+
+    const event = { channel_type: "im", channel: "D_BOT", user: "U_REQ" };
+    assert.equal((await identities.route(event)).kind, "ignore");
+    assert.equal(warns.length, 1);
+    assert.match(warns[0], new RegExp(`actor=bot.*channel=D_BOT.*error=${errorCode}`));
+
+    // Immediate repeats within 60s hit the short fail-closed backoff (no extra Slack API calls or log spam).
+    clock += 30 * 1000;
+    assert.equal((await identities.route(event)).kind, "ignore");
+    assert.equal((await identities.route(event)).kind, "ignore");
+    assert.deepEqual(calls, ["history:D_BOT"]);
+    assert.equal(warns.length, 1);
+
+    // After 60s backoff expires, retries automatically; still throttled on warn within 5 min if still failing.
+    clock += 31 * 1000;
+    assert.equal((await identities.route(event)).kind, "ignore");
+    assert.deepEqual(calls, ["history:D_BOT", "history:D_BOT"]);
+    assert.equal(warns.length, 1);
+
+    // After 5 min log throttle window + 60s backoff, warn logs again.
+    clock += 6 * 60 * 1000;
+    assert.equal((await identities.route(event)).kind, "ignore");
+    assert.deepEqual(calls, ["history:D_BOT", "history:D_BOT", "history:D_BOT"]);
+    assert.equal(warns.length, 2);
+
+    // Once token/scope is fixed and backoff expires, succeeds and caches.
+    fail = false;
+    clock += 61 * 1000;
+    assert.deepEqual(await identities.route(event), { kind: "bot" });
+    assert.deepEqual(await identities.route(event), { kind: "bot" });
+    assert.deepEqual(calls, ["history:D_BOT", "history:D_BOT", "history:D_BOT", "history:D_BOT"]);
+  }
+});
+
+test("route: concurrent burst of 3 messages for the same uncached DM channel coalesces to 1 conversations.history call", async () => {
+  // Member case: 3 concurrent messages to D_BOT share 1 in-flight API call and all resolve to bot.
+  {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const calls = [];
+    const bot = {
+      conversations: {
+        history: async ({ channel }) => {
+          calls.push(`history:${channel}`);
+          await gate;
+          return { ok: true, messages: [] };
+        },
+      },
+    };
+    const identities = new SlackUserIdentities({ identities: [], botClient: bot, createClient: () => fakeClient(), logger: quiet });
+    await identities.start();
+
+    const p1 = identities.route({ channel_type: "im", channel: "D_BURST_BOT", user: "U_REQ", ts: "1.0" });
+    const p2 = identities.route({ channel_type: "im", channel: "D_BURST_BOT", user: "U_REQ", ts: "1.1" });
+    const p3 = identities.route({ channel_type: "im", channel: "D_BURST_BOT", user: "U_REQ", ts: "1.2" });
+    release();
+    const results = await Promise.all([p1, p2, p3]);
+    assert.deepEqual(results, [{ kind: "bot" }, { kind: "bot" }, { kind: "bot" }]);
+    assert.deepEqual(calls, ["history:D_BURST_BOT"]);
+    assert.equal(identities.inflight.size, 0);
+  }
+
+  // Non-member case: 3 concurrent messages to D_OTHER share 1 in-flight API call and all resolve to ignore.
+  {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const calls = [];
+    const bot = {
+      conversations: {
+        history: async ({ channel }) => {
+          calls.push(`history:${channel}`);
+          await gate;
+          throw Object.assign(new Error("An API error occurred: channel_not_found"), { data: { ok: false, error: "channel_not_found" } });
+        },
+      },
+    };
+    const identities = new SlackUserIdentities({ identities: [], botClient: bot, createClient: () => fakeClient(), logger: quiet });
+    await identities.start();
+
+    const p1 = identities.route({ channel_type: "im", channel: "D_BURST_OTHER", user: "U_REQ", ts: "2.0" });
+    const p2 = identities.route({ channel_type: "im", channel: "D_BURST_OTHER", user: "U_REQ", ts: "2.1" });
+    const p3 = identities.route({ channel_type: "im", channel: "D_BURST_OTHER", user: "U_REQ", ts: "2.2" });
+    release();
+    const results = await Promise.all([p1, p2, p3]);
+    assert.deepEqual(results.map((r) => r.kind), ["ignore", "ignore", "ignore"]);
+    assert.deepEqual(calls, ["history:D_BURST_OTHER"]);
+    assert.equal(identities.inflight.size, 0);
+  }
+});
+
+test("SlackWorkspaceClient constructor wires custom logger into pre-start userIdentities", async () => {
+  const warns = [];
+  const ws = new SlackWorkspaceClient({
+    deployment: {},
+    workspace: "test-workspace",
+    botToken: "xoxb-test",
+    appToken: "xapp-test",
+    logger: { log() {}, warn: (msg) => warns.push(msg), error() {} },
+  });
+  ws.processMessage = async () => { throw new Error("must not process failed membership check"); };
+  const failingClient = {
+    conversations: {
+      history: async () => {
+        throw Object.assign(new Error("missing_scope"), { data: { ok: false, error: "missing_scope" } });
+      },
+    },
+  };
+  await ws.onMessage({ event: { channel_type: "im", channel: "D_PRE_START", user: "U_REQ", ts: "1.0", text: "hi" }, client: failingClient, say: async () => {} });
+  assert.equal(warns.length, 1);
+  assert.match(warns[0], /error=missing_scope/);
 });

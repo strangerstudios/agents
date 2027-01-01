@@ -7,16 +7,25 @@
  * people answer them in a DM with the account, where the bot is not a member.
  *
  * With the user scope `im:history` and the user event `message.im`, Slack
- * delivers those DMs to this app's connection too. This module decides, per
- * IM event, who owns the conversation:
+ * delivers DMs of every user who authorized the app — including private
+ * person-to-person DMs where the bot is not a member. This module decides, per
+ * IM event, who owns the conversation, unconditionally (even when zero user
+ * identities are configured or active):
  *
- *   - "bot": the bot's own DM (the only case that exists without identities);
+ *   - "bot": the bot's own DM (confirmed via the bot client);
  *   - "identity": the DM of a configured account, answered with its token;
- *   - "ignore": the account's own message, or a DM that belongs to neither
- *     (another user who granted the same user scopes). Those never start a turn.
+ *   - "ignore": the account's own message, a DM that belongs to neither, or
+ *     any DM whose membership check failed (fail-closed). Those never start a
+ *     turn.
  *
  * Ownership is checked once per channel with a one-message history read,
- * using the scope the feature already requires, and cached.
+ * using the scope the feature already requires, and cached: confirmed owners
+ * are cached indefinitely (bounded), confirmed non-members (`channel_not_found`
+ * / `not_in_channel`) are cached for a bounded TTL, persistent auth/scope
+ * failures (`missing_scope`, `invalid_auth`, `token_revoked`,
+ * `account_inactive`) fail closed with a short backoff TTL, and transient
+ * errors (rate limits, 5xx, network failures, missing client) are never cached.
+ * Concurrent checks for the same uncached channel are coalesced.
  *
  * In channels, people address the account the way they address anyone:
  * `<@account>`. A channel message that mentions an identity and not the bot
@@ -26,9 +35,24 @@
  */
 
 const OWNER_CACHE_LIMIT = 1000;
-// "Nobody's" is cached briefly: the check that produced it may have been a
-// transient failure (rate limit, network), and a real owner must win later.
+// Confirmed non-membership is cached for a bounded TTL so unrelated human DMs
+// do not hit the Slack API on every message.
 const NO_OWNER_TTL_MS = 10 * 60 * 1000;
+// Persistent auth/scope errors fail closed with a short cooldown so a broken
+// token does not hammer Slack on every DM, while recovering automatically once fixed.
+const AUTH_ERROR_TTL_MS = 60 * 1000;
+const ERROR_LOG_TTL_MS = 5 * 60 * 1000;
+const ERROR_LOG_CACHE_LIMIT = 500;
+const DEFINITIVE_NON_MEMBER_ERRORS = new Set(["channel_not_found", "not_in_channel"]);
+const PERSISTENT_AUTH_ERRORS = new Set(["missing_scope", "invalid_auth", "token_revoked", "account_inactive"]);
+
+export function isSlackDmChannel(channel) {
+  return typeof channel === "string" && channel.startsWith("D");
+}
+
+export function isSlackDmEvent(event) {
+  return event?.channel_type === "im" || isSlackDmChannel(event?.channel);
+}
 
 export class SlackUserIdentities {
   constructor({ identities = [], botClient, botUserId = "", createClient, workspace = "default", logger = console, now = Date.now }) {
@@ -40,6 +64,8 @@ export class SlackUserIdentities {
     this.logger = logger;
     this.identities = [];
     this.owners = new Map();
+    this.inflight = new Map();
+    this.errorLogAt = new Map();
     this.now = now;
   }
 
@@ -75,17 +101,37 @@ export class SlackUserIdentities {
     return Boolean(userId) && this.identities.some((identity) => identity.userId === userId);
   }
 
+  warnMembershipError(actor, channel, code) {
+    const key = `${actor}:${channel}:${code}`;
+    const now = this.now();
+    const last = this.errorLogAt.get(key);
+    if (last !== undefined && now - last < ERROR_LOG_TTL_MS) return;
+    this.errorLogAt.delete(key);
+    if (this.errorLogAt.size >= ERROR_LOG_CACHE_LIMIT) {
+      this.errorLogAt.delete(this.errorLogAt.keys().next().value);
+    }
+    this.errorLogAt.set(key, now);
+    this.logger.warn?.(
+      `[slack-identities] ws=${this.workspace} DM membership check failed actor=${actor} channel=${channel} error=${code} (failing closed)`,
+    );
+  }
+
   /**
    * @returns {Promise<{ kind: "bot" } | { kind: "identity", identity: object } | { kind: "ignore", reason: string }>}
    */
-  async route(event) {
-    if (!this.enabled) return { kind: "bot" };
-    if (event?.channel_type !== "im") return this.routeChannelMessage(event);
-    if (this.isIdentityUser(event.user)) return { kind: "ignore", reason: "own message of a user identity" };
-    const owner = await this.ownerOf(event.channel);
+  async route(event, { botClient } = {}) {
+    if (!isSlackDmEvent(event)) {
+      if (!this.enabled) return { kind: "bot" };
+      return this.routeChannelMessage(event);
+    }
+    if (this.isIdentityUser(event?.user)) return { kind: "ignore", reason: "own message of a user identity" };
+    const { owner, status } = await this.resolveOwner(event?.channel, { botClient: this.botClient || botClient });
     if (owner === "bot") return { kind: "bot" };
     if (owner) return { kind: "identity", identity: owner };
-    return { kind: "ignore", reason: "DM of neither the bot nor a user identity" };
+    return {
+      kind: "ignore",
+      reason: status === "error" ? "DM membership check failed" : "DM of neither the bot nor a user identity",
+    };
   }
 
   // Only an explicit mention hands a channel message to an identity. When the
@@ -98,25 +144,85 @@ export class SlackUserIdentities {
     return identity ? { kind: "identity", identity } : { kind: "bot" };
   }
 
-  async ownerOf(channel) {
-    if (!channel) return null;
+  async isBotDm(channel, { botClient } = {}) {
+    if (!isSlackDmChannel(channel)) return false;
+    const { owner } = await this.resolveOwner(channel, { botClient: this.botClient || botClient });
+    return owner === "bot";
+  }
+
+  async ownerOf(channel, { botClient } = {}) {
+    const { owner } = await this.resolveOwner(channel, { botClient: this.botClient || botClient });
+    return owner;
+  }
+
+  async resolveOwner(channel, { botClient } = {}) {
+    if (!channel) return { owner: null, status: "error" };
     const cached = this.owners.get(channel);
-    if (cached && (cached.owner || this.now() - cached.at < NO_OWNER_TTL_MS)) return cached.owner;
+    if (cached) {
+      if (cached.owner || this.now() - cached.at < cached.ttlMs) {
+        return { owner: cached.owner, status: cached.status };
+      }
+      this.owners.delete(channel);
+    }
+
+    const existing = this.inflight.get(channel);
+    if (existing) return existing;
+
+    const resolvedBotClient = this.botClient || botClient;
+    const pending = this.checkOwner(channel, resolvedBotClient).finally(() => {
+      this.inflight.delete(channel);
+    });
+    this.inflight.set(channel, pending);
+    return pending;
+  }
+
+  async checkOwner(channel, botClient) {
     let owner = null;
-    if (await canRead(this.botClient, channel)) {
+    let hadTransientError = false;
+    let hadAuthError = false;
+    const botCheck = await checkChannelMembership(botClient, channel);
+    if (botCheck.status === "member") {
       owner = "bot";
     } else {
+      if (botCheck.status === "error") {
+        this.warnMembershipError("bot", channel, botCheck.code);
+        if (PERSISTENT_AUTH_ERRORS.has(botCheck.code)) hadAuthError = true;
+        else hadTransientError = true;
+      }
       for (const identity of this.identities) {
-        if (await canRead(identity.client, channel)) {
+        const identityCheck = await checkChannelMembership(identity.client, channel);
+        if (identityCheck.status === "member") {
           owner = identity;
           break;
         }
+        if (identityCheck.status === "error") {
+          this.warnMembershipError(identity.name || identity.userId, channel, identityCheck.code);
+          if (PERSISTENT_AUTH_ERRORS.has(identityCheck.code)) hadAuthError = true;
+          else hadTransientError = true;
+        }
       }
     }
-    this.owners.delete(channel);
-    if (this.owners.size >= OWNER_CACHE_LIMIT) this.owners.delete(this.owners.keys().next().value);
-    this.owners.set(channel, { owner, at: this.now() });
-    return owner;
+
+    const cacheEntry = (entry) => {
+      this.owners.delete(channel);
+      if (this.owners.size >= OWNER_CACHE_LIMIT) this.owners.delete(this.owners.keys().next().value);
+      this.owners.set(channel, { ...entry, at: this.now() });
+    };
+
+    if (owner) {
+      if (!hadTransientError && !hadAuthError) {
+        cacheEntry({ owner, status: "member", ttlMs: Infinity });
+      }
+      return { owner, status: "member" };
+    }
+    if (!hadTransientError && !hadAuthError) {
+      cacheEntry({ owner: null, status: "not_member", ttlMs: NO_OWNER_TTL_MS });
+      return { owner: null, status: "not_member" };
+    }
+    if (!hadTransientError && hadAuthError) {
+      cacheEntry({ owner: null, status: "error", ttlMs: AUTH_ERROR_TTL_MS });
+    }
+    return { owner: null, status: "error" };
   }
 }
 
@@ -130,11 +236,23 @@ export function turnClient(identityClient, botClient) {
   return client;
 }
 
-async function canRead(client, channel) {
+// Returns { status: "member" }, { status: "not_member", code }, or
+// { status: "error", code } (fail closed; persistent auth/scope errors get a
+// short cooldown, transient errors are never cached).
+export async function checkChannelMembership(client, channel) {
+  if (!channel) return { status: "error", code: "missing_channel" };
+  if (!client?.conversations?.history) return { status: "error", code: "missing_client" };
   try {
     const result = await client.conversations.history({ channel, limit: 1 });
-    return Boolean(result?.ok);
-  } catch {
-    return false;
+    if (result?.ok) return { status: "member" };
+    const code = result?.error || "unknown";
+    return DEFINITIVE_NON_MEMBER_ERRORS.has(code)
+      ? { status: "not_member", code }
+      : { status: "error", code };
+  } catch (err) {
+    const code = err?.data?.error || err?.error || err?.code || "unknown";
+    return DEFINITIVE_NON_MEMBER_ERRORS.has(code)
+      ? { status: "not_member", code }
+      : { status: "error", code };
   }
 }

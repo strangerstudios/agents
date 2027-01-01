@@ -8,7 +8,7 @@ import { formatVerificationLog } from "../../runtime/verification.js";
 import { getOrCreateConversationSession, getWatchedThread, stopWatchingThread, storeMessage, trackSessionActivity } from "../../history/store.js";
 import { buildAssistantTurnMetadata } from "../../history/tool-trace.js";
 import { SlackThreadWatcher } from "./thread-watcher.js";
-import { SlackUserIdentities } from "./user-identities.js";
+import { SlackUserIdentities, checkChannelMembership, isSlackDmChannel, isSlackDmEvent } from "./user-identities.js";
 import { appendSlackFooters, buildModelFooter, buildProgressLine, buildSlackBlocks, buildToolsFooter, planSlackReply } from "./status-formatter.js";
 import { handleReaction } from "../../runtime/skills/index.js";
 import { handleWatchdogReply } from "../../runtime/skills/watchdog.js";
@@ -181,11 +181,18 @@ export class SlackWorkspaceClient {
     this.workspace = workspace;
     this.botToken = botToken;
     this.appToken = appToken;
-    this.userIdentityConfig = userIdentities;
-    this.userIdentities = null;
     this.sharedSettings = sharedSettings;
     this.sessionBridge = sessionBridge;
     this.logger = logger;
+    this.userIdentityConfig = userIdentities;
+    this.userIdentities = new SlackUserIdentities({
+      identities: this.userIdentityConfig,
+      botClient: null,
+      botUserId: "",
+      createClient: (token) => new webApi.WebClient(token),
+      workspace: this.workspace,
+      logger: this.logger,
+    });
     this.app = null;
     this.botUserId = null;
     this.botId = null;
@@ -425,50 +432,7 @@ export class SlackWorkspaceClient {
     }
 
     this.app.event("reaction_added", async ({ event, client }) => {
-      if (event.user === this.botUserId) return;
-      if (isReminderAckReaction(event.reaction, this.deployment.reminders)) {
-        const acked = ackReminderByMessage({
-          dbPath: this.deployment.history?.db_path,
-          platform: "slack",
-          messageTs: event.item?.ts,
-          userId: event.user,
-        });
-        if (acked) {
-          this.logger.log(`[reminders] #${acked.id} acknowledged via reaction ws=${this.workspace} user=${event.user}`);
-          try { await client.reactions.add({ channel: event.item.channel, timestamp: event.item.ts, name: "v" }); } catch {}
-          return;
-        }
-      }
-      if (this.observers.some((observer) => typeof observer.onReaction === "function") && event.item?.channel) {
-        const channelName = await resolveSlackChannelName(client, event.item.channel, { isDM: false });
-        for (const observer of this.observers) {
-          if (typeof observer.onReaction !== "function") continue;
-          try {
-            const handled = await observer.onReaction({ event, client, channelName });
-            if (handled) return;
-          } catch (err) {
-            this.logger.warn?.(`[slack-observers] ${observer.name} onReaction failed:`, err.message);
-          }
-        }
-      }
-      const skillReactionHandled = await handleReaction({
-        deployment: this.deployment,
-        workspace: this.workspace,
-        client,
-        userId: event.user,
-        ackTs: event.item?.ts,
-        channelId: event.item?.channel,
-        threadTs: event.item?.thread_ts || event.item?.ts,
-        emoji: event.reaction,
-      }).catch((err) => {
-        this.logger.error("[skills] reaction handler error:", err.message);
-        return false;
-      });
-      if (skillReactionHandled) return;
-
-      this.handleConfiguredReactionTrigger({ event, client }).catch((err) => {
-        this.logger.error("[reactions] trigger handler error:", err.message);
-      });
+      await this.onReactionAdded({ event, client });
     });
 
     await this.app.start();
@@ -476,17 +440,103 @@ export class SlackWorkspaceClient {
     this.logger.log(`[agents-gateway] Slack workspace client started: ${this.workspace}`);
   }
 
+  async onReactionAdded({ event, client }) {
+    if (!event || event.user === this.botUserId) return;
+    const itemChannel = event.item?.channel;
+    const isDM = isSlackDmChannel(itemChannel);
+    if (isDM && !(await this.isBotDmChannel(itemChannel, client))) {
+      this.logger.log(`[slack-identities] ws=${this.workspace} channel=${itemChannel} ts=${event.item?.ts || "-"} ignored reaction: bot is not a member of DM`);
+      return;
+    }
+    if (isReminderAckReaction(event.reaction, this.deployment.reminders)) {
+      const acked = ackReminderByMessage({
+        dbPath: this.deployment.history?.db_path,
+        platform: "slack",
+        messageTs: event.item?.ts,
+        userId: event.user,
+      });
+      if (acked) {
+        this.logger.log(`[reminders] #${acked.id} acknowledged via reaction ws=${this.workspace} user=${event.user}`);
+        try { await client.reactions.add({ channel: event.item.channel, timestamp: event.item.ts, name: "v" }); } catch {}
+        return;
+      }
+    }
+    if (this.observers.some((observer) => typeof observer.onReaction === "function") && itemChannel) {
+      const channelName = await resolveSlackChannelName(client, itemChannel, { isDM });
+      for (const observer of this.observers) {
+        if (typeof observer.onReaction !== "function") continue;
+        try {
+          const handled = await observer.onReaction({ event, client, channelName });
+          if (handled) return;
+        } catch (err) {
+          this.logger.warn?.(`[slack-observers] ${observer.name} onReaction failed:`, err.message);
+        }
+      }
+    }
+    const skillReactionHandled = await handleReaction({
+      deployment: this.deployment,
+      workspace: this.workspace,
+      client,
+      userId: event.user,
+      ackTs: event.item?.ts,
+      channelId: itemChannel,
+      threadTs: event.item?.thread_ts || event.item?.ts,
+      emoji: event.reaction,
+    }).catch((err) => {
+      this.logger.error("[skills] reaction handler error:", err.message);
+      return false;
+    });
+    if (skillReactionHandled) return;
+
+    await this.handleConfiguredReactionTrigger({ event, client }).catch((err) => {
+      this.logger.error("[reactions] trigger handler error:", err.message);
+    });
+  }
+
+  async routeMessage(event, client) {
+    if (this.userIdentities) {
+      return this.userIdentities.route(event, { botClient: client });
+    }
+    if (!isSlackDmEvent(event)) return { kind: "bot" };
+    const { status, code } = await checkChannelMembership(client, event?.channel);
+    if (status === "member") return { kind: "bot" };
+    if (status === "error") {
+      this.logger.warn?.(`[slack-identities] ws=${this.workspace} DM membership check failed actor=bot channel=${event?.channel || "-"} error=${code} (failing closed)`);
+    }
+    return {
+      kind: "ignore",
+      reason: status === "error" ? "DM membership check failed" : "DM of neither the bot nor a user identity",
+    };
+  }
+
+  async isBotDmChannel(channel, client) {
+    if (!isSlackDmChannel(channel)) return false;
+    if (this.userIdentities) {
+      if (typeof this.userIdentities.isBotDm === "function") {
+        return this.userIdentities.isBotDm(channel, { botClient: client });
+      }
+      const route = await this.userIdentities.route({ channel, channel_type: "im" }, { botClient: client });
+      return route?.kind === "bot";
+    }
+    const { status, code } = await checkChannelMembership(client, channel);
+    if (status === "error") {
+      this.logger.warn?.(`[slack-identities] ws=${this.workspace} DM membership check failed actor=bot channel=${channel} error=${code} (failing closed)`);
+    }
+    return status === "member";
+  }
+
   // A DM to a delegated user identity, or a channel message that mentions it,
   // runs as that identity; the identity's own DMs and DMs that belong to
   // nobody here never start a turn.
   async onMessage({ event, client, say }) {
+    if (!event) return;
     // Our own posts are never turns: not for identities, the session bridge,
     // observers, or a reply. History still records them.
     if (this.isOwnEvent(event)) {
       await this.storeSelfPost({ event, client });
       return;
     }
-    const route = this.userIdentities ? await this.userIdentities.route(event) : { kind: "bot" };
+    const route = await this.routeMessage(event, client);
     if (route.kind === "ignore") {
       this.logger.log(`[slack-identities] ws=${this.workspace} channel=${event.channel} ts=${event.ts} ignored: ${route.reason}`);
       return;
@@ -525,6 +575,8 @@ export class SlackWorkspaceClient {
 
   async handleConfiguredReactionTrigger({ event, client }) {
     if (!event?.item?.channel || !event?.item?.ts) return false;
+    const isDM = isSlackDmChannel(event.item.channel);
+    if (isDM && !(await this.isBotDmChannel(event.item.channel, client))) return false;
 
     const reacted = await fetchReactedMessage(client, event.item.channel, event.item.ts);
     const reactedText = await normalizeSlackTextWithLookups(client, reacted?.text || "", { botUserId: this.botUserId, botName: this.deployment.identity?.assistant_name });
@@ -538,7 +590,7 @@ export class SlackWorkspaceClient {
     });
     if (!trigger?.prompt) return false;
 
-    const channelName = await resolveSlackChannelName(client, event.item.channel, { isDM: false });
+    const channelName = await resolveSlackChannelName(client, event.item.channel, { isDM });
     const threadTs = reacted?.thread_ts || reacted?.ts || event.item.ts;
     const prompt = renderReactionPrompt(trigger.prompt, {
       emoji: reaction,
@@ -558,6 +610,7 @@ export class SlackWorkspaceClient {
     await this.processMessage({
       event: {
         channel: event.item.channel,
+        ...(isDM ? { channel_type: "im" } : {}),
         thread_ts: threadTs,
         ts: event.event_ts || `${Date.now() / 1000}`,
         user: event.user,
@@ -598,7 +651,7 @@ export class SlackWorkspaceClient {
     if (this.ownPosts.has(event.ts)) return;
     const content = flattenMessageText(event) || event.text || describeEventFiles(event);
     if (!content) return;
-    const isDM = event.channel_type === "im";
+    const isDM = isSlackDmEvent(event);
     const channelName = await resolveSlackChannelName(client, event.channel, { isDM });
     storeMessage({
       dbPath,
@@ -682,7 +735,7 @@ export class SlackWorkspaceClient {
     // Integration posts (Alertmanager webhooks) arrive as bot_message, often with
     // attachments and no text; observers see them, they never start a turn.
     if (event.subtype === "bot_message") {
-      if (event.channel_type !== "im" && !ambientNote) await this.notifyObservers({ event, client });
+      if (!isSlackDmEvent(event) && !ambientNote) await this.notifyObservers({ event, client });
       return;
     }
     // Allow file uploads with no caption to flow through. Slack still emits a
@@ -692,7 +745,7 @@ export class SlackWorkspaceClient {
     const hasFiles = Array.isArray(event.files) && event.files.length > 0;
     if (!event.text && !hasFiles) return;
 
-    const isDM = event.channel_type === "im";
+    const isDM = isSlackDmEvent(event);
     // An answer to a background job's watchdog ask ("keep going" / "stop") is consumed here, never a chat turn.
     if (event.user && event.user !== selfUserId && !event.bot_id && !identity) {
       const watchdogHandled = await handleWatchdogReply({
