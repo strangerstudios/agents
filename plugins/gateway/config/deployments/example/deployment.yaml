@@ -95,6 +95,8 @@ prompts:
   #  - name: billing
   #    keywords: ["invoice", "billing", "refund"]
   #    file: prompts/billing.md
+  #    whole_words: true             # optional; "sla" no longer matches "slack";
+  #                                  # end a keyword with * to allow inflections ("invoice*")
   #    workspaces: [acme]            # optional
   #    permission_levels: [admin]    # optional
   # Category labels for deployment plugin tools, appended to the built-in

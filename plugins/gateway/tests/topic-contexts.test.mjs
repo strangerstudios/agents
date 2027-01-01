@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, mkdirSync } from "fs";
 import { tmpdir } from "os";
 import path from "path";
 
-import { buildSystemPromptParts } from "../src/runtime/prompt-builder.js";
+import { buildSystemPromptParts, matchTopicContexts } from "../src/runtime/prompt-builder.js";
 
 function makeConfig() {
   const dir = mkdtempSync(path.join(tmpdir(), "topic-ctx-"));
@@ -148,4 +148,30 @@ test("the prompt parts name the topic contexts they carry", () => {
     text: "what time is the meeting tomorrow?",
   });
   assert.deepEqual(unmatched.topics, []);
+});
+
+test("whole_words stops keywords from matching inside other words", () => {
+  const names = (topic, text) =>
+    matchTopicContexts({ prompts: { topic_contexts: [{ name: "t", file: "t.md", ...topic }] } }, text).length === 1;
+
+  // Default stays a substring match.
+  assert.equal(names({ keywords: ["sla"] }, "ask on slack"), true);
+
+  const strict = (keyword) => ({ keywords: [keyword], whole_words: true });
+  assert.equal(names(strict("sla"), "ask on slack"), false);
+  assert.equal(names(strict("SLA"), "what is the sla?"), true);
+  assert.equal(names(strict("invoice"), "two invoices"), false);
+  assert.equal(names(strict("invoice*"), "two invoices"), true);
+  assert.equal(names(strict("invoice*"), "reinvoice it"), false);
+  assert.equal(names(strict("café"), "a cafés list"), false);
+  // Decomposed accents (NFD, common in text pasted from macOS), both ways.
+  assert.equal(names(strict("café"), "le cafe\u0301 est"), true);
+  assert.equal(names(strict("cafe\u0301"), "le café est"), true);
+  assert.equal(names(strict("cafe"), "le cafe\u0301 est"), false);
+  assert.equal(names({ keywords: ["sla"], whole_words: "true" }, "ask on slack"), false);
+  assert.equal(names({ keywords: ["sla"], whole_words: "false" }, "ask on slack"), true);
+  assert.equal(names(strict("sla"), "see sla_report"), true);
+  assert.equal(names(strict("docs.example.com/"), "see https://docs.example.com/a"), true);
+  assert.equal(names(strict("purchase order"), "open purchase order 12"), true);
+  assert.equal(names(strict("*"), "anything"), false);
 });
