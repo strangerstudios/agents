@@ -555,7 +555,6 @@ export function formatVoiceStatusLabel({
   ambientCheckingWake: boolean;
   transcribingDraft?: boolean;
   ambientFollowUpRemainingSec: number;
-  wakeDisplayName?: string;
   agentName?: string;
 }): string {
   if (state === "connecting") return mode === "live" ? "Connecting Live…" : "Connecting…";
@@ -907,7 +906,7 @@ function VoiceOrbDockActive({
   const hasDraft = !isLive && voice.draftText.length > 0;
   const interimText = !isLive ? (voice.interimText || "") : "";
   const hasInterim = interimText.length > 0;
-  const showDraftPreview = !isLive && (hasDraft || hasInterim || voice.transcribingDraft || voice.draftPaused);
+  const showDraftPreview = !isLive && (hasDraft || hasInterim || voice.transcribingDraft);
   const liveUserText = isLive ? (voice.liveUserTranscript || "") : "";
   const liveAssistantText = isLive ? (voice.liveAssistantTranscript || "") : "";
   const liveClaimWarning = isLive ? (voice.liveClaimWarning || null) : null;
@@ -929,7 +928,6 @@ function VoiceOrbDockActive({
     ambientCheckingWake,
     transcribingDraft: voice.transcribingDraft,
     ambientFollowUpRemainingSec,
-    wakeDisplayName,
     agentName,
   });
   const orbMode = resolveVoiceOrbMode({
@@ -1006,7 +1004,7 @@ function VoiceOrbDockActive({
           ? voice.liveSuspended
             ? "Tap Reconnect to resume"
             : voice.muted
-              ? "Tap the mic button to speak"
+              ? "Tap the mic button to resume"
               : midTurnCaption ??
                 (voice.prefs.cadence === "manual"
                   ? "Manual mode — tap Send when done"
@@ -1014,7 +1012,7 @@ function VoiceOrbDockActive({
                     ? "Speak naturally"
                     : "Speak naturally — tap Stop to interrupt")
           : voice.muted
-            ? "Click the mic button to resume"
+            ? "Tap the mic button to resume"
             : voice.draftPaused
               ? "Tap Resume to continue, or Send when ready"
               : midTurnCaption ??
@@ -1874,14 +1872,6 @@ function VoiceOrbDockActive({
                 <span className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: "var(--fg-text-dim)" }}>
                   Draft
                 </span>
-                {voice.draftPaused && (
-                  <span
-                    className="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
-                    style={{ background: "var(--fg-panel)", color: "var(--fg-text-muted)" }}
-                  >
-                    Paused
-                  </span>
-                )}
               </div>
               {hasInterim && !voice.draftPaused ? (
                 <span className="text-[10px] font-medium" style={{ color: "var(--fg-accent)" }}>
@@ -1906,10 +1896,8 @@ function VoiceOrbDockActive({
                     <span style={{ color: "var(--fg-text-muted)" }}>{interimText}</span>
                   )}
                 </>
-              ) : voice.transcribingDraft ? (
-                "Transcribing segment…"
               ) : (
-                "Tap Resume to keep speaking."
+                "Transcribing segment…"
               )}
             </div>
           </div>

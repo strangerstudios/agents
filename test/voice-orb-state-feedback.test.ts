@@ -392,7 +392,6 @@ test("canWakeAmbientVoice keeps Wake reachable in Ambient standby while formatVo
     ambientCheckingWake: false,
     transcribingDraft: false,
     ambientFollowUpRemainingSec: 0,
-    wakeDisplayName: "Flint",
     agentName: "Flint",
   };
 
@@ -1431,7 +1430,34 @@ test("VoiceOrbDock deduplicates status headlines, wake prompts, countdowns, and 
     );
     visible = getVisibleDockText(container);
     assert.equal(countMatches(visible, /Ramble paused/g), 1);
-    assert.equal(countMatches(visible, /Paused —/gi), 0, `Ramble paused caption must not repeat 'Paused —', got: ${visible}`);
+    assert.equal(countMatches(visible, /\bpaused\b/gi), 1, `Ramble paused (empty draft) must show paused once, got: ${visible}`);
+    assert.equal(countMatches(visible, /Tap Resume/gi), 1, `Ramble paused (empty draft) must show Tap Resume once, got: ${visible}`);
+    assert.equal(container.querySelector('[aria-label="Live verbatim draft"]'), null, "Empty paused draft must not render redundant Draft box");
+
+    // Ramble paused WITH draft text still shows Draft preview without duplicating "Paused" badge or "Tap Resume"
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        draftPaused: true,
+        draftText: "deploy the staging build",
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "dictate", ambientMode: false, cadence: "normal" },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /\bpaused\b/gi), 1, `Ramble paused (with draft) must not duplicate Paused badge, got: ${visible}`);
+    assert.equal(countMatches(visible, /Tap Resume/gi), 1, `Ramble paused (with draft) must show Tap Resume once, got: ${visible}`);
+    assert.ok(visible.includes("deploy the staging build"));
+
+    await renderDock(
+      makeVoice({
+        state: "listening",
+        muted: true,
+        prefs: { ...DEFAULT_VOICE_PREFS, mode: "dictate", ambientMode: false, cadence: "normal" },
+      }),
+    );
+    visible = getVisibleDockText(container);
+    assert.equal(countMatches(visible, /Mic muted/g), 1);
+    assert.equal(countMatches(visible, /Tap the mic button to resume/g), 1, `Dictate muted should use consistent resume hint, got: ${visible}`);
 
     // 6. Regular Live states (listening, manual, paused, muted, connecting): zero repeated status words
     await renderDock(
@@ -1466,6 +1492,7 @@ test("VoiceOrbDock deduplicates status headlines, wake prompts, countdowns, and 
     visible = getVisibleDockText(container);
     assert.equal(countMatches(visible, /Mic muted/g), 1);
     assert.equal(countMatches(visible, /muted/gi), 1, `Live muted must not repeat muted in caption, got: ${visible}`);
+    assert.equal(countMatches(visible, /Tap the mic button to resume/g), 1, `Live muted should use consistent resume hint, got: ${visible}`);
 
     await renderDock(
       makeVoice({

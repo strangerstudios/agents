@@ -1670,10 +1670,10 @@ test("UX #4 & PR #538 cleanup: visibilitychange resumes suspended AudioContext, 
     assert.equal(audioCtxResumeCalls, resumesBefore + 1, "visibilitychange visible must call audioCtx.resume()");
     assert.equal(fakeAudioCtxState, "running");
 
-    // 2. Muted wake clears "Click the mic button to resume" caption immediately upon entering thinking.
+    // 2. Muted wake clears "Tap the mic button to resume" caption immediately upon entering thinking.
     await act(async () => { latestVoice.toggleMute(); });
     assert.equal(latestVoice.muted, true);
-    assert.equal(latestVoice.caption, "Click the mic button to resume");
+    assert.equal(latestVoice.caption, "Tap the mic button to resume");
     await renderWith({ isChatActive: true, assistantMessages: [] });
     assert.equal(latestVoice.state, "thinking");
     assert.equal(latestVoice.caption, "", "muted unsolicited wake must clear the muted resume caption");

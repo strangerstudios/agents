@@ -2645,7 +2645,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           setSuspended(true);
           disconnect({ keepalive: true, preserveSuspended: true });
           if (reason === "muted") {
-            optsRef.current.onCaptionChange("Live voice hung up while muted — unmute to reconnect.");
+            optsRef.current.onCaptionChange("Hung up while muted — unmute to reconnect");
           }
         }, gatedHangupMs);
       }
@@ -3109,7 +3109,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
             setSuspended(true);
             disconnect({ keepalive: true, preserveSuspended: true, immediate: true });
             optsRef.current.onStateChange("listening");
-            optsRef.current.onCaptionChange("Live voice ended — tap Reconnect to resume.");
+            optsRef.current.onCaptionChange("Session ended — tap Reconnect to resume");
           }
           break;
         }
@@ -3520,7 +3520,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
           disconnect({ keepalive: true, preserveSuspended: true });
           optsRef.current.onStateChange("listening");
           optsRef.current.onCaptionChange(
-            "Live voice reached max session duration — tap Reconnect to continue.",
+            "Reached max session duration — tap Reconnect to continue",
           );
         }, effectiveMaxDurationMs);
         maxDurationTimerRef.current.unref?.();
@@ -3529,7 +3529,7 @@ export function useLiveVoice(opts: UseLiveVoiceOptions): LiveVoiceController {
       // Re-check gated/pausedAway after connect completes so navigating away or muting mid-connect immediately gates & arms hangup timer.
       if (nowGated) {
         setGated(true, gateReason);
-        optsRef.current.onCaptionChange(gateReason === "muted" ? "Tap the mic button to speak" : "");
+        optsRef.current.onCaptionChange(gateReason === "muted" ? "Tap the mic button to resume" : "");
         optsRef.current.onStateChange("listening");
         return true;
       }

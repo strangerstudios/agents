@@ -1683,7 +1683,7 @@ export function useVoiceMode({
 
     if (mutedRef.current) {
       workletCaptureRef.current?.setPaused(true);
-      setCaption("Tap the mic button to speak");
+      setCaption("Tap the mic button to resume");
       return;
     }
 
@@ -3306,7 +3306,7 @@ export function useVoiceMode({
           setError(firstErr.message || "Transcription failed.");
           setCaption("Couldn't transcribe — listening…");
         } else {
-          setCaption("Didn't catch that — listening…");
+          setCaption("Didn't catch that — try again");
         }
         beginListeningRef.current({ preRollMs: DEFAULT_PRE_ROLL_MS });
         return;
@@ -3647,7 +3647,7 @@ export function useVoiceMode({
     if (mutedRef.current) {
       workletCaptureRef.current?.setPaused(true);
       closeStreamingGate({ clearBuffer: false, clearRing: true });
-      setCaption("Click the mic button to resume");
+      setCaption("Tap the mic button to resume");
       return;
     }
 
@@ -4781,7 +4781,7 @@ export function useVoiceMode({
           stopAmbientLiveStandby();
           clearAmbientFollowUpWindow();
           playEarcon("paused");
-          if (!pausedAwayRef.current) setCaption("Tap the mic button to speak");
+          if (!pausedAwayRef.current) setCaption("Tap the mic button to resume");
         } else if (!pausedAwayRef.current) {
           playEarcon("ready");
           beginAmbientLiveStandby();
@@ -4792,7 +4792,7 @@ export function useVoiceMode({
         clearAmbientFollowUpWindow();
         liveVoiceRef.current.setGated(true, "muted");
         playEarcon("paused");
-        if (!pausedAwayRef.current) setCaption("Tap the mic button to speak");
+        if (!pausedAwayRef.current) setCaption("Tap the mic button to resume");
       } else if (!pausedAwayRef.current) {
         if (liveVoiceRef.current.suspended || !liveVoiceRef.current.isConnected()) {
           void activateLiveOnCurrentSession();
@@ -4812,7 +4812,7 @@ export function useVoiceMode({
       playEarcon("paused");
       if (stateRef.current === "listening") {
         stopRecorder("discard");
-        if (!pausedAwayRef.current) setCaption("Click the mic button to resume");
+        if (!pausedAwayRef.current) setCaption("Tap the mic button to resume");
       }
     } else if (stateRef.current === "listening" && !pausedAwayRef.current) {
       workletCaptureRef.current?.setPaused(draftPausedRef.current);
@@ -4904,7 +4904,7 @@ export function useVoiceMode({
       beginListening({ preserveDraft: false });
     } else if (wasCommitting && stateRef.current === "thinking" && mutedRef.current) {
       setVoiceState("listening");
-      setCaption("Click the mic button to resume");
+      setCaption("Tap the mic button to resume");
     }
   }, [beginListening, closeStreamingGate, playEarcon, resetDraft, setVoiceState, stopRecorder]);
 
