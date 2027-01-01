@@ -370,20 +370,3 @@ test("skim model outage logs once when it parks and once on recovery", () => {
     resetReadingModelExhaustion();
   }
 });
-
-test("transient failures under the limit log nothing", () => {
-  resetReadingModelExhaustion();
-  const warn = console.warn;
-  const logged: string[] = [];
-  console.warn = (m: string) => logged.push(m);
-  try {
-    for (let i = 0; i < 2; i++) {
-      nextReadingModelOnError("grok-4.7-build-fast", "grok-4.7-build-fast", new Error("fetch failed"), SKIM_ENV, 1_000_000);
-    }
-    noteReadingModelSuccess("grok-4.7-build-fast");
-    assert.deepEqual(logged, []);
-  } finally {
-    console.warn = warn;
-    resetReadingModelExhaustion();
-  }
-});

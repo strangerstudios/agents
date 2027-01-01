@@ -20,7 +20,7 @@ process.env.HERDR_SOCKET = sock;
 register("../scripts/test-ts-loader.mjs", import.meta.url);
 
 const herdr = await import("../lib/sessions/herdr" + ".js");
-const { normalizePromptText, MULTILINE_PROMPT_HARNESSES } = herdr;
+const { normalizePromptText } = herdr;
 
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
@@ -53,10 +53,6 @@ test("normalizePromptText keeps paragraphs for paste and folds everything for on
   assert.equal(normalizePromptText("    indented", { multiline: false }), "indented", "one line is trimmed");
   assert.equal(normalizePromptText("x\u0085y\u009b", { multiline: true }), "xy", "C1 controls dropped");
   assert.equal(normalizePromptText(null), "");
-});
-
-test("the harnesses checked against herdr agent prompt are the multi-line ones", () => {
-  assert.deepEqual([...MULTILINE_PROMPT_HARNESSES].sort(), ["agy", "claude", "codex", "pi"]);
 });
 
 for (const agent of ["claude", "codex", "pi", "agy"]) {

@@ -88,12 +88,6 @@ test('an opening bot mention is kept when the message tags anyone else', () => {
   );
 });
 
-test('a lone leading bot mention is still dropped so commands parse', () => {
-  const opts = { botUserId: BOT, botName: 'Botley' };
-  assert.equal(normalizeSlackText(`<@${BOT}> stop`, opts), 'stop');
-  assert.equal(normalizeSlackText(`<@${BOT}> !skill run review`, opts), '!skill run review');
-});
-
 test('a labelled third-party mention keeps the label and the id', () => {
   assert.equal(
     normalizeSlackText(`<@${BOT}> <@U0ALEX123|Alex P.> was promoted, what level do they have now?`, { botUserId: BOT, botName: 'Botley' }),

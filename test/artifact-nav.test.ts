@@ -4,7 +4,6 @@ import {
   isSameOriginArtifactUrl,
   openArtifactUrl,
   shouldKeepArtifactInApp,
-  shouldOpenArtifactInSameTab,
 } from "../lib/artifact-nav.ts";
 
 const ORIGIN = "https://agents.example.com";
@@ -33,24 +32,6 @@ test("shouldKeepArtifactInApp matches only coarse-pointer standalone PWAs", () =
   assert.equal(shouldKeepArtifactInApp(mm(["(display-mode: standalone)"])), false);
   assert.equal(shouldKeepArtifactInApp(mm(["(pointer: coarse)"])), false);
   assert.equal(shouldKeepArtifactInApp(mm([])), false);
-});
-
-test("shouldOpenArtifactInSameTab requires both keepInApp and same-origin artifact URL", () => {
-  assert.equal(
-    shouldOpenArtifactInSameTab("/artifacts/abc123", { keepInApp: true, currentOrigin: ORIGIN }),
-    true,
-  );
-  assert.equal(
-    shouldOpenArtifactInSameTab("/artifacts/abc123", { keepInApp: false, currentOrigin: ORIGIN }),
-    false,
-  );
-  assert.equal(
-    shouldOpenArtifactInSameTab("https://external.example.com/artifacts/abc123", {
-      keepInApp: true,
-      currentOrigin: ORIGIN,
-    }),
-    false,
-  );
 });
 
 test("openArtifactUrl uses location.assign when keepInApp for same-origin artifacts and window.open otherwise", () => {

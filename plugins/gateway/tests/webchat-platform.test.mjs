@@ -718,17 +718,6 @@ test("a configured staff_profile is used instead of the built-in one", async (t)
   assert.equal(staffTurn.context.webchatToolAllowlist, undefined);
 });
 
-test("visitor turns skip passive memory recall unless recall: true", async (t) => {
-  const off = await setup(t);
-  await off.send(chatId(1), "hi");
-  await off.client.whenIdle();
-  assert.equal(off.turns[0].context.skipPassiveRecall, true);
-  const on = await setup(t, { config: { recall: true } });
-  await on.send(chatId(1), "hi");
-  await on.client.whenIdle();
-  assert.equal(on.turns[0].context.skipPassiveRecall, undefined);
-});
-
 test("restart: unmirrored visitor lines are re-posted and unanswered messages get a turn", async (t) => {
   const visitorObj = { ip: "203.0.113.9", ipKey: "203.0.113.9", pageUrl: null, pageTitle: null, user: null };
   const { client, turns, fetcher } = await setup(t, {

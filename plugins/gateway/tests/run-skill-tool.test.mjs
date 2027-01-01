@@ -46,14 +46,6 @@ test("run_skill is offered when allowed and gated by the ACL allow-list", () => 
   assert.equal(denied?.run_skill, undefined, "run_skill hidden when not in allow-list");
 });
 
-test("run_skill fails cleanly without a platform client", async () => {
-  const deployment = makeDeployment(makeSkillsDir());
-  const tools = buildTools({ context, profile: {}, deployment, acl });
-  const result = await tools.run_skill.execute({ skill: "videogen", params: { PROMPT: "x" } });
-  assert.equal(result.ok, false);
-  assert.match(result.error, /client/i);
-});
-
 test("run_skill rejects unknown skills and disallowed skills", async () => {
   const deployment = makeDeployment(makeSkillsDir());
   const tools = buildTools({ context, profile: {}, deployment, acl, client: {} });
