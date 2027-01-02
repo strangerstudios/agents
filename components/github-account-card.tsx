@@ -61,12 +61,12 @@ export function GitHubAccountCard() {
       <div className="flex flex-wrap items-center gap-2">
         {editing ? (
           <>
-            <button className={PRIMARY_BUTTON} disabled={busy || !token.trim()} onClick={save} style={{ background: "var(--fg-accent)", color: "white" }} type="button">{busy ? "Checking…" : "Save"}</button>
+            <button className={PRIMARY_BUTTON} disabled={busy || !token.trim()} onClick={save} style={{ background: "var(--fg-accent)", color: "var(--fg-accent-text)" }} type="button">{busy ? "Checking…" : "Save"}</button>
             <button className={SECONDARY_BUTTON} disabled={busy} onClick={() => { setEditing(false); setToken(""); }} style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" }} type="button">Cancel</button>
           </>
         ) : (
           <>
-            <button className={PRIMARY_BUTTON} disabled={busy || status === null} onClick={() => { setEditing(true); setMessage(null); }} style={{ background: "var(--fg-accent)", color: "white" }} type="button">{connected ? "Replace" : "Add a token"}</button>
+            <button className={PRIMARY_BUTTON} disabled={busy || status === null} onClick={() => { setEditing(true); setMessage(null); }} style={{ background: "var(--fg-accent)", color: "var(--fg-accent-text)" }} type="button">{connected ? "Replace" : "Add a token"}</button>
             {connected && <button className={SECONDARY_BUTTON} disabled={busy} onClick={remove} style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" }} type="button">Remove</button>}
           </>
         )}
@@ -79,7 +79,7 @@ export function GitHubAccountCard() {
               <div>Commit email (use one that&apos;s on your GitHub account so commits link to you):</div>
               <input aria-label="Commit email" autoComplete="email" className="w-full rounded-lg border bg-transparent px-3 py-2 text-sm outline-none" disabled={busy} onChange={(e) => setEmail(e.target.value)} placeholder={status.commitEmail ?? "you@example.com"} style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text)" }} type="email" value={email} />
               <div className="flex flex-wrap gap-2">
-                <button className={PRIMARY_BUTTON} disabled={busy || !email.trim()} onClick={() => saveEmail(email)} style={{ background: "var(--fg-accent)", color: "white" }} type="button">Save</button>
+                <button className={PRIMARY_BUTTON} disabled={busy || !email.trim()} onClick={() => saveEmail(email)} style={{ background: "var(--fg-accent)", color: "var(--fg-accent-text)" }} type="button">Save</button>
                 {status.commitEmailCustom && <button className={SECONDARY_BUTTON} disabled={busy} onClick={() => saveEmail(null)} style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" }} type="button">Use the default</button>}
                 <button className={SECONDARY_BUTTON} disabled={busy} onClick={() => { setEmailEditing(false); setEmail(""); }} style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" }} type="button">Cancel</button>
               </div>

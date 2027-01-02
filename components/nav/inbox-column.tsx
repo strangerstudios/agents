@@ -130,7 +130,7 @@ function InboxRow({ item, agent, active, focused, stale, meta, projects, actions
           {(decisions > 0 || workers > 0) && (
             <span className="mt-1 flex flex-wrap items-center gap-1">
               {decisions > 0 && (
-                <span className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums leading-none" style={{ background: "var(--fg-state-attention)", color: "#FFFFFF" }}>
+                <span className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums leading-none" style={{ background: "var(--fg-state-attention)", color: "var(--fg-state-attention-text)" }}>
                   {decisions} decision{decisions === 1 ? "" : "s"}
                 </span>
               )}

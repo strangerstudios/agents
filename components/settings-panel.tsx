@@ -672,7 +672,7 @@ function PluginSecretSection({ form, mode }: { form: UserSecretForm; mode: "user
               ? "rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:opacity-80"
               : "rounded-lg px-3 py-1.5 text-xs font-medium transition hover:opacity-80"}
             href={`${endpoint}/connect`}
-            style={configured ? { borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" } : { background: "var(--fg-accent)", color: "white" }}
+            style={configured ? { borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" } : { background: "var(--fg-accent)", color: "var(--fg-accent-text)" }}
           >
             {configured ? "Reconnect" : form.connectLabel}
           </a>
@@ -682,7 +682,7 @@ function PluginSecretSection({ form, mode }: { form: UserSecretForm; mode: "user
             className="rounded-lg px-3 py-1.5 text-xs font-medium transition hover:opacity-80 disabled:opacity-50"
             disabled={saving || !complete}
             onClick={saveCredentials}
-            style={{ background: "var(--fg-accent)", color: "white" }}
+            style={{ background: "var(--fg-accent)", color: "var(--fg-accent-text)" }}
             type="button"
           >
             Save
@@ -693,7 +693,7 @@ function PluginSecretSection({ form, mode }: { form: UserSecretForm; mode: "user
             className="rounded-lg px-3 py-1.5 text-xs font-medium transition hover:opacity-80 disabled:opacity-50"
             disabled={saving}
             onClick={() => { setEditing(true); setMessage(null); }}
-            style={{ background: "var(--fg-accent)", color: "white" }}
+            style={{ background: "var(--fg-accent)", color: "var(--fg-accent-text)" }}
             type="button"
           >
             Change

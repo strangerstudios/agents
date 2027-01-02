@@ -753,7 +753,7 @@ function SchedulerDetail({ job, onChanged, onArchived }: { job: SchedulerJob; on
           <ConfigEditor jobType={job.job_type} draft={draft} setDraft={setDraft} />
         </section>
         <div className="flex items-center gap-3">
-          <button type="button" onClick={save} disabled={saving || Boolean(previewError)} className={buttonClass} style={{ borderColor: "var(--fg-accent, #22d3ee)", background: "var(--fg-accent, #22d3ee)", color: "white" }}>{saving ? "Saving…" : "Save changes"}</button>
+          <button type="button" onClick={save} disabled={saving || Boolean(previewError)} className={buttonClass} style={{ borderColor: "var(--fg-accent, #22d3ee)", background: "var(--fg-accent, #22d3ee)", color: "var(--fg-accent-text)" }}>{saving ? "Saving…" : "Save changes"}</button>
           {message && <span className={`text-xs ${message === "Saved." ? "text-green-500" : "text-red-500"}`}>{message}</span>}
         </div>
         <RunHistory runs={runs} />

@@ -102,7 +102,7 @@ export function ClaudeAccountCard({ onConnected, intro }: { onConnected?: () => 
       {step === "code" && url && (
         <div className="mb-3 space-y-2 text-xs leading-5" style={{ color: "var(--fg-text-muted)" }}>
           <div>Step 1: Sign in to Claude in a new tab and approve access.</div>
-          <a className={`${PRIMARY_BUTTON} inline-block no-underline`} href={url} rel="noreferrer" style={{ background: "var(--fg-accent)", color: "white" }} target="_blank">
+          <a className={`${PRIMARY_BUTTON} inline-block no-underline`} href={url} rel="noreferrer" style={{ background: "var(--fg-accent)", color: "var(--fg-accent-text)" }} target="_blank">
             Sign in to Claude ↗
           </a>
           <div>Step 2: Claude shows a code. Copy it, come back to this tab, and paste it here:</div>
@@ -120,7 +120,7 @@ export function ClaudeAccountCard({ onConnected, intro }: { onConnected?: () => 
       <div className="flex flex-wrap items-center gap-2">
         {step === "idle" && (
           <>
-            <button className={PRIMARY_BUTTON} disabled={busy || status === null} onClick={start} style={{ background: "var(--fg-accent)", color: "white" }} type="button">
+            <button className={PRIMARY_BUTTON} disabled={busy || status === null} onClick={start} style={{ background: "var(--fg-accent)", color: "var(--fg-accent-text)" }} type="button">
               {connected ? "Reconnect" : "Connect Claude"}
             </button>
             <button className={SECONDARY_BUTTON} disabled={busy} onClick={() => { setStep("paste"); setMessage(null); }} style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" }} type="button">
@@ -135,12 +135,12 @@ export function ClaudeAccountCard({ onConnected, intro }: { onConnected?: () => 
         )}
         {step === "starting" && <span className="text-xs" style={{ color: "var(--fg-text-muted)" }}>Starting the Claude sign-in…</span>}
         {step === "code" && (
-          <button className={PRIMARY_BUTTON} disabled={busy || !code.trim()} onClick={finish} style={{ background: "var(--fg-accent)", color: "white" }} type="button">
+          <button className={PRIMARY_BUTTON} disabled={busy || !code.trim()} onClick={finish} style={{ background: "var(--fg-accent)", color: "var(--fg-accent-text)" }} type="button">
             {busy ? "Checking…" : "Finish"}
           </button>
         )}
         {step === "paste" && (
-          <button className={PRIMARY_BUTTON} disabled={busy || !token.trim()} onClick={saveToken} style={{ background: "var(--fg-accent)", color: "white" }} type="button">
+          <button className={PRIMARY_BUTTON} disabled={busy || !token.trim()} onClick={saveToken} style={{ background: "var(--fg-accent)", color: "var(--fg-accent-text)" }} type="button">
             Save
           </button>
         )}

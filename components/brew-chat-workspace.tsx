@@ -7471,7 +7471,7 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
               <button
                 className="rounded-lg px-3 py-1.5 text-xs font-medium transition hover:opacity-80"
                 onClick={onEditSubmit}
-                style={{ background: "var(--fg-accent)", color: "#fff" }}
+                style={{ background: "var(--fg-accent)", color: "var(--fg-accent-text)" }}
                 type="button"
               >Send</button>
               <button

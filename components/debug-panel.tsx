@@ -152,7 +152,7 @@ export function DebugPanel({ currentUser, threadId, refreshKey }: DebugPanelProp
                   style={{ background: "var(--fg-panel)", color: "var(--fg-text-secondary)" }}
                   type="button"
                 >
-                  <span className={`inline-block shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${section.cached ? "text-white" : ""}`} style={{ background: section.cached ? "var(--fg-accent)" : "var(--fg-panel-border)" }}>
+                  <span className="inline-block shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold" style={{ background: section.cached ? "var(--fg-accent)" : "var(--fg-panel-border)", color: section.cached ? "var(--fg-accent-text)" : undefined }}>
                     {section.cached ? "CACHED" : "VOLATILE"}
                   </span>
                   <span className="min-w-0 flex-1 truncate font-medium">{section.label}</span>

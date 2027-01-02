@@ -44,12 +44,12 @@ export type Branding = {
 };
 
 export const BUILT_IN_COLOR_SCHEMES: readonly ColorSchemeOption[] = [
-  { id: "mocha", label: "Mocha", description: "Warm cream & brown", colors: ["#F7F5F2", "#B8845A", "#A67548", "#F0C06E", "#1A1510"] },
-  { id: "liftoff", label: "Lift Off", description: "Cool blues & indigo", colors: ["#F5F7FB", "#466DD8", "#2295ff", "#8AA8F5", "#0D1117"] },
-  { id: "cashmoney", label: "Cash Money", description: "Teal, green & orange", colors: ["#F5F8FA", "#658B24", "#0C3D54", "#E87102", "#0A1820"] },
+  { id: "mocha", label: "Mocha", description: "Warm cream & brown", colors: ["#F7F5F2", "#916036", "#A67548", "#F0C06E", "#1A1510"] },
+  { id: "liftoff", label: "Lift Off", description: "Cool blues & indigo", colors: ["#F5F7FB", "#4066D1", "#2295ff", "#8AA8F5", "#0D1117"] },
+  { id: "cashmoney", label: "Cash Money", description: "Teal, green & orange", colors: ["#F5F8FA", "#547905", "#0C3D54", "#DE6D09", "#0A1820"] },
   { id: "sendit", label: "Send It", description: "Bold blue & blaze orange", colors: ["#F9FAFC", "#0B328E", "#1B2E43", "#E55B10", "#0E1A2A"] },
   { id: "mostmac", label: "Most Mac", description: "Night swim, coral glow", colors: ["#0B141D", "#1F7A78", "#7AD6D2", "#FF8F73", "#EFF5F6"] },
-  { id: "fineprint", label: "Fine Print", description: "Ink on paper, no color", colors: ["#F6F5F1", "#DEDCD6", "#6B6A66", "#111111", "#171717"] },
+  { id: "fineprint", label: "Fine Print", description: "Ink on paper, no color", colors: ["#F6F5F1", "#DEDCD6", "#5F5E5A", "#111111", "#171717"] },
 ];
 
 const BUILT_IN_PAGE_BG: Record<string, { light: string; dark: string }> = {

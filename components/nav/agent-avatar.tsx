@@ -172,7 +172,7 @@ export function AgentAvatar({ agent, harness, size = 28, fallbackIcon, state = n
         <span
           aria-hidden
           className="absolute flex items-center justify-center rounded-full font-bold leading-none"
-          style={{ top: -5, right: -5, width: 12, height: 12, fontSize: 9, color: "#1A1208", background: "var(--fg-state-attention)", boxShadow: "0 0 0 2px var(--fg-panel)" }}
+          style={{ top: -5, right: -5, width: 12, height: 12, fontSize: 9, color: "var(--fg-state-attention-text)", background: "var(--fg-state-attention)", boxShadow: "0 0 0 2px var(--fg-panel)" }}
         >
           !
         </span>

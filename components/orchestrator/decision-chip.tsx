@@ -29,7 +29,7 @@ export function DecisionInlineChip({ spec }: { spec: ParsedDecisionBlock }) {
         <span
           className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
           style={high
-            ? { background: "var(--fg-state-attention)", color: "#FFFFFF" }
+            ? { background: "var(--fg-state-attention)", color: "var(--fg-state-attention-text)" }
             : { background: "var(--fg-accent-badge-bg)", color: "var(--fg-accent-badge-text)" }}
         >
           {spec.kind === "action" ? "To do" : "Decision"}
