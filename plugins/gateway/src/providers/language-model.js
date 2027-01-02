@@ -88,6 +88,37 @@ async function openAICompatibleFetch(input, init) {
   return await fetch(new Request(normalizedUrl, input), init);
 }
 
+/**
+ * Moves a cache breakpoint set on a message with plain text onto that text.
+ * The AI SDK writes a message's provider options on the message itself, while
+ * OpenAI-compatible routers read a breakpoint only on a text part.
+ */
+export function moveCacheBreakpointsToText(body) {
+  if (!Array.isArray(body?.messages)) return body;
+  let moved = false;
+  const messages = body.messages.map((message) => {
+    const mark = message?.cache_control;
+    if (!mark || typeof message.content !== "string" || !message.content) return message;
+    const { cache_control: _mark, cacheControl: _alias, ...rest } = message;
+    moved = true;
+    return { ...rest, content: [{ type: "text", text: message.content, cache_control: mark }] };
+  });
+  return moved ? { ...body, messages } : body;
+}
+
+async function breakpointFetch(input, init) {
+  if (typeof init?.body !== "string") return openAICompatibleFetch(input, init);
+  let body = init.body;
+  try {
+    const parsed = JSON.parse(body);
+    const next = moveCacheBreakpointsToText(parsed);
+    if (next !== parsed) body = JSON.stringify(next);
+  } catch {
+    // not JSON: sent as it is
+  }
+  return openAICompatibleFetch(input, { ...init, body });
+}
+
 export function getLanguageModel(modelId) {
   const model = getModelDefinition(modelId);
 
@@ -153,10 +184,10 @@ export function getLanguageModel(modelId) {
     );
   }
 
-  return getOpenAICompatibleModel(model.id);
+  return getOpenAICompatibleModel(model.id, { breakpoints: model.promptCache === "breakpoints" });
 }
 
-function getOpenAICompatibleModel(modelId) {
+function getOpenAICompatibleModel(modelId, { breakpoints = false } = {}) {
   if (!process.env.OPENAI_COMPATIBLE_BASE_URL) {
     throw new Error("Missing OPENAI_COMPATIBLE_BASE_URL");
   }
@@ -169,6 +200,6 @@ function getOpenAICompatibleModel(modelId) {
     name: "openaiCompatible",
     baseURL: process.env.OPENAI_COMPATIBLE_BASE_URL,
     apiKey: process.env.OPENAI_COMPATIBLE_API_KEY,
-    fetch: openAICompatibleFetch,
+    fetch: breakpoints ? breakpointFetch : openAICompatibleFetch,
   })(modelId);
 }

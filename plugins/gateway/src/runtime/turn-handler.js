@@ -670,6 +670,13 @@ function supportsAnthropicCache(modelDefinition) {
     );
 }
 
+// Opt-in per model (`promptCache: "breakpoints"` in the catalog): some models behind an
+// OpenAI-compatible router cache only up to a marked point. Without a mark on the stable
+// system prompt, the dynamic one that follows it makes every turn a full cache write.
+function wantsStableBreakpoint(modelDefinition) {
+  return modelDefinition.provider === "openai-compatible" && modelDefinition.promptCache === "breakpoints";
+}
+
 function cacheProviderKey(modelDefinition) {
   if (modelDefinition.provider === "anthropic" || modelDefinition.provider === "anthropic-compatible") return "anthropic";
   if (modelDefinition.provider === "openai-compatible") return "openaiCompatible";
@@ -683,7 +690,7 @@ export function buildMessagesForModel({ systemParts, history, text, context, mod
     {
       role: "system",
       content: systemParts.stable,
-      ...(useAnthropicCache
+      ...(useAnthropicCache || wantsStableBreakpoint(modelDefinition)
         ? {
             providerOptions: {
               [providerKey]: {
