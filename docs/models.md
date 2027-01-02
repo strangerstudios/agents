@@ -87,7 +87,7 @@ Edit `config/models.json` to add, remove, reorder, or relabel models. This file 
     "provider": "anthropic",
     "contextWindow": 200000,
     "inputBudgetTokens": 120000,
-    "compactionModel": "google/gemini-3.1-flash-lite-preview",
+    "compactionModel": "google/gemini-3.5-flash-lite",
     "supportsTools": true,
     "note": "Direct Anthropic — prompt caching"
   },
@@ -158,7 +158,7 @@ OpenRouter uses a `provider/model` format:
 | GPT-5.4 | `openai/gpt-5.4` |
 | GPT-5.4 Mini | `openai/gpt-5.4-mini` |
 | GLM-5.1 | `z-ai/glm-5.1` |
-| Gemini 3.1 Flash-Lite | `google/gemini-3.1-flash-lite-preview` |
+| Gemini 3.5 Flash-Lite | `google/gemini-3.5-flash-lite` |
 | Gemini 3.1 Pro | `google/gemini-3.1-pro-preview` |
 
 ## Auto Model Routing
@@ -167,7 +167,7 @@ When the user selects **Auto**, Stranger Agents first runs a cheap classifier pa
 
 | Step | Model | Purpose |
 |------|-------|---------|
-| Classifier | **Gemini 3.1 Flash-Lite** | Reads the latest message plus recent chat context and chooses a tier |
+| Classifier | **Gemini 3.5 Flash-Lite** | Reads the latest message plus recent chat context and chooses a tier |
 | Base response | Configured `base` tier | Simple Q&A and lightweight chat |
 | Mid response | Configured `mid` tier | Writing, editing, normal tool use |
 | Top response | Configured `top` tier | Strategy, planning, debugging, architecture |

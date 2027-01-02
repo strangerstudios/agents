@@ -93,6 +93,11 @@ export function paneTranscript(paneId: string, query?: { limit?: number; before?
 export function snapshot(server?: ServerKey, opts?: { fresh?: boolean }): Promise<Record<string, unknown>>;
 export function stripAnsi(text?: string): string;
 export function mapKeys(keys: string[]): string[];
+export type HerdrIntegrationIssue = { kind: string; integration: string; status: "not installed" | "outdated" };
+export function parseHerdrIntegrationStatus(stdout: string, enabledKinds?: string[]): HerdrIntegrationIssue[];
+export function checkHerdrIntegrations(server?: ServerKey): Promise<HerdrIntegrationIssue[]>;
+export function claudeResumeId(argv?: string[]): string | null;
+export function readClaudePidSession(pid: number | string | null | undefined, claudeProjectsDir: string | null | undefined): Promise<string | null>;
 export function herdrHealth(server?: ServerKey): Promise<unknown>;
 export function firstUserPrompt(file: { source: string | null; path: string | null }, server?: ServerKey): Promise<string | null>;
 export function shellCommandSummary(argv?: string[]): string;

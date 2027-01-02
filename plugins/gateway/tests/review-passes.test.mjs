@@ -31,7 +31,7 @@ test("resolveReviewPasses loads prompt files relative to config dir and merges A
             id: "creative_exchange",
             label: "Creative Exchange",
             mode: "on",
-            model: "google/gemini-3.1-flash-lite-preview",
+            model: "google/gemini-3.5-flash-lite",
             prompt_files: ["prompts/editorial.md"],
             min_draft_chars: 180,
             skip_when_tools_only: ["brain_add"],

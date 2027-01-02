@@ -12,7 +12,7 @@ test("recognizes Decisions model ids", () => {
   assert.equal(isDecisionsModel("perplexity/pplx-decider-flash-v1.2-20261016"), true);
   assert.equal(isDecisionsModel("openai/gpt-6-luna-decisions"), true);
   assert.equal(isDecisionsModel("microsoft/microsoft-decision-1"), true);
-  assert.equal(isDecisionsModel("google/gemini-3.1-flash-lite-preview"), false);
+  assert.equal(isDecisionsModel("google/gemini-3.5-flash-lite"), false);
   assert.equal(isDecisionsModel("openai/gpt-6-luna"), false);
   assert.equal(isDecisionsModel(null), false);
 });

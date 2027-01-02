@@ -227,3 +227,15 @@ test("regex router: plain chat and empty input stay on the base tier", () => {
     });
   }
 });
+
+test("default classifier and models.example.json use non-retired Flash-Lite with tools enabled", () => {
+  assert.equal(models.AUTO_CLASSIFIER_MODEL_ID, "google/gemini-3.5-flash-lite");
+  const exampleUrl = new URL("../config/models.example.json", import.meta.url);
+  const example = JSON.parse(
+    execFileSync(process.execPath, ["-e", `import { readFileSync } from "node:fs"; process.stdout.write(readFileSync(new URL(${JSON.stringify(exampleUrl.href)}), "utf8"));`], { encoding: "utf8" }),
+  ) as Array<{ id: string; tier?: string; supportsTools?: boolean }>;
+  assert.ok(!example.some((m) => m.id === "google/gemini-3.1-flash-lite-preview"), "retired preview slug removed");
+  const base = example.find((m) => m.tier === "base");
+  assert.ok(base, "example config defines a base tier");
+  assert.equal(base.supportsTools, true, "base tier supports tools");
+});
