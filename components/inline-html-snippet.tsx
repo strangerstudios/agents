@@ -7,6 +7,7 @@ import {
   INLINE_HTML_MAX_BYTES,
   buildSandboxedInlineHtmlDoc,
   clampInlineHtmlHeight,
+  isWithinInlineHtmlSizeCap,
   sanitizeInlineHtmlSnippet,
 } from "@/lib/inline-html-snippet";
 import type { ResolvedWorkspaceHtmlSnippetRef } from "@/lib/workspace-file-links";
@@ -265,8 +266,7 @@ export function InlineHtmlSnippetFile({
         if (typeof data.content !== "string") {
           throw new Error(`Invalid response reading ${file.filename}`);
         }
-        const byteLength = new TextEncoder().encode(data.content).length;
-        if (data.truncated || byteLength > INLINE_HTML_MAX_BYTES) {
+        if (data.truncated || !isWithinInlineHtmlSizeCap(data.content)) {
           throw new Error(
             `${file.filename} exceeds the ${Math.round(INLINE_HTML_MAX_BYTES / 1024)} KB inline preview limit.`,
           );

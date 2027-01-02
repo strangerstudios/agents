@@ -105,6 +105,14 @@ export function isInlineHtmlFenceLanguage(language: string | null | undefined): 
   return INLINE_HTML_FENCE_LANGUAGES.has(language.trim().toLowerCase());
 }
 
+/** True when `rawHtml`'s UTF-8 byte length fits within `maxBytes` (default 128 KB). */
+export function isWithinInlineHtmlSizeCap(
+  rawHtml: string,
+  maxBytes = INLINE_HTML_MAX_BYTES,
+): boolean {
+  return new TextEncoder().encode(rawHtml).length <= maxBytes;
+}
+
 /** Clamp an inline HTML preview height into [120, 900] px. */
 export function clampInlineHtmlHeight(height: number | null | undefined): number {
   if (typeof height !== "number" || !Number.isFinite(height)) return INLINE_HTML_DEFAULT_HEIGHT;
@@ -284,17 +292,19 @@ function sanitizeCssUrls(css: string): string {
 
 /**
  * Sanitize `<style>` block or inline `style="..."` CSS: removes comments, decodes
- * escapes, strips `@import`, `expression(...)`, `-moz-binding`, `behavior:`, and
- * external / non-raster `url(...)` fetches.
+ * escapes, strips `@import`, `expression(...)`, `-moz-binding`, `behavior:`,
+ * external / non-raster `url(...)` fetches, any embedded HTML/XML tags (such as
+ * `<style>` inside `<svg>`/`<math>` foreign content), and escapes every remaining
+ * `<` as `\3c ` as the final step so neither tags nor `</style>` can survive or recompose.
  */
 export function sanitizeInlineCss(rawCss: string): string {
   if (!rawCss) return "";
   // Strip comments (including unclosed trailing comment) before escape decoding.
   let css = rawCss.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, " ");
   css = decodeCssEscapes(css);
-  // Prevent any `</style` breakout inside style blocks.
-  css = css.replace(/<\s*\/\s*style/gi, " ");
-  // Strip @import rules (quoted, url(), or bare) and external @namespace rules.
+  // Strip CDATA wrappers before other checks.
+  css = css.replace(/<!\[CDATA\[[\s\S]*?(?:\]\]>|$)/gi, " ");
+  // Strip @import rules (quoted, url(), or bare) and @charset rules.
   css = css.replace(/@import\b[^;{}]*(?:;|\r?\n|$)/gi, " ");
   css = css.replace(/@charset\b[^;{}]*(?:;|\r?\n|$)/gi, " ");
   // Strip legacy script-capable CSS properties.
@@ -307,6 +317,11 @@ export function sanitizeInlineCss(rawCss: string): string {
   css = sanitizeCssUrls(css);
   // Neutralize image-set(...) referencing remote URLs if any bare strings remain.
   css = css.replace(/\bimage-set\s*\([^)]*(?:https?:|\/\/|javascript:|vbscript:|data:text\/html|data:image\/svg)[^)]*\)/gi, "none");
+  // After all removals (preventing recomposed `</style` or foreign-content tags inside <svg>/<math>),
+  // strip embedded HTML/XML tags and `</style` fragments, then escape any remaining `<`.
+  css = css.replace(/<\s*\/\s*style\b[^>]*>?/gi, " ");
+  css = css.replace(/<\/?[A-Za-z!?](?:"[^"]*"|'[^']*'|[^>"'])*(?:>|$)/g, " ");
+  css = css.replace(/</g, "\\3c ");
   return css.trim();
 }
 

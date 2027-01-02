@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ResolvedWorkspaceImageRef } from "@/lib/workspace-file-links";
 
@@ -24,6 +24,8 @@ export function InlineChatImage({
 }: InlineChatImageProps) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const failed = failedSrc === src;
   const caption = alt?.trim() || "";
@@ -31,11 +33,29 @@ export function InlineChatImage({
 
   useEffect(() => {
     if (!lightboxOpen) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeButtonRef.current?.focus();
+
     function onKeyDown(ev: KeyboardEvent) {
-      if (ev.key === "Escape") setLightboxOpen(false);
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setLightboxOpen(false);
+      }
     }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.body.style.overflow = prevOverflow;
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
   }, [lightboxOpen]);
 
   if (failed) {
@@ -114,6 +134,7 @@ export function InlineChatImage({
             className="block max-h-[460px] w-auto max-w-full rounded-lg object-contain"
             loading="lazy"
             onError={() => setFailedSrc(src)}
+            referrerPolicy="no-referrer"
             src={src}
           />
         </button>
@@ -197,6 +218,7 @@ export function InlineChatImage({
               <img
                 alt={label}
                 className="max-h-[82vh] max-w-[92vw] rounded-lg object-contain shadow-2xl"
+                referrerPolicy="no-referrer"
                 src={src}
               />
 
@@ -245,8 +267,9 @@ export function InlineChatImage({
 
                 <button
                   aria-label="Close image preview"
-                  className="rounded border px-2 py-1 text-[11px] font-medium transition hover:opacity-80"
+                  className="rounded border px-2 py-1 text-[11px] font-medium transition hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)]"
                   onClick={() => setLightboxOpen(false)}
+                  ref={closeButtonRef}
                   style={{
                     borderColor: "var(--fg-elevated-border)",
                     color: "var(--fg-text-secondary)",

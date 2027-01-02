@@ -17,7 +17,11 @@ import {
   workspaceMarkdownUrlTransform,
   type ResolvedWorkspaceFileLink,
 } from "@/lib/workspace-file-links";
-import { isInlineHtmlFenceLanguage, parseInlineHtmlMeta } from "@/lib/inline-html-snippet";
+import {
+  isInlineHtmlFenceLanguage,
+  isWithinInlineHtmlSizeCap,
+  parseInlineHtmlMeta,
+} from "@/lib/inline-html-snippet";
 import { InlineChatImage } from "./inline-chat-image";
 import { InlineHtmlSnippet, InlineHtmlSnippetFile } from "./inline-html-snippet";
 import { DecisionInlineChip, DecisionResolveInlineChip } from "./orchestrator/decision-chip";
@@ -244,7 +248,44 @@ function MarkdownImage({
   alt?: string;
 }) {
   const wsFileLinks = useContext(WorkspaceFileLinksContext);
+  const insideLink = useContext(InsideLinkContext);
   const rawSrc = typeof src === "string" ? src.trim() : "";
+
+  if (insideLink) {
+    const imageRef = wsFileLinks && rawSrc ? resolveWorkspaceImageRef(rawSrc, wsFileLinks) : null;
+    const resolvedSrc = imageRef
+      ? imageRef.rawUrl
+      : rawSrc && /^https?:\/\//i.test(rawSrc)
+        ? rawSrc
+        : null;
+    if (resolvedSrc) {
+      return (
+        /* eslint-disable-next-line @next/next/no-img-element */
+        <img
+          alt={alt?.trim() || imageRef?.filename || "Image"}
+          className="my-1 inline-block max-h-[320px] w-auto max-w-full rounded-lg border object-contain align-middle"
+          data-inline-linked-image={imageRef ? "workspace" : "external"}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          src={resolvedSrc}
+          style={{ borderColor: "var(--fg-elevated-border)" }}
+        />
+      );
+    }
+    return (
+      <span
+        className="my-1 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs"
+        data-inline-image-blocked="1"
+        style={{
+          borderColor: "var(--fg-elevated-border)",
+          background: "var(--fg-tool-bg)",
+          color: "var(--fg-text-muted)",
+        }}
+      >
+        <span>Image unavailable{alt?.trim() ? `: ${alt.trim()}` : ""}</span>
+      </span>
+    );
+  }
 
   if (wsFileLinks && rawSrc) {
     const htmlRef = resolveWorkspaceHtmlSnippetRef(rawSrc, wsFileLinks);
@@ -356,7 +397,7 @@ function MarkdownCode({
 
   const language = className?.replace("language-", "") || "";
   const codeText = extractText(children).replace(/\n$/, "");
-  if (isInlineHtmlFenceLanguage(language)) {
+  if (isInlineHtmlFenceLanguage(language) && isWithinInlineHtmlSizeCap(codeText)) {
     const meta = parseInlineHtmlMeta(getFenceMeta(node));
     return (
       <InlineHtmlSnippet

@@ -21,9 +21,11 @@ const {
 
 const {
   INLINE_HTML_CSP,
+  INLINE_HTML_MAX_BYTES,
   INLINE_HTML_MIN_HEIGHT,
   INLINE_HTML_MAX_HEIGHT,
   isInlineHtmlFenceLanguage,
+  isWithinInlineHtmlSizeCap,
   parseInlineHtmlMeta,
   sanitizeInlineCss,
   sanitizeInlineHtmlSnippet,
@@ -349,6 +351,43 @@ describe("sanitizeInlineHtmlSnippet & sanitizeInlineCss (zero-JS security matrix
     assert.match(breakout, /<p>ok<\/p>/);
   });
 
+  it("blocks <style> foreign-content markup smuggling inside <svg>/<math> and recomposed </style> breakouts (M1/m1)", () => {
+    const svgImgPayload = '<svg><style><img src="https://evil.example/x" onerror="alert(1)"></style></svg>';
+    const svgImgDoc = buildSandboxedInlineHtmlDoc(sanitizeInlineHtmlSnippet(svgImgPayload), { dark: true });
+    assert.doesNotMatch(svgImgDoc, /<img/i);
+    assert.doesNotMatch(svgImgDoc, /onerror/i);
+    assert.doesNotMatch(svgImgDoc, /evil\.example/i);
+
+    const mathMetaPayload = '<math><style><meta http-equiv="refresh" content="0;url=https://evil.example/"></style></math>';
+    const mathMetaClean = sanitizeInlineHtmlSnippet(mathMetaPayload);
+    const mathMetaDoc = buildSandboxedInlineHtmlDoc(mathMetaClean, { dark: true });
+    const mathBody = mathMetaDoc.slice(mathMetaDoc.indexOf("<body>"));
+    assert.doesNotMatch(mathMetaClean, /<meta|http-equiv|evil\.example/i);
+    assert.doesNotMatch(mathBody, /<meta|http-equiv|evil\.example/i);
+
+    const svgLinkPayload = '<svg><style><a href="https://evil.example/login" style="position:fixed;inset:0">Sign in</a></style></svg>';
+    const svgLinkDoc = buildSandboxedInlineHtmlDoc(sanitizeInlineHtmlSnippet(svgLinkPayload), { dark: false });
+    assert.doesNotMatch(svgLinkDoc, /<a\s/i);
+    assert.doesNotMatch(svgLinkDoc, /evil\.example/i);
+
+    // Recomposed `</style>` after `-moz-binding` stripping (m1)
+    const recomposed = sanitizeInlineCss("</-moz-binding:a;style><b>");
+    assert.doesNotMatch(recomposed, /</);
+    assert.doesNotMatch(recomposed, /<\/style/i);
+
+    // Stray `<` in CSS is escaped to `\3c ` as final step and remains idempotent
+    const escapedLt = sanitizeInlineCss("a { content: '<'; }");
+    assert.doesNotMatch(escapedLt, /</);
+    assert.match(escapedLt, /\\3c /);
+    assert.equal(sanitizeInlineCss(escapedLt), escapedLt);
+
+    // Legitimate CSS rules inside <svg><style> continue working cleanly
+    const legitSvgStyle = "<svg><style>.node { fill: #fff; } .g > path { stroke: #f0c06e; }</style><g class='g'><path class='node' d='M0 0' /></g></svg>";
+    const legitOut = sanitizeInlineHtmlSnippet(legitSvgStyle);
+    assert.match(legitOut, /<style>\.node \{ fill: #fff; \} \.g > path \{ stroke: #f0c06e; \}<\/style>/);
+    assert.equal(sanitizeInlineHtmlSnippet(legitOut), legitOut);
+  });
+
   it("preserves clean HTML layout, tables, vector SVG diagrams, unwraps full HTML documents, and is idempotent", () => {
     const doc = `<!DOCTYPE html>
 <html lang="en">
@@ -424,11 +463,45 @@ describe("buildSandboxedInlineHtmlDoc, fence parsing, and iframe sandbox contrac
     assert.deepEqual(parseInlineHtmlMeta(""), {});
   });
 
+  it("enforces 128 KB UTF-8 size cap helper and fenced fallback contract (m2)", () => {
+    assert.equal(isWithinInlineHtmlSizeCap("a".repeat(INLINE_HTML_MAX_BYTES)), true);
+    assert.equal(isWithinInlineHtmlSizeCap("a".repeat(INLINE_HTML_MAX_BYTES + 1)), false);
+    // Multi-byte UTF-8: 32,768 4-byte emoji = 131,072 bytes (exact cap); +1 emoji exceeds cap despite < 128K JS chars
+    const exactEmoji = "🔥".repeat(INLINE_HTML_MAX_BYTES / 4);
+    assert.equal(isWithinInlineHtmlSizeCap(exactEmoji), true);
+    assert.equal(isWithinInlineHtmlSizeCap(exactEmoji + "🔥"), false);
+
+    const mdSrc = readFileSync(new URL("../components/markdown-content.tsx", import.meta.url), "utf-8");
+    assert.match(mdSrc, /isInlineHtmlFenceLanguage\(language\)\s*&&\s*isWithinInlineHtmlSizeCap\(codeText\)/);
+  });
+
   it("enforces empty sandbox=\"\" and referrerPolicy=\"no-referrer\" in components/inline-html-snippet.tsx", () => {
     const src = readFileSync(new URL("../components/inline-html-snippet.tsx", import.meta.url), "utf-8");
     assert.match(src, /sandbox=""/);
     assert.match(src, /referrerPolicy="no-referrer"/);
     assert.doesNotMatch(src, /allow-scripts|allow-same-origin|allow-forms|allow-popups/);
+  });
+
+  it("enforces lightbox focus management, Esc stopPropagation, body scroll lock, linked-image plain <img>, and referrerPolicy on all images (m3/m4/m6)", () => {
+    const imgSrc = readFileSync(new URL("../components/inline-chat-image.tsx", import.meta.url), "utf-8");
+    // m3: focus close button on open, restore previous activeElement, Esc stopPropagation, body scroll lock
+    assert.match(imgSrc, /closeButtonRef\.current\?\.focus\(\)/);
+    assert.match(imgSrc, /document\.activeElement/);
+    assert.match(imgSrc, /ev\.stopPropagation\(\)/);
+    assert.match(imgSrc, /document\.body\.style\.overflow\s*=\s*"hidden"/);
+    assert.match(imgSrc, /document\.body\.style\.overflow\s*=\s*prevOverflow/);
+
+    // m6: every <img tag in inline-chat-image.tsx sets referrerPolicy="no-referrer"
+    const imgTags = imgSrc.match(/<img[\s\S]*?\/>/g) || [];
+    assert.ok(imgTags.length >= 2, "expected inline and lightbox <img> tags");
+    for (const tag of imgTags) {
+      assert.match(tag, /referrerPolicy="no-referrer"/, `missing referrerPolicy on img tag: ${tag}`);
+    }
+
+    // m4 + m6: MarkdownImage checks InsideLinkContext and renders plain <img referrerPolicy="no-referrer" ... />
+    const mdSrc = readFileSync(new URL("../components/markdown-content.tsx", import.meta.url), "utf-8");
+    assert.match(mdSrc, /function MarkdownImage[\s\S]*?useContext\(InsideLinkContext\)/);
+    assert.match(mdSrc, /if \(insideLink\)[\s\S]*?referrerPolicy="no-referrer"/);
   });
 });
 
