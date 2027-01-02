@@ -1473,11 +1473,16 @@ export function buildTools({ context, profile, deployment, acl, onToolEvent, tur
         const hookLc = hook ? hook.toLowerCase() : null;
         const results = [];
         const failed = [];
-        const failedUsers = [];
         for (const user of accounts) {
           const r = await ghFetch(`/users/${encodeURIComponent(user)}/gists?per_page=100`);
-          if (!r.ok) { failed.push({ user, error: r.error }); failedUsers.push(user); continue; }
-          for (const g of (r.data || [])) {
+          // A 200 with an unreadable body isn't "no gists": count it as a failure.
+          if (!r.ok || !Array.isArray(r.data)) {
+            // An HTML error page would put raw markup in the agent's context; use the status.
+            const error = !r.ok ? (r.status && /</.test(r.error || "") ? `HTTP ${r.status}` : r.error) : "Invalid GitHub response";
+            failed.push({ user, error });
+            continue;
+          }
+          for (const g of r.data) {
             const desc = String(g.description || "").toLowerCase();
             const fileNames = Object.keys(g.files || {});
             const fileBlob = fileNames.join(" ").toLowerCase();
@@ -1497,7 +1502,8 @@ export function buildTools({ context, profile, deployment, acl, onToolEvent, tur
         if (failed.length === accounts.length) {
           return `Gist search failed for every account, so gists were NOT searched.${gap}`;
         }
-        const searched = accounts.filter((u) => !failedUsers.includes(u));
+        const failedSet = new Set(failed.map((f) => f.user));
+        const searched = accounts.filter((u) => !failedSet.has(u));
         if (results.length === 0) {
           return `No gist descriptions or file names matched "${query}"${hook ? ` (hook: ${hook})` : ""} in the newest 100 public gists of: ${searched.join(", ")}.${gap} Older gists, secret gists and gist code were not searched.`;
         }
