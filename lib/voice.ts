@@ -51,8 +51,8 @@ export function stripMarkdownForSpeech(raw: string): string {
   text = text.replace(/```[\s\S]*$/g, " ");
   text = text.replace(/~~~[\s\S]*$/g, " ");
 
-  // Remove markdown images ![alt](url).
-  text = text.replace(/!\[[^\]]*\]\([^)]*\)/g, " ");
+  // Remove markdown images ![alt](url), including paths with balanced parentheses.
+  text = text.replace(/!\[[^\]]*\]\((?:[^()]|\([^)]*\))*\)/g, " ");
 
   // Replace markdown links [label](url) with their readable label.
   text = text.replace(/\[([^\]]+)\]\((?:[^()\s]+|\([^)]*\))*\)/g, "$1");
