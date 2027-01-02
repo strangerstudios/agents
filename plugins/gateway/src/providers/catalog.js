@@ -1,4 +1,4 @@
-export const AUTO_CLASSIFIER_MODEL_ID = "google/gemini-3.1-flash-lite-preview";
+export const AUTO_CLASSIFIER_MODEL_ID = "google/gemini-3.5-flash-lite";
 
 // supportsImages verified against OpenRouter input_modalities 2026-06-09
 // (z-ai/glm-5.1 is text-only; the rest accept image inputs).
@@ -240,6 +240,14 @@ export const DEFAULT_MODELS = [
     supportsImages: true,
     contextWindow: 1048576,
     // Contributor tier: same model, train-on-data, $0.10/$0.20 per 1M.
+    tier: "base",
+  },
+  {
+    id: "google/gemini-3.5-flash-lite",
+    provider: "openai-compatible",
+    supportsTools: true,
+    supportsImages: true,
+    contextWindow: 1048576,
     tier: "base",
   },
   {

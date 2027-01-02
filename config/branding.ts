@@ -49,7 +49,7 @@ export const BUILT_IN_COLOR_SCHEMES: readonly ColorSchemeOption[] = [
   { id: "cashmoney", label: "Cash Money", description: "Teal, green & orange", colors: ["#F5F8FA", "#547905", "#0C3D54", "#DE6D09", "#0A1820"] },
   { id: "sendit", label: "Send It", description: "Bold blue & blaze orange", colors: ["#F9FAFC", "#0B328E", "#1B2E43", "#E55B10", "#0E1A2A"] },
   { id: "mostmac", label: "Most Mac", description: "Night swim, coral glow", colors: ["#0B141D", "#1F7A78", "#7AD6D2", "#FF8F73", "#EFF5F6"] },
-  { id: "fineprint", label: "Fine Print", description: "Ink on paper, no color", colors: ["#F6F5F1", "#DEDCD6", "#5D5C59", "#111111", "#171717"] },
+  { id: "fineprint", label: "Fine Print", description: "Ink on paper, no color", colors: ["#F6F5F1", "#DEDCD6", "#5F5E5A", "#111111", "#171717"] },
 ];
 
 const BUILT_IN_PAGE_BG: Record<string, { light: string; dark: string }> = {

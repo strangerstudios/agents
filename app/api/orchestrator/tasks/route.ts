@@ -19,7 +19,10 @@ export async function GET(request: Request) {
   return Response.json({ items: listTaskTree(threadId, { status }) });
 }
 
-/** Create a task: { threadId, title, model, effort, parentId?, seat?, status?, ownerAgent?, workerThreadId?, pinned?, budgetCapUsd?, note? }. */
+/**
+ * Create a task: { threadId, title, model, effort, parentId?, seat?, status?, ownerAgent?, workerThreadId?, pinned?, budgetCapUsd?, note?, project? }.
+ * `suggested: true` makes it a board "Suggested next" item: queued, and model/effort may wait for the worker that takes it.
+ */
 export async function POST(request: Request) {
   const off = orchestratorOffResponse();
   if (off) return off;
@@ -48,6 +51,8 @@ export async function POST(request: Request) {
     pinned: body.pinned === true,
     budgetCapUsd: typeof body.budgetCapUsd === "number" ? body.budgetCapUsd : null,
     note: str("note") || null,
+    project: str("project") || null,
+    suggested: body.suggested === true,
   });
   if (!result.ok) return Response.json({ error: result.message, code: result.code }, { status: result.status });
   return Response.json({ task: result.task }, { status: 201 });

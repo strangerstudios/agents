@@ -11,6 +11,32 @@ const ABBREVIATIONS = new Set([
 
 export const DEFAULT_MAX_SPEECH_CHUNK_CHARS = 480;
 
+const MULTI_ROW_TABLE_RE =
+  /(?:^|\n)([ \t]*\|?[^\n|]*\|[^\n]*\n[ \t]*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?[ \t]*(?:\n[ \t]*\|?[^\n|]*\|[^\n]*){2,})(?=\n|$)/g;
+
+const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const COMMIT_SHA_RE = /\b(?=[0-9a-f]{7,40}\b)(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/gi;
+const ABSOLUTE_PATH_RE =
+  /(^|[\s([{"'])(\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+(?::\d+(?:-\d+)?)?(?:#L\d+(?:-L?\d+)?)?)/g;
+const RELATIVE_DEEP_FILE_PATH_RE =
+  /\b(?:[A-Za-z0-9._-]+\/){2,}[A-Za-z0-9._-]+(?:\.[A-Za-z][A-Za-z0-9]{0,7}(?::\d+(?:-\d+)?)?(?:#L\d+(?:-L?\d+)?)?|:\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)/g;
+const PATH_LINE_RANGE_RE =
+  /(\b[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)/g;
+const DECORATIVE_EMOJI_RE = /[\p{Extended_Pictographic}\uFE0E\uFE0F\u200D]/gu;
+
+function ensureSentenceEnding(line: string): string {
+  const trimmed = line.trim();
+  if (!trimmed) return "";
+  return /[.!?:;,]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
+function replaceFencedBlockForSpeech(match: string): string {
+  const lines = match.split(/\r?\n/);
+  const bodyLines = lines.slice(1, lines.length > 1 && /^\s*(?:```|~~~)\s*$/.test(lines[lines.length - 1]) ? -1 : undefined);
+  const nonEmptyCount = bodyLines.filter((l) => l.trim().length > 0).length;
+  return nonEmptyCount >= 3 ? " Code shown on screen. " : " ";
+}
+
 /**
  * Strip markdown formatting, fenced code blocks, images, HTML tags, and raw URLs
  * so synthesized speech sounds natural instead of reading punctuation or URLs.
@@ -19,33 +45,34 @@ export function stripMarkdownForSpeech(raw: string): string {
   if (!raw) return "";
   let text = raw;
 
-  // Remove complete fenced code blocks (``` or ~~~) and any unclosed trailing fence.
-  text = text.replace(/```[\s\S]*?(?:```|$)/g, " ");
-  text = text.replace(/~~~[\s\S]*?(?:~~~|$)/g, " ");
+  // Replace complete fenced code blocks (large >= 3 lines get a spoken bridge) and strip unclosed trailing fences.
+  text = text.replace(/```[\s\S]*?```/g, replaceFencedBlockForSpeech);
+  text = text.replace(/~~~[\s\S]*?~~~/g, replaceFencedBlockForSpeech);
+  text = text.replace(/```[\s\S]*$/g, " ");
+  text = text.replace(/~~~[\s\S]*$/g, " ");
 
-  // Remove markdown images ![alt](url).
-  text = text.replace(/!\[[^\]]*\]\([^)]*\)/g, " ");
+  // Remove markdown images ![alt](url), including paths with balanced parentheses.
+  text = text.replace(/!\[[^\]]*\]\((?:[^()]|\([^)]*\))*\)/g, " ");
 
   // Replace markdown links [label](url) with their readable label.
   text = text.replace(/\[([^\]]+)\]\((?:[^()\s]+|\([^)]*\))*\)/g, "$1");
 
-  // Drop bare http(s) and mailto URLs (including angle-bracketed links).
-  text = text.replace(/<?(?:https?:\/\/|mailto:)[^\s>)]+>?/gi, " ");
+  // Drop bare http(s), file, mailto, conversation, sidecar, and ws(s) URLs.
+  text = text.replace(/<?(?:https?:\/\/|file:\/\/|mailto:|conversation:\/\/|sidecar:\/\/|wss?:\/\/)[^\s>)]+>?/gi, " ");
 
-  // Remove inline HTML tags.
+  // Remove HTML comments (including optional `<!-- spoken: ... -->` markers) and inline HTML tags.
+  text = text.replace(/<!--[\s\S]*?-->/g, " ");
   text = text.replace(/<\/?[a-zA-Z][^>]*>/g, " ");
 
-  // Strip table separator rows (|---|---|) and convert remaining pipes into pauses.
+  // Replace multi-row markdown tables (>= 2 data rows) cleanly instead of comma-soup.
+  text = text.replace(MULTI_ROW_TABLE_RE, "\nTable shown on screen.\n");
+
+  // Strip remaining table separator rows (|---|---|) and convert leftover pipes into pauses.
   text = text.replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/gm, " ");
   text = text.replace(/\|/g, ", ");
 
   // Strip horizontal rules.
   text = text.replace(/^\s*(?:[-*_]\s*){3,}$/gm, " ");
-
-  // Strip heading hashes, blockquotes, and list bullets/numbers at line starts.
-  text = text.replace(/^\s{0,3}#{1,6}\s+/gm, "");
-  text = text.replace(/^\s{0,3}(?:>\s*)+/gm, "");
-  text = text.replace(/^\s{0,3}(?:[-*+]\s+|\d+\.\s+)/gm, "");
 
   // Unwrap inline code backticks while keeping short code identifiers readable.
   text = text.replace(/`([^`\n]+)`/g, "$1");
@@ -57,7 +84,57 @@ export function stripMarkdownForSpeech(raw: string): string {
   text = text.replace(/(^|[\s([{"'])\*([^*\n]+)\*(?=$|[\s.,!?;:)\]}"'])/g, "$1$2");
   text = text.replace(/(^|[\s([{"'])_([^_\n]+)_(?=$|[\s.,!?;:)\]}"'])/g, "$1$2");
 
-  // Normalize blank lines and excess whitespace.
+  // Strip decorative emoji before checking empty lines/pauses.
+  text = text.replace(DECORATIVE_EMOJI_RE, "");
+
+  // Add natural pauses after headings and list items, and humanize task checkboxes.
+  text = text
+    .split(/\r?\n/)
+    .map((line) => {
+      const strippedQuote = line.replace(/^\s{0,3}(?:>\s*)+/, "");
+      const headingMatch = strippedQuote.match(/^\s{0,3}#{1,6}\s+(.+)$/);
+      if (headingMatch) {
+        return ensureSentenceEnding(headingMatch[1]);
+      }
+      const taskChecked = strippedQuote.match(/^\s{0,3}(?:[-*+]|\d+\.)\s+\[[xX]\]\s*(.*)$/);
+      if (taskChecked) {
+        const body = taskChecked[1].trim();
+        return body ? ensureSentenceEnding(`Done: ${body}`) : "";
+      }
+      const taskUnchecked = strippedQuote.match(/^\s{0,3}(?:[-*+]|\d+\.)\s+\[\s\]\s*(.*)$/);
+      if (taskUnchecked) {
+        return ensureSentenceEnding(taskUnchecked[1]);
+      }
+      const listMatch = strippedQuote.match(/^\s{0,3}(?:[-*+]|\d+\.)\s+(.*)$/);
+      if (listMatch) {
+        return ensureSentenceEnding(listMatch[1]);
+      }
+      return strippedQuote
+        .replace(/\[[xX]\]\s*/g, "Done: ")
+        .replace(/\[\s\]\s*/g, "");
+    })
+    .join(" ");
+
+  // Humanize deep file paths (keep basename, drop line ranges) without mangling dates (12/25/2026), acronyms (TCP/IP/UDP), or ratios (3/4/5).
+  text = text.replace(ABSOLUTE_PATH_RE, (whole, prefix: string, pathToken: string) => {
+    const cleanPath = pathToken.replace(/(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$/, "");
+    const parts = cleanPath.split("/").filter(Boolean);
+    if (parts.length < 2 || parts.every((p) => /^\d+$/.test(p))) return whole;
+    return `${prefix}${parts[parts.length - 1]}`;
+  });
+  text = text.replace(RELATIVE_DEEP_FILE_PATH_RE, (full) => {
+    const cleanPath = full.replace(/(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$/, "");
+    const parts = cleanPath.split("/").filter(Boolean);
+    return parts[parts.length - 1] || "";
+  });
+  text = text.replace(PATH_LINE_RANGE_RE, "$1");
+  text = text.replace(UUID_RE, " ");
+  text = text.replace(COMMIT_SHA_RE, " ");
+
+  // Clean up empty wrappers and excess whitespace left behind after token stripping.
+  text = text.replace(/\(\s*\)/g, " ");
+  text = text.replace(/\[\s*\]/g, " ");
+  text = text.replace(/\s+([.,!?;:])/g, "$1");
   text = text.replace(/\r?\n+/g, " ");
   text = text.replace(/\s{2,}/g, " ");
   return text.trim();
@@ -83,6 +160,13 @@ function findSafeStreamingEnd(raw: string, flush: boolean): number {
     if (lastIdx < safeEnd) safeEnd = lastIdx;
   }
 
+  // Pause before an unclosed HTML comment (`<!-- ...`) so comments are never split mid-chunk.
+  const headForComment = raw.slice(0, safeEnd);
+  const openCommentIdx = headForComment.lastIndexOf("<!--");
+  if (openCommentIdx !== -1 && headForComment.indexOf("-->", openCommentIdx + 4) === -1) {
+    if (openCommentIdx < safeEnd) safeEnd = openCommentIdx;
+  }
+
   // Pause before an unclosed markdown link `[label](url...` so partial URLs aren't spoken.
   const head = raw.slice(0, safeEnd);
   const openLinkIdx = head.lastIndexOf("](");
@@ -105,6 +189,11 @@ function isNonSentencePeriod(text: string, dotIdx: number): boolean {
 
   // Decimal or version number (`3.14`, `v1.2`)
   if (/\d/.test(prev) && /\d/.test(next)) return true;
+
+  // Numbered markdown list ordinal (`1. First item`, `12. Next step`)
+  const lineStartIdx = text.lastIndexOf("\n", dotIdx - 1) + 1;
+  const linePrefix = text.slice(lineStartIdx, dotIdx);
+  if (/^\s*\d{1,3}$/.test(linePrefix)) return true;
 
   // Common abbreviation (`Dr.`, `e.g.`, `i.e.`, `vs.`)
   const before = text.slice(Math.max(0, dotIdx - 10), dotIdx);
@@ -163,17 +252,32 @@ export function extractSpeakableChunks(
   const chunks: string[] = [];
   let consumed = 0;
 
-  // Walk character-by-character outside fenced code blocks inside `pending`.
+  // Walk character-by-character outside fenced code blocks and HTML comments inside `pending`.
   let inFence = false;
+  let inHtmlComment = false;
   let i = 0;
   while (i < pending.length) {
-    if (pending.startsWith("```", i) || pending.startsWith("~~~", i)) {
+    if (!inHtmlComment && (pending.startsWith("```", i) || pending.startsWith("~~~", i))) {
       inFence = !inFence;
       i += 3;
       continue;
     }
     if (inFence) {
       i += 1;
+      continue;
+    }
+    if (!inHtmlComment && pending.startsWith("<!--", i)) {
+      inHtmlComment = true;
+      i += 4;
+      continue;
+    }
+    if (inHtmlComment) {
+      if (pending.startsWith("-->", i)) {
+        inHtmlComment = false;
+        i += 3;
+      } else {
+        i += 1;
+      }
       continue;
     }
 
@@ -233,6 +337,295 @@ export function extractSpeakableChunks(
   return { chunks, nextOffset: start + consumed };
 }
 
+/** Max stripped length (chars) spoken verbatim in Dictate summary/quiet modes with zero summarize latency. */
+export const VOICE_SHORT_REPLY_MAX_CHARS = 280;
+/** Max spoken summary length (chars) returned by `/api/voice/summarize` and `condenseSummary`. */
+export const VOICE_SUMMARY_MAX_CHARS = 260;
+export const VOICE_PULL_OFFER_FULL = "Full details are on screen — want me to read the whole thing?";
+export const VOICE_PULL_OFFER_RUNDOWN = "Want the rundown?";
+
+const CODE_SEGMENT_RE = /(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g;
+const SPOKEN_COMMENT_RE = /<!--\s*spoken\s*:\s*([\s\S]*?)-->/gi;
+const BLOCKER_SIGNAL_RE =
+  /\b(?:blocked|blocker|failed|failure|error|broken|cannot|can't|needs?\s+(?:your\s+)?(?:decision|approval|input|choice)|waiting\s+on)\b/i;
+const OUTCOME_OR_BLOCKER_RE =
+  /\b(?:blocked|blocker|failed|failure|error|broken|cannot|can't|needs?\s+(?:your\s+)?(?:decision|approval|input|choice)|waiting\s+on|ready\s+for\s+review|opened\s+pr|merged|shipped|deployed|fixed|passed|completed|done|all\s+tests?\s+pass)\b/i;
+const PREAMBLE_SENTENCE_RE =
+  /^(?:here(?:'s| is| are)|sure\b|okay\b|ok\b|alright\b|let me\b|i checked\b|i looked\b|below is\b|summary\s*:|update\s*:)/i;
+const SUMMARY_LEAD_LABEL_RE = /^(?:summary|tldr|tl;dr|spoken(?:\s+summary)?|heads[- ]up)\s*:\s*/i;
+
+/** Split clean prose into spoken sentences without cutting abbreviations or decimals. */
+function splitSpokenSentences(clean: string): string[] {
+  const text = clean.trim();
+  if (!text) return [];
+  const sentences: string[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch !== "." && ch !== "!" && ch !== "?") continue;
+    if (ch === "." && isNonSentencePeriod(text, i)) continue;
+    let end = i + 1;
+    while (end < text.length && /["')\]*]/.test(text[end])) end++;
+    if (end >= text.length || /\s/.test(text[end])) {
+      const slice = text.slice(start, end).trim();
+      if (slice) sentences.push(slice);
+      while (end < text.length && /\s/.test(text[end])) end++;
+      start = end;
+      i = end - 1;
+    }
+  }
+  if (start < text.length) {
+    const tail = text.slice(start).trim();
+    if (tail) sentences.push(tail);
+  }
+  return sentences;
+}
+
+/** Clamp plain spoken text cleanly to `maxSentences` (default 2) and `maxChars` (default 260). */
+export function clampSpokenSummary(
+  raw: string,
+  opts: { maxChars?: number; maxSentences?: number } = {},
+): string {
+  const maxChars = Math.max(40, Math.min(VOICE_SUMMARY_MAX_CHARS, opts.maxChars ?? VOICE_SUMMARY_MAX_CHARS));
+  const maxSentences = Math.max(1, Math.min(3, opts.maxSentences ?? 2));
+  const clean = stripMarkdownForSpeech(raw)
+    .replace(/^["'`\u201c\u201d]+|["'`\u201c\u201d]+$/g, "")
+    .replace(SUMMARY_LEAD_LABEL_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return "";
+
+  const sentences = splitSpokenSentences(clean);
+  if (sentences.length === 0) return "";
+
+  const picked: string[] = [];
+  let totalLen = 0;
+  for (const s of sentences) {
+    if (picked.length >= maxSentences) break;
+    const sep = picked.length > 0 ? 1 : 0;
+    if (picked.length > 0 && totalLen + sep + s.length > maxChars) break;
+    picked.push(s);
+    totalLen += sep + s.length;
+  }
+
+  const out = picked.join(" ").trim();
+  if (out.length <= maxChars) {
+    return /[.!?…]$/.test(out) ? out : `${out}.`;
+  }
+
+  const budget = maxChars - 1;
+  const slice = out.slice(0, budget);
+  const wordBreak = Math.max(
+    slice.lastIndexOf(". "),
+    slice.lastIndexOf("! "),
+    slice.lastIndexOf("? "),
+    slice.lastIndexOf("; "),
+    slice.lastIndexOf(", "),
+    slice.lastIndexOf(" "),
+  );
+  const clipped = (wordBreak >= Math.floor(budget * 0.45) ? slice.slice(0, wordBreak) : slice)
+    .replace(/[,;:\s]+$/, "")
+    .trimEnd();
+  return /[.!?]$/.test(clipped) ? clipped : `${clipped}…`;
+}
+
+/**
+ * Extract an optional explicit `<!-- spoken: ... -->` summary outside fenced/inline code blocks.
+ * Returns null when no explicit spoken comment is present or its cleaned text is empty.
+ */
+export function extractExplicitSpokenSummary(raw: string): string | null {
+  if (!raw || !raw.includes("<!--")) return null;
+  const parts = raw.split(CODE_SEGMENT_RE);
+  for (let i = 0; i < parts.length; i += 2) {
+    const chunk = parts[i];
+    SPOKEN_COMMENT_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = SPOKEN_COMMENT_RE.exec(chunk)) !== null) {
+      const cleaned = clampSpokenSummary(m[1], { maxChars: VOICE_SUMMARY_MAX_CHARS, maxSentences: 2 });
+      if (cleaned) return cleaned;
+    }
+  }
+  return null;
+}
+
+/**
+ * Strip `<!-- spoken: ... -->` HTML comments outside fenced/inline code blocks so raw markers
+ * never leak into rendered markdown display while leaving code examples untouched.
+ */
+export function stripSpokenCommentMarkers(raw: string): string {
+  if (!raw || !raw.includes("<!--")) return raw;
+  const parts = raw.split(CODE_SEGMENT_RE);
+  let changed = false;
+  for (let i = 0; i < parts.length; i += 2) {
+    const replaced = parts[i].replace(/^[ \t]*<!--\s*spoken\s*:[\s\S]*?-->[ \t]*(?:\r?\n)?/gim, () => {
+      changed = true;
+      return "";
+    }).replace(SPOKEN_COMMENT_RE, () => {
+      changed = true;
+      return "";
+    });
+    parts[i] = replaced;
+  }
+  if (!changed) return raw;
+  return parts.join("").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * Deterministic spoken summary fallback: strips code blocks, tables, URLs, and markdown,
+ * front-loads the clearest outcome or blocker sentence, and caps to 1–2 spoken sentences (<= 260 chars).
+ */
+export function condenseSummary(
+  raw: string,
+  opts: { maxChars?: number; maxSentences?: number; verbosity?: VoiceVerbosity } = {},
+): string {
+  if (!raw || !raw.trim()) return "";
+
+  const hasCodeBlock = /```[\s\S]*?```|~~~[\s\S]*?~~~/.test(raw);
+  const hasTable = MULTI_ROW_TABLE_RE.test(raw);
+  MULTI_ROW_TABLE_RE.lastIndex = 0;
+
+  // Strip code blocks and tables cleanly, preserving paragraph boundaries as sentence breaks.
+  const withoutCodeAndTables = raw
+    .replace(/```[\s\S]*?```/g, "\n\n")
+    .replace(/~~~[\s\S]*?~~~/g, "\n\n")
+    .replace(/```[\s\S]*$/g, "\n\n")
+    .replace(/~~~[\s\S]*$/g, "\n\n")
+    .replace(MULTI_ROW_TABLE_RE, "\n\n");
+  MULTI_ROW_TABLE_RE.lastIndex = 0;
+
+  // Strip trailing sentence punctuation cleanly from bare URLs so dropping a URL preserves sentence boundaries.
+  const urlBoundarySafe = withoutCodeAndTables.replace(
+    /(https?:\/\/[^\s>)]+?)([.!?])(?=\s|$)/gi,
+    " $2",
+  );
+
+  // Split by blank-line paragraphs so a colon preamble ("Here is the report:") stays separate from the next paragraph.
+  const paragraphs = urlBoundarySafe
+    .split(/\r?\n\s*\r?\n+/)
+    .map((para) =>
+      stripMarkdownForSpeech(para)
+        .replace(/\b(?:Code|Table) shown on screen\.\s*/gi, "")
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
+    .filter(Boolean);
+
+  if (paragraphs.length === 0) {
+    if (hasCodeBlock && hasTable) return "Code and a table are shown on screen.";
+    if (hasCodeBlock) return "Code details are shown on screen.";
+    if (hasTable) return "Table details are shown on screen.";
+    return "Details are shown on screen.";
+  }
+
+  const maxChars = Math.max(40, Math.min(VOICE_SUMMARY_MAX_CHARS, opts.maxChars ?? VOICE_SUMMARY_MAX_CHARS));
+  const defaultMaxSentences = opts.verbosity === "quiet" ? 1 : 2;
+  const maxSentences = Math.max(1, Math.min(2, opts.maxSentences ?? defaultMaxSentences));
+
+  const sentences: string[] = [];
+  for (const para of paragraphs) {
+    const normalized = /[.!?]$/.test(para) ? para : `${para.replace(/[:;]+$/, "")}.`;
+    sentences.push(...splitSpokenSentences(normalized));
+  }
+  if (sentences.length === 0) return "Details are shown on screen.";
+
+  // Front-load the clearest blocker/failure/decision (or outcome) sentence when the lead is a generic preamble or heading.
+  const ordered = [...sentences];
+  const firstIsPreamble =
+    PREAMBLE_SENTENCE_RE.test(ordered[0]) ||
+    (ordered[0].length < 48 && !OUTCOME_OR_BLOCKER_RE.test(ordered[0]));
+  if (ordered.length > 1 && firstIsPreamble) {
+    const blockerIdx = ordered.findIndex((s, idx) => idx > 0 && BLOCKER_SIGNAL_RE.test(s));
+    const signalIdx =
+      blockerIdx > 0 ? blockerIdx : ordered.findIndex((s, idx) => idx > 0 && OUTCOME_OR_BLOCKER_RE.test(s));
+    if (signalIdx > 0) {
+      const [promoted] = ordered.splice(signalIdx, 1);
+      ordered.unshift(promoted);
+    }
+  }
+
+  return clampSpokenSummary(ordered.slice(0, maxSentences).join(" "), { maxChars, maxSentences });
+}
+
+/** Append a brief pull offer after a spoken summary unless the summary already includes one. */
+export function appendSpokenPullOffer(
+  summary: string,
+  opts: { coalesced?: boolean } = {},
+): string {
+  const clean = summary.trim();
+  if (!clean) return "";
+  if (/(?:want me to read|hear the whole|read the whole|want the rundown)\b/i.test(clean)) {
+    return clean;
+  }
+  const withPunct = /[.!?…]$/.test(clean) ? clean : `${clean}.`;
+  const offer = opts.coalesced ? VOICE_PULL_OFFER_RUNDOWN : VOICE_PULL_OFFER_FULL;
+  return `${withPunct} ${offer}`;
+}
+
+/** Max input length (chars) sent to POST /api/voice/summarize to stay well below the 32 KB body cap. */
+export const VOICE_SUMMARIZE_CLIENT_MAX_CHARS = 12_000;
+/** Time window (ms) after a spoken pull offer during which bare "read it" / "read that" acts as a pull command. */
+export const VOICE_PULL_OFFER_WINDOW_MS = 60_000;
+/** Max age (ms) for reusing a previously delivered rundown batch before empty rundowns pass through to the brain. */
+export const VOICE_RUNDOWN_TTL_MS = 5 * 60_000;
+
+export type VoicePullCommandKind = "read_full" | "rundown";
+
+export type VoicePullCommandMatch =
+  | { matched: false }
+  | { matched: true; kind: VoicePullCommandKind };
+
+const PULL_LEADING_AFFIRM_RE =
+  /^(?:(?:yes|yeah|yep|yup|sure|ok|okay|alright|hey|please|can\s+you|could\s+you|would\s+you)(?:[\s,!?:;]+|$))+/i;
+const PULL_TRAILING_POLITE_RE = /[\s,.;:!?]*(?:please)?[\s,.;:!?]*$/i;
+
+const EXPLICIT_READ_FULL_COMMAND_RE =
+  /^(?:read\s+(?:me\s+)?(?:the\s+)?(?:whole|full|entire)\s+(?:thing|message|reply|response|answer|update)|read\s+(?:all\s+of\s+it|the\s+rest|that\s+(?:back|aloud|out\s+loud)|it\s+(?:all|aloud|out\s+loud))|(?:hear|speak|say)\s+(?:the\s+)?(?:whole|full|entire)\s+(?:thing|message|reply|response)|read\s+aloud|read\s+out\s+loud)$/i;
+
+const BARE_READ_PRONOUN_COMMAND_RE = /^read\s+(?:it|that)$/i;
+
+const RUNDOWN_COMMAND_RE =
+  /^(?:(?:give\s+me\s+|let(?:'s|\s+us)\s+hear\s+|what(?:'s|s|\s+is)\s+)?(?:the\s+)?(?:full\s+)?rundown|catch\s+me\s+up(?:\s+on\s+(?:the\s+)?(?:updates?|workers?|everything))?|what(?:'s|\s+is|\s+are)\s+(?:the\s+)?(?:queued\s+|pending\s+)?updates?|read\s+(?:me\s+)?(?:the\s+)?(?:queued\s+|pending\s+)?updates?)$/i;
+
+/**
+ * Deterministic pull-on-demand command matcher ("read the whole thing", "give me the rundown").
+ * Bare pronoun phrases ("read it", "read that") only match when `opts.allowBarePronoun` is true
+ * (within a short window after a spoken pull offer); bare affirmations and mixed prompts never match.
+ */
+export function matchVoicePullCommand(
+  text: string,
+  opts: { allowBarePronoun?: boolean } = {},
+): VoicePullCommandMatch {
+  const raw = String(text || "")
+    .replace(/[\u2018\u2019]/g, "'")
+    .trim();
+  if (!raw) return { matched: false };
+
+  const stripped = raw
+    .replace(PULL_LEADING_AFFIRM_RE, "")
+    .replace(PULL_TRAILING_POLITE_RE, "")
+    .trim();
+  if (!stripped) return { matched: false };
+
+  if (EXPLICIT_READ_FULL_COMMAND_RE.test(stripped)) {
+    return { matched: true, kind: "read_full" };
+  }
+  if (opts.allowBarePronoun && BARE_READ_PRONOUN_COMMAND_RE.test(stripped)) {
+    return { matched: true, kind: "read_full" };
+  }
+  if (RUNDOWN_COMMAND_RE.test(stripped)) {
+    return { matched: true, kind: "rundown" };
+  }
+  return { matched: false };
+}
+
+export const LIVE_TONE_PRESET_RULES: Record<VoiceTonePreset, string> = {
+  default: "",
+  concise: "Delivery tone: extra concise — keep spoken replies to one crisp sentence unless asked for more.",
+  direct: "Delivery tone: direct — be blunt, matter-of-fact, and cut all filler or pleasantries.",
+  conversational: "Delivery tone: conversational — speak warmly and naturally like chatting with a teammate.",
+  detailed: "Delivery tone: detailed — give fuller, well-paced spoken explanations covering key details.",
+};
+
 /** Join all `type === "text"` parts of a UIMessage into a single markdown string. */
 export function extractAssistantText(parts: Array<{ type: string; text?: string }> | undefined): string {
   if (!Array.isArray(parts)) return "";
@@ -249,32 +642,505 @@ export type VoiceMode = "dictate" | "live";
 
 export type VoiceDictateEngine = "streaming" | "batch";
 
+export type VoiceLiveEngine = "realtime" | "gpt-live";
+
+export const ALLOWED_SCREEN_SHARE_FPS = [0.2, 1, 2] as const;
+export type VoiceScreenShareFps = (typeof ALLOWED_SCREEN_SHARE_FPS)[number];
+
 export type VoiceCadence = "quick" | "normal" | "thoughtful" | "manual";
 
 export type VoiceLiveSensitivity = "headset" | "speakerphone";
 
 export type VoiceResponseStyle = "conversational" | "direct";
 
+export type VoiceTonePreset = "default" | "concise" | "direct" | "conversational" | "detailed";
+
+export const ALLOWED_VOICE_SPEECH_RATES = [
+  0.75, 0.85, 1.0, 1.15, 1.25, 1.3, 1.4, 1.5, 1.75, 2.0,
+] as const;
+export type AllowedVoiceSpeechRate = (typeof ALLOWED_VOICE_SPEECH_RATES)[number];
+/** OpenAI Realtime API caps session audio.output.speed at 1.5x. */
+export const LIVE_REALTIME_MAX_SPEECH_RATE = 1.5;
+
+export const ALLOWED_VOICE_TONE_PRESETS: ReadonlyArray<VoiceTonePreset> = [
+  "default",
+  "concise",
+  "direct",
+  "conversational",
+  "detailed",
+];
+
+export const ALLOWED_VOICE_OVERRIDES = [
+  "alloy",
+  "ash",
+  "ballad",
+  "cedar",
+  "coral",
+  "echo",
+  "marin",
+  "sage",
+  "shimmer",
+  "verse",
+] as const;
+
+export const ALLOWED_GEMINI_TTS_VOICES = [
+  "Aoede",
+  "Charon",
+  "Fenrir",
+  "Kore",
+  "Leda",
+  "Orus",
+  "Puck",
+  "Zephyr",
+  "Callirrhoe",
+  "Alnilam",
+] as const;
+
+/** All verified prebuilt voices accepted by Gemini TTS models. */
+export const GEMINI_TTS_PREBUILT_VOICES = [
+  "Achernar",
+  "Achird",
+  "Algenib",
+  "Algieba",
+  "Alnilam",
+  "Aoede",
+  "Autonoe",
+  "Callirrhoe",
+  "Charon",
+  "Despina",
+  "Enceladus",
+  "Erinome",
+  "Fenrir",
+  "Gacrux",
+  "Iapetus",
+  "Kore",
+  "Laomedeia",
+  "Leda",
+  "Orus",
+  "Puck",
+  "Pulcherrima",
+  "Rasalgethi",
+  "Sadachbia",
+  "Sadaltager",
+  "Schedar",
+  "Sulafat",
+  "Umbriel",
+  "Vindemiatrix",
+  "Zephyr",
+  "Zubenelgenubi",
+] as const;
+
+export const VOICE_PRESET_PREFIX = "preset:";
+export const VOICE_PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+/** Documented OpenAI GPT-Live 1.2 output voices (default "marin"), including shared OpenAI voices so user picks persist cleanly. */
+export const ALLOWED_GPT_LIVE_VOICES = [
+  "marin",
+  "cedar",
+  "alloy",
+  "ash",
+  "ballad",
+  "coral",
+  "echo",
+  "sage",
+  "shimmer",
+  "verse",
+  "gleam",
+  "meridian",
+  "pearl",
+  "quartz",
+  "ripple",
+  "halo",
+  "vesper",
+  "aabha",
+  "willow",
+  "stone",
+  "beacon",
+  "delta",
+  "cinder",
+] as const;
+const ALLOWED_VOICE_OVERRIDE_SET = new Set<string>(ALLOWED_VOICE_OVERRIDES);
+const ALLOWED_GPT_LIVE_VOICE_SET = new Set<string>(ALLOWED_GPT_LIVE_VOICES);
+const ALLOWED_GEMINI_TTS_VOICE_BY_LOWER = new Map<string, string>(
+  ALLOWED_GEMINI_TTS_VOICES.map((voice) => [voice.toLowerCase(), voice]),
+);
+const GEMINI_TTS_PREBUILT_BY_LOWER = new Map<string, string>(
+  GEMINI_TTS_PREBUILT_VOICES.map((voice) => [voice.toLowerCase(), voice]),
+);
+const ALLOWED_VOICE_TONE_SET = new Set<string>(ALLOWED_VOICE_TONE_PRESETS);
+
+export const VOICE_CUSTOM_STYLE_NOTE_MAX_CHARS = 160;
+export const VOICE_OUTPUT_VOLUME_MIN = 0.2;
+export const VOICE_OUTPUT_VOLUME_MAX = 1.0;
+
+/** Clamp/snap a speech rate into the allowlisted discrete steps (0.75x through 2.0x). */
+export function clampVoiceSpeechRate(rate: unknown): AllowedVoiceSpeechRate {
+  const num = typeof rate === "number" ? rate : Number(rate);
+  if (!Number.isFinite(num)) return 1.0;
+  let best: AllowedVoiceSpeechRate = 1.0;
+  let bestDist = Infinity;
+  for (const candidate of ALLOWED_VOICE_SPEECH_RATES) {
+    const dist = Math.abs(num - candidate);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+/** Clamp a speech rate into OpenAI Realtime's supported output.speed ceiling (<= 1.5x). */
+export function clampLiveRealtimeSpeechRate(rate: unknown): AllowedVoiceSpeechRate {
+  const snapped = clampVoiceSpeechRate(rate);
+  return snapped > LIVE_REALTIME_MAX_SPEECH_RATE ? LIVE_REALTIME_MAX_SPEECH_RATE : snapped;
+}
+
+/** Step speech rate slower, faster, or reset to normal within ALLOWED_VOICE_SPEECH_RATES. */
+export function stepVoiceSpeechRate(
+  current: number,
+  delta: "slower" | "faster" | "normal",
+): AllowedVoiceSpeechRate {
+  if (delta === "normal") return 1.0;
+  const snapped = clampVoiceSpeechRate(current);
+  const idx = ALLOWED_VOICE_SPEECH_RATES.indexOf(snapped);
+  if (delta === "slower") {
+    return ALLOWED_VOICE_SPEECH_RATES[Math.max(0, idx - 1)];
+  }
+  return ALLOWED_VOICE_SPEECH_RATES[Math.min(ALLOWED_VOICE_SPEECH_RATES.length - 1, idx + 1)];
+}
+
+/** Clamp playback output volume cleanly to [0.2, 1.0]. */
+export function clampVoiceOutputVolume(vol: unknown): number {
+  const num = typeof vol === "number" ? vol : Number(vol);
+  if (!Number.isFinite(num)) return 1.0;
+  const clamped = Math.min(VOICE_OUTPUT_VOLUME_MAX, Math.max(VOICE_OUTPUT_VOLUME_MIN, num));
+  return Math.round(clamped * 100) / 100;
+}
+
+/** Normalize an allowlisted OpenAI voice override name, returning null when unset or not allowlisted. */
+export function normalizeVoiceOverride(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().toLowerCase();
+  return clean && ALLOWED_VOICE_OVERRIDE_SET.has(clean) ? clean : null;
+}
+
+/** Normalize an allowlisted Gemini TTS voice override name into canonical casing, or null if not allowlisted. */
+export function normalizeGeminiVoiceOverride(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().toLowerCase();
+  return clean ? (ALLOWED_GEMINI_TTS_VOICE_BY_LOWER.get(clean) ?? null) : null;
+}
+
+/** Normalize any supported Gemini TTS prebuilt voice name into canonical casing, or null if unsupported. */
+export function normalizeGeminiTtsVoice(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().toLowerCase();
+  return clean ? (GEMINI_TTS_PREBUILT_BY_LOWER.get(clean) ?? null) : null;
+}
+
+/** Extract a safe custom voice preset slug from a `"preset:<id>"` selection, or null if invalid. */
+export function parseVoicePresetId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed.toLowerCase().startsWith(VOICE_PRESET_PREFIX)) return null;
+  const slug = trimmed.slice(VOICE_PRESET_PREFIX.length).trim().toLowerCase();
+  return VOICE_PRESET_ID_RE.test(slug) ? slug : null;
+}
+
+/** Format a custom voice preset slug into its dropdown/preference value (`"preset:<id>"`). */
+export function formatVoicePresetValue(presetId: string): string {
+  return `${VOICE_PRESET_PREFIX}${presetId.trim().toLowerCase()}`;
+}
+
+/** Normalize a `"preset:<id>"` voice selection into canonical `"preset:<slug>"` form, or null if invalid. */
+export function normalizeVoicePresetSelection(raw: unknown): string | null {
+  const id = parseVoicePresetId(raw);
+  return id ? formatVoicePresetValue(id) : null;
+}
+
+/** Normalize an allowlisted GPT-Live 1.2 voice override name, returning null when unset or not allowlisted. */
+export function normalizeGptLiveVoiceOverride(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().toLowerCase();
+  return clean && ALLOWED_GPT_LIVE_VOICE_SET.has(clean) ? clean : null;
+}
+
+/** Normalize a voice override across custom presets (`preset:<id>`), Gemini TTS (Dictate), OpenAI Realtime, and GPT-Live 1.2 allowlists. */
+export function normalizeTtsVoiceOverride(raw: unknown): string | null {
+  return (
+    normalizeVoicePresetSelection(raw) ??
+    normalizeGeminiVoiceOverride(raw) ??
+    normalizeVoiceOverride(raw) ??
+    normalizeGptLiveVoiceOverride(raw)
+  );
+}
+
+/** Normalize the Live engine preference ("realtime" default, or opt-in "gpt-live"). */
+export function normalizeVoiceLiveEngine(raw: unknown): VoiceLiveEngine {
+  return raw === "gpt-live" ? "gpt-live" : "realtime";
+}
+
+/** Normalize screen-share frame rate to the allowlisted discrete options (0.2 | 1 | 2), defaulting to 1. */
+export function normalizeScreenShareFps(raw: unknown): VoiceScreenShareFps {
+  const num = typeof raw === "number" ? raw : Number(raw);
+  if (num === 0.2 || num === 1 || num === 2) return num;
+  return 1;
+}
+
+/** Normalize an allowlisted delivery tone preset, defaulting to "default". */
+export function normalizeVoiceTonePreset(raw: unknown): VoiceTonePreset {
+  if (typeof raw !== "string") return "default";
+  const clean = raw.trim().toLowerCase();
+  return ALLOWED_VOICE_TONE_SET.has(clean) ? (clean as VoiceTonePreset) : "default";
+}
+
+/** Sanitize a user-supplied delivery style note: single line, stripped of control/role-mimicry tokens, <= 160 chars. */
+export function sanitizeVoiceCustomStyleNote(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\[[^\]]*(?:background|system|instruction|override)[^\]]*\]/gi, " ")
+    .replace(/\b(?:system|assistant|developer|user)\s*:/gi, "")
+    .replace(/\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, VOICE_CUSTOM_STYLE_NOTE_MAX_CHARS);
+}
+
+export type VoiceVerbosity = "quiet" | "summary" | "full";
+export type VoiceVerbosityPref = "auto" | VoiceVerbosity;
+
+export const ALLOWED_VOICE_VERBOSITIES: ReadonlyArray<VoiceVerbosity> = [
+  "quiet",
+  "summary",
+  "full",
+];
+
+export const ALLOWED_VOICE_VERBOSITY_PREFS: ReadonlyArray<VoiceVerbosityPref> = [
+  "auto",
+  "quiet",
+  "summary",
+  "full",
+];
+
+const ALLOWED_VOICE_VERBOSITY_SET = new Set<string>(ALLOWED_VOICE_VERBOSITIES);
+const ALLOWED_VOICE_VERBOSITY_PREF_SET = new Set<string>(ALLOWED_VOICE_VERBOSITY_PREFS);
+
+/** Normalize a concrete verbosity level, returning null when unset or invalid. */
+export function normalizeVoiceVerbosity(raw: unknown): VoiceVerbosity | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().toLowerCase();
+  return ALLOWED_VOICE_VERBOSITY_SET.has(clean) ? (clean as VoiceVerbosity) : null;
+}
+
+/** Normalize a persisted verbosity preference ("auto" | "quiet" | "summary" | "full"), defaulting to "auto". */
+export function normalizeVoiceVerbosityPref(raw: unknown): VoiceVerbosityPref {
+  if (typeof raw !== "string") return "auto";
+  const clean = raw.trim().toLowerCase();
+  return ALLOWED_VOICE_VERBOSITY_PREF_SET.has(clean) ? (clean as VoiceVerbosityPref) : "auto";
+}
+
+/**
+ * Resolve the effective spoken verbosity for the active chat:
+ * per-session override > explicit pref > chat-type default (Orchestrator -> quiet; Normal -> full in Dictate, summary in Live).
+ */
+export function resolveEffectiveVoiceVerbosity(opts: {
+  pref?: VoiceVerbosityPref;
+  sessionOverride?: VoiceVerbosity | null;
+  isOrchestratorThread?: boolean;
+  mode?: VoiceMode;
+} = {}): VoiceVerbosity {
+  const session = normalizeVoiceVerbosity(opts.sessionOverride);
+  if (session) return session;
+  const pref = normalizeVoiceVerbosity(opts.pref);
+  if (pref) return pref;
+  if (opts.isOrchestratorThread) return "quiet";
+  return opts.mode === "live" ? "summary" : "full";
+}
+
+/** Step verbosity monotonically quieter ("briefer") or louder ("more_detail") across quiet < summary < full. */
+export function stepVoiceVerbosity(
+  current: VoiceVerbosity | VoiceVerbosityPref | undefined,
+  delta: "briefer" | "more_detail" | "normal",
+): VoiceVerbosity {
+  if (delta === "normal") return "summary";
+  const resolved: VoiceVerbosity = normalizeVoiceVerbosity(current) ?? "summary";
+  const idx = ALLOWED_VOICE_VERBOSITIES.indexOf(resolved);
+  if (delta === "briefer") {
+    return ALLOWED_VOICE_VERBOSITIES[Math.max(0, idx - 1)];
+  }
+  return ALLOWED_VOICE_VERBOSITIES[Math.min(ALLOWED_VOICE_VERBOSITIES.length - 1, idx + 1)];
+}
+
+export type VoiceUpdatePriority = 0 | 1 | 2;
+
+export type VoiceUpdateCategory =
+  | "direct_reply"
+  | "decision"
+  | "worker_blocked"
+  | "worker_failed"
+  | "worker_completed"
+  | "routine_chatter"
+  | "heartbeat"
+  | "general";
+
+export type VoiceUpdateDelivery = "speak" | "coalesce" | "screen_only";
+
+export type VoiceUpdateClassification = {
+  priority: VoiceUpdatePriority;
+  category: VoiceUpdateCategory;
+  reason: string;
+};
+
+export const VOICE_QUIET_SETTLE_MS = 1_500;
+export const VOICE_ORCHESTRATOR_HEADSUP_COOLDOWN_MS = 60_000;
+
+const NEGATED_FAILURE_RE =
+  /\b(?:0|zero|no)\s+(?:failed|failures?|errors?|blockers?)\b|\b(?:not\s+blocked|unblocked)\b/gi;
+const URL_STRIP_RE = /https?:\/\/\S+/gi;
+const DECISION_UPDATE_RE =
+  /(?:new\s+decision\s+card|decision\s+card|decision\s+#\d+|waiting\s+(?:on|for)\s+(?:your|you)\b|needs?\s+(?:your\s+(?:decision|call|approval|input|review|help|ok|okay)|you\s+to\b)|filed\s+(?:a\s+)?(?:decision|action)\s+card|\bapprove\b)/i;
+const USER_ASK_RE =
+  /(?:\?|\blet\s+me\s+know\b|\bgo[- ]ahead\b|\bshould\s+i\b|\bdo\s+you\s+want\b|\bwould\s+you\s+like\b|\bquick\s+question\b|\bwaiting\s+(?:on|for)\s+(?:you|your)\b|\bneeds?\s+you\s+to\b|\b(?:can|could)\s+you\b|\bplease\s+(?:approve|confirm|pick|choose|log\s*in|sign\s*in|check|review)\b)/i;
+const BLOCKED_UPDATE_RE =
+  /(?:workers?\s+blocked|\bblocked\b(?:\s+on|\s*:|\s*[—-]|\s+at|\s+waiting|\b)|\bstuck\b|\bpermission(?:\s+prompt|\s+dialog|\s+error|\s+denied)?\b|\bstalled\b|\bneeds?\s+(?:a\s+look|attention|intervention|help)\b)/i;
+const FAILED_UPDATE_RE =
+  /(?:\b(?:failed|crashed|errored|timed\s+out|aborted|broken)\b|\b(?:build|tests?|ci|deploy)\s+failed\b|\berror\s*:\s*|\b(?:site|app|api|server|service|prod|production)\s+is\s+down\b|\b(?:is|went|are)\s+down\b|\boutage\b)/i;
+const ROUTINE_CHATTER_RE =
+  /(?:\bstill\s+(?:working|building|running|testing|capturing|checking|waiting|in\s+progress)\b|\bin\s+progress\b|\bcapturing\s+screenshots?\b|\bbuilding\s+now\b|\brunning\s+tests?\b|\bstarting\s+worker\b|\bspawned\s+(?:\d+\s+)?workers?\b|\bdispatched\s+(?:\d+\s+)?workers?\b|\bworkers?\s+(?:are\s+)?(?:still\s+)?running\b|\bworking\s+on\s+it\b|\bchecking\s+on\b|\bno\s+action\s+needed\b|\bnothing\s+(?:new\s+)?to\s+report\b|\ball\s+quiet\b|\bstanding\s+by\b)/i;
+const WORKER_COMPLETED_RE =
+  /(?:\b(?:completed|finished|done|shipped|merged|deployed|wrapped\s+up|ready\s+for\s+review)\b|\bpr\s+#?\d+\b|\bpull\s+request\b|\bworker\s+update\b|\bpassed\s+all\s+tests?\b|\ball\s+\d+\s+tests?\s+pass)/i;
+const QUIET_HEARTBEAT_RE =
+  /^(?:all\s+good\.?|heartbeat(?:\s*\([^)]*\))?\s*:?\s*(?:all\s+good|ok|no\s+issues|nothing\s+flagged)\.?|\[heartbeat\]\s+\d+\s+workers?\s+running\.?)$/i;
+
+/**
+ * Classify an incoming workspace or orchestrator update into attention priorities:
+ * - Priority 0: direct replies, new Decision cards, questions/asks for the user, outages, and blocked/failed workers (always surface at next quiet gap).
+ * - Priority 1: worker completed / PR merged / general unsolicited reply (heads-up in summary, coalesced/chime in quiet).
+ * - Priority 2: routine intermediate worker chatter ("still building", "capturing screenshots") and heartbeats without any ask or blocker (screen-only in quiet & summary, spoken only in full).
+ */
+export function classifyVoiceUpdate(opts: {
+  text: string;
+  userInitiated?: boolean;
+  isDecisionArrival?: boolean;
+  triggerText?: string | null;
+  isOrchestratorThread?: boolean;
+}): VoiceUpdateClassification {
+  if (opts.isDecisionArrival) {
+    return { priority: 0, category: "decision", reason: "new decision card" };
+  }
+  if (opts.userInitiated) {
+    return { priority: 0, category: "direct_reply", reason: "reply to user turn" };
+  }
+
+  const rawText = String(opts.text || "").trim();
+  const trigger = String(opts.triggerText || "").trim();
+  const scrubbedText = rawText.replace(NEGATED_FAILURE_RE, " ");
+  const scrubbedTrigger = trigger.replace(NEGATED_FAILURE_RE, " ");
+  const textWithoutUrls = scrubbedText.replace(URL_STRIP_RE, " ");
+
+  // Routine quiet heartbeats stay screen-only unless they flag a blocker, outage, or ask.
+  if (
+    QUIET_HEARTBEAT_RE.test(rawText) ||
+    (/^\[Heartbeat\]/i.test(trigger) && !/\b(?:flagged|needs a look|blocked|failed|stalled|stuck|down|outage)\b/i.test(`${scrubbedTrigger} ${scrubbedText}`))
+  ) {
+    return { priority: 2, category: "heartbeat", reason: "routine heartbeat" };
+  }
+
+  // Check decisions, user asks, blockers, failures, and outages strictly BEFORE routine chatter.
+  if (DECISION_UPDATE_RE.test(scrubbedText) || DECISION_UPDATE_RE.test(scrubbedTrigger)) {
+    return { priority: 0, category: "decision", reason: "decision needs input" };
+  }
+
+  if (
+    BLOCKED_UPDATE_RE.test(scrubbedText) ||
+    /\b(?:worker\s+blocked|workers\s+blocked|flagged|needs a look)\b/i.test(scrubbedTrigger)
+  ) {
+    return { priority: 0, category: "worker_blocked", reason: "worker blocked or needs attention" };
+  }
+
+  if (FAILED_UPDATE_RE.test(scrubbedText)) {
+    return { priority: 0, category: "worker_failed", reason: "worker, check, or service failure" };
+  }
+
+  if (USER_ASK_RE.test(textWithoutUrls)) {
+    return { priority: 0, category: "decision", reason: "asks user for input or go-ahead" };
+  }
+
+  const hasCompletedSignal = WORKER_COMPLETED_RE.test(rawText);
+  if (ROUTINE_CHATTER_RE.test(rawText) && !hasCompletedSignal) {
+    return { priority: 2, category: "routine_chatter", reason: "intermediate worker progress" };
+  }
+
+  if (hasCompletedSignal) {
+    return { priority: 1, category: "worker_completed", reason: "worker completed or shipped" };
+  }
+
+  if (/^\[Heartbeat\]/i.test(rawText) || /\bheartbeat\b/i.test(rawText)) {
+    return { priority: 2, category: "heartbeat", reason: "heartbeat update" };
+  }
+
+  return {
+    priority: 1,
+    category: opts.isOrchestratorThread ? "worker_completed" : "general",
+    reason: opts.isOrchestratorThread ? "orchestrator update" : "unsolicited workspace reply",
+  };
+}
+
+/** Map an update's priority + active verbosity tier to a spoken delivery policy. */
+export function resolveVoiceUpdateDelivery(
+  classification: Pick<VoiceUpdateClassification, "priority" | "category">,
+  verbosity: VoiceVerbosity,
+): VoiceUpdateDelivery {
+  if (classification.priority === 0) return "speak";
+  if (classification.priority === 2) {
+    return verbosity === "full" ? "speak" : "screen_only";
+  }
+  // Priority 1: speak in full/summary; coalesce + cooldown-gate in quiet mode.
+  return verbosity === "quiet" ? "coalesce" : "speak";
+}
+
 export type VoicePrefs = {
   mode: VoiceMode;
   dictateEngine: VoiceDictateEngine;
+  liveEngine: VoiceLiveEngine;
+  screenShareFps: VoiceScreenShareFps;
   cadence: VoiceCadence;
   liveSensitivity: VoiceLiveSensitivity;
   voiceBargeIn: boolean;
   responseStyle: VoiceResponseStyle;
   earcons: boolean;
+  ambientMode: boolean;
+  ambientWakeWord: string;
+  voiceOverride: string | null;
+  speechRate: number;
+  tonePreset: VoiceTonePreset;
+  verbosity: VoiceVerbosityPref;
+  customStyleNote: string;
+  outputVolume: number;
 };
 
 export const VOICE_PREFS_STORAGE_KEY = "fg:voice:prefs:v1";
+export const AMBIENT_WAKE_WORD_MAX_CHARS = 32;
 
 export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   mode: "dictate",
   dictateEngine: "streaming",
+  liveEngine: "realtime",
+  screenShareFps: 1,
   cadence: "normal",
   liveSensitivity: "headset",
   voiceBargeIn: true,
   responseStyle: "conversational",
   earcons: true,
+  ambientMode: false,
+  ambientWakeWord: "",
+  voiceOverride: null,
+  speechRate: 1.0,
+  tonePreset: "default",
+  verbosity: "auto",
+  customStyleNote: "",
+  outputVolume: 1.0,
 };
 
 export const VOICE_CADENCE_SILENCE_MS: Record<VoiceCadence, number | null> = {
@@ -350,19 +1216,50 @@ export function resolveLiveTurnDetection(
 export function buildLiveSessionUpdateEvent(
   cadence?: VoiceCadence,
   sensitivity?: VoiceLiveSensitivity,
+  opts?: { silenceDurationMsOverride?: number | null },
 ): Record<string, unknown> {
   const { turn_detection, noise_reduction } = resolveLiveTurnDetection(cadence, sensitivity);
+  const effectiveTurnDetection =
+    turn_detection && typeof opts?.silenceDurationMsOverride === "number" && opts.silenceDurationMsOverride > 0
+      ? { ...turn_detection, silence_duration_ms: Math.round(opts.silenceDurationMsOverride) }
+      : turn_detection;
   return {
     type: "session.update",
     session: {
       type: "realtime",
       audio: {
         input: {
-          turn_detection,
+          turn_detection: effectiveTurnDetection,
           noise_reduction,
         },
       },
     },
+  };
+}
+
+/** Build an OpenAI Realtime GA `session.update` event for between-turn voice output speed / full instructions updates. */
+export function buildLiveOutputSessionUpdateEvent(opts: {
+  speed?: number;
+  instructions?: string;
+}): Record<string, unknown> | null {
+  const session: Record<string, unknown> = { type: "realtime" };
+  let hasField = false;
+  if (typeof opts.instructions === "string" && opts.instructions.trim()) {
+    session.instructions = opts.instructions;
+    hasField = true;
+  }
+  if (typeof opts.speed === "number" && Number.isFinite(opts.speed)) {
+    session.audio = {
+      output: {
+        speed: clampLiveRealtimeSpeechRate(opts.speed),
+      },
+    };
+    hasField = true;
+  }
+  if (!hasField) return null;
+  return {
+    type: "session.update",
+    session,
   };
 }
 
@@ -405,6 +1302,8 @@ export function parseVoicePrefs(raw: string | null | undefined): VoicePrefs {
       obj.dictateEngine === "streaming" || obj.dictateEngine === "batch"
         ? obj.dictateEngine
         : DEFAULT_VOICE_PREFS.dictateEngine;
+    const liveEngine: VoiceLiveEngine = normalizeVoiceLiveEngine(obj.liveEngine);
+    const screenShareFps: VoiceScreenShareFps = normalizeScreenShareFps(obj.screenShareFps);
     const cadence: VoiceCadence =
       obj.cadence === "quick" || obj.cadence === "normal" || obj.cadence === "thoughtful" || obj.cadence === "manual"
         ? obj.cadence
@@ -419,22 +1318,846 @@ export function parseVoicePrefs(raw: string | null | undefined): VoicePrefs {
         ? obj.responseStyle
         : DEFAULT_VOICE_PREFS.responseStyle;
     const earcons = typeof obj.earcons === "boolean" ? obj.earcons : DEFAULT_VOICE_PREFS.earcons;
-    return { mode, dictateEngine, cadence, liveSensitivity, voiceBargeIn, responseStyle, earcons };
+    const ambientMode = typeof obj.ambientMode === "boolean" ? obj.ambientMode : DEFAULT_VOICE_PREFS.ambientMode;
+    const ambientWakeWord =
+      typeof obj.ambientWakeWord === "string"
+        ? obj.ambientWakeWord.trim().slice(0, AMBIENT_WAKE_WORD_MAX_CHARS)
+        : DEFAULT_VOICE_PREFS.ambientWakeWord;
+    const voiceOverride = normalizeTtsVoiceOverride(obj.voiceOverride);
+    const speechRate =
+      typeof obj.speechRate === "number" && Number.isFinite(obj.speechRate)
+        ? clampVoiceSpeechRate(obj.speechRate)
+        : DEFAULT_VOICE_PREFS.speechRate;
+    const tonePreset = normalizeVoiceTonePreset(obj.tonePreset);
+    const verbosity = normalizeVoiceVerbosityPref(obj.verbosity);
+    const customStyleNote = sanitizeVoiceCustomStyleNote(obj.customStyleNote);
+    const outputVolume =
+      typeof obj.outputVolume === "number" && Number.isFinite(obj.outputVolume)
+        ? clampVoiceOutputVolume(obj.outputVolume)
+        : DEFAULT_VOICE_PREFS.outputVolume;
+    return {
+      mode,
+      dictateEngine,
+      liveEngine,
+      screenShareFps,
+      cadence,
+      liveSensitivity,
+      voiceBargeIn,
+      responseStyle,
+      earcons,
+      ambientMode,
+      ambientWakeWord,
+      voiceOverride,
+      speechRate,
+      tonePreset,
+      verbosity,
+      customStyleNote,
+      outputVolume,
+    };
   } catch {
     return { ...DEFAULT_VOICE_PREFS };
   }
 }
 
-export type VoiceEarconKind = "ready" | "sent" | "chunk" | "paused";
+export type VoiceOutputCommandPatch = Partial<
+  Pick<VoicePrefs, "speechRate" | "tonePreset" | "outputVolume" | "verbosity">
+>;
+
+export type VoiceOutputCommandMatch = {
+  matched: boolean;
+  pure: boolean;
+  patch: VoiceOutputCommandPatch;
+  remainingText: string;
+  summary: string;
+};
+
+const TONE_LABELS: Record<VoiceTonePreset, string> = {
+  default: "Default",
+  concise: "Concise",
+  direct: "Direct",
+  conversational: "Conversational",
+  detailed: "Detailed",
+};
+
+const VERBOSITY_LABELS: Record<VoiceVerbosityPref, string> = {
+  auto: "Auto",
+  quiet: "Quiet",
+  summary: "Summary",
+  full: "Full",
+};
+
+/** Format a compact human-readable label for a voice output pref patch (for dock toasts / chips). */
+export function formatVoiceOutputSummary(
+  patch: Partial<Pick<VoicePrefs, "voiceOverride" | "speechRate" | "tonePreset" | "verbosity" | "outputVolume">>,
+  opts?: { customPresets?: ReadonlyArray<{ id: string; label: string }> },
+): string {
+  const parts: string[] = [];
+  if (patch.voiceOverride) {
+    const presetId = parseVoicePresetId(patch.voiceOverride);
+    if (presetId) {
+      const matched = opts?.customPresets?.find((preset) => preset.id === presetId);
+      parts.push(
+        matched?.label ||
+          presetId
+            .split(/[-_]+/)
+            .filter(Boolean)
+            .map((word) => word[0].toUpperCase() + word.slice(1))
+            .join(" "),
+      );
+    } else {
+      parts.push(patch.voiceOverride[0].toUpperCase() + patch.voiceOverride.slice(1));
+    }
+  }
+  if (patch.speechRate !== undefined) {
+    parts.push(`${patch.speechRate}×`);
+  }
+  if (patch.tonePreset !== undefined) {
+    parts.push(TONE_LABELS[patch.tonePreset]);
+  }
+  if (patch.verbosity !== undefined) {
+    parts.push(VERBOSITY_LABELS[patch.verbosity]);
+  }
+  if (patch.outputVolume !== undefined) {
+    parts.push(`${Math.round(patch.outputVolume * 100)}%`);
+  }
+  return parts.length > 0 ? `Voice: ${parts.join(" · ")}` : "Voice updated";
+}
+
+type OutputCmdCurrent = Pick<VoicePrefs, "speechRate" | "tonePreset" | "outputVolume"> & {
+  verbosity?: VoiceVerbosityPref;
+};
+
+type OutputCmdRule = {
+  re: RegExp;
+  apply: (cur: OutputCmdCurrent) => VoiceOutputCommandPatch;
+};
+
+const VOICE_OUTPUT_COMMAND_RULES: ReadonlyArray<OutputCmdRule> = [
+  {
+    re: /^(?:speak|talk|go)\s+(?:a\s+bit\s+|a\s+little\s+|much\s+)?slower\b|^slow\s+down\b/i,
+    apply: (cur) => ({ speechRate: stepVoiceSpeechRate(cur.speechRate, "slower") }),
+  },
+  {
+    re: /^(?:speak|talk|go)\s+(?:a\s+bit\s+|a\s+little\s+|much\s+)?faster\b|^speed\s+up\b/i,
+    apply: (cur) => ({ speechRate: stepVoiceSpeechRate(cur.speechRate, "faster") }),
+  },
+  {
+    re: /^(?:normal|reset|default)\s+speed\b|^(?:speak|talk)\s+(?:at\s+)?normal\s+speed\b/i,
+    apply: () => ({ speechRate: 1.0 }),
+  },
+  {
+    re: /^(?:go\s+quiet|quiet\s+mode|quiet\s+verbosity|blockers\s+only|only\s+blockers|just\s+blockers|only\s+tell\s+me\s+blockers|only\s+announce\s+blockers)\b/i,
+    apply: () => ({ verbosity: "quiet" }),
+  },
+  {
+    re: /^(?:be\s+(?:a\s+bit\s+|a\s+little\s+)?briefer|be\s+(?:a\s+bit\s+|a\s+little\s+)?less\s+verbose|less\s+verbose|less\s+detail|fewer\s+updates)\b/i,
+    apply: (cur) => ({ verbosity: stepVoiceVerbosity(cur.verbosity, "briefer") }),
+  },
+  {
+    re: /^(?:normal\s+verbosity|summary\s+mode|summary\s+verbosity|summaries\s+only|summarize\s+updates)\b/i,
+    apply: () => ({ verbosity: "summary" }),
+  },
+  {
+    re: /^(?:auto\s+verbosity|default\s+verbosity|reset\s+verbosity)\b/i,
+    apply: () => ({ verbosity: "auto" }),
+  },
+  {
+    re: /^(?:tell\s+me\s+everything|say\s+everything|full\s+verbosity|full\s+updates|full\s+detail|be\s+(?:a\s+bit\s+|a\s+little\s+)?more\s+verbose|more\s+verbose|give\s+me\s+more\s+detail)\b/i,
+    apply: () => ({ verbosity: "full" }),
+  },
+  {
+    re: /^(?:be\s+(?:more\s+)?concise|more\s+concise|concise\s+mode|shorter\s+answers?|keep\s+it\s+(?:short|brief|concise))\b/i,
+    apply: () => ({ tonePreset: "concise" }),
+  },
+  {
+    re: /^(?:be\s+(?:more\s+)?direct|more\s+direct|direct\s+mode)\b/i,
+    apply: () => ({ tonePreset: "direct" }),
+  },
+  {
+    re: /^(?:be\s+(?:more\s+)?conversational|more\s+conversational|conversational\s+mode)\b/i,
+    apply: () => ({ tonePreset: "conversational" }),
+  },
+  {
+    re: /^(?:be\s+(?:more\s+)?detailed|more\s+detailed|detailed\s+mode|read\s+full\s+replies)\b/i,
+    apply: () => ({ tonePreset: "detailed" }),
+  },
+  {
+    re: /^more\s+detail\b/i,
+    apply: () => ({ tonePreset: "detailed", verbosity: "full" }),
+  },
+  {
+    re: /^(?:default|normal|reset)\s+tone\b/i,
+    apply: () => ({ tonePreset: "default" }),
+  },
+  {
+    re: /^(?:(?:speak|talk)\s+)?(?:a\s+bit\s+|a\s+little\s+)?(?:quieter|softer)\b|^turn\s+(?:it|the\s+volume)\s+down\b|^lower\s+(?:the\s+)?volume\b/i,
+    apply: (cur) => ({ outputVolume: clampVoiceOutputVolume(cur.outputVolume - 0.2) }),
+  },
+  {
+    re: /^(?:(?:speak|talk)\s+)?(?:a\s+bit\s+|a\s+little\s+)?louder\b|^turn\s+(?:it|the\s+volume)\s+up\b|^raise\s+(?:the\s+)?volume\b/i,
+    apply: (cur) => ({ outputVolume: clampVoiceOutputVolume(cur.outputVolume + 0.2) }),
+  },
+  {
+    re: /^(?:normal|reset|full|default)\s+volume\b/i,
+    apply: () => ({ outputVolume: 1.0 }),
+  },
+];
+
+const LEADING_POLITE_RE =
+  /^(?:(?:hey|ok|okay|alright|please|can\s+you|could\s+you|would\s+you)(?:[\s,!?:;]+|$))+/i;
 
 /**
- * Play a tiny synthesized Web Audio earcon through an already-unlocked AudioContext.
+ * Deterministic pre-submit command matcher for Dictate mode.
+ * Recognizes pure voice-output adjustments ("speak slower", "be more concise", "go quiet", "quieter")
+ * and leading mixed turns ("be concise and summarize that PR") without false triggers mid-sentence.
+ */
+export function matchVoiceOutputCommand(
+  text: string,
+  current: OutputCmdCurrent = DEFAULT_VOICE_PREFS,
+): VoiceOutputCommandMatch {
+  const raw = String(text || "").trim();
+  if (!raw) {
+    return { matched: false, pure: false, patch: {}, remainingText: "", summary: "" };
+  }
+
+  let rest = raw.replace(LEADING_POLITE_RE, "").trim();
+  const patch: VoiceOutputCommandPatch = {};
+  const working: OutputCmdCurrent = { ...current };
+  let matchedAny = false;
+
+  // Allow chaining up to 2 leading voice-output adjustments ("speak slower and be more direct").
+  for (let pass = 0; pass < 2; pass++) {
+    let hitRule: OutputCmdRule | null = null;
+    let hitMatch: RegExpExecArray | null = null;
+    for (const rule of VOICE_OUTPUT_COMMAND_RULES) {
+      const m = rule.re.exec(rest);
+      if (m) {
+        hitRule = rule;
+        hitMatch = m;
+        break;
+      }
+    }
+    if (!hitRule || !hitMatch) break;
+
+    const delta = hitRule.apply(working);
+    Object.assign(patch, delta);
+    Object.assign(working, delta);
+    matchedAny = true;
+
+    const afterCmd = rest.slice(hitMatch[0].length);
+    const trailingPolite = afterCmd.replace(/^[\s,.;:!?]*(?:please)?[\s,.;:!?]*$/i, "");
+    if (!trailingPolite) {
+      rest = "";
+      break;
+    }
+
+    // Require an explicit separator (comma, semicolon, period, or "and"/"then") before another command or prompt.
+    const sepMatch = afterCmd.match(/^(?:[\s,;:.!?]+(?:and|then)\b[\s,;:.!?]*|[\s]*[,;:.!?]+[\s]+|\s+(?:and|then)\s+)/i);
+    if (!sepMatch) {
+      // Unseparated continuation (e.g. "slower builds are annoying"): abort match so we never hijack real prompts.
+      return { matched: false, pure: false, patch: {}, remainingText: "", summary: "" };
+    }
+    rest = afterCmd.slice(sepMatch[0].length).replace(/^(?:please[\s,]+)+/i, "").trim();
+    if (!rest) break;
+  }
+
+  if (!matchedAny) {
+    return { matched: false, pure: false, patch: {}, remainingText: "", summary: "" };
+  }
+
+  const remainingText = rest.replace(/^[\s,.;:!?]+/, "").trim();
+  const pure = remainingText.length === 0;
+  return {
+    matched: true,
+    pure,
+    patch,
+    remainingText,
+    summary: formatVoiceOutputSummary(patch),
+  };
+}
+
+export const AMBIENT_FOLLOW_UP_WINDOW_MS = 20_000;
+/** Max trailing silence before committing a clip in Ambient wake watch while speaking, so stop/wake interrupts promptly. */
+export const AMBIENT_SPEAKING_WATCH_MAX_SILENCE_MS = 650;
+/** Shorter voiced-duration threshold while speaking so crisp one-word "stop" clips aren't discarded as clicks. */
+export const AMBIENT_SPEAKING_WATCH_MIN_SPEECH_MS = 120;
+/** Cap active capture while speaking so continuous TTS bleed or game audio still commits stop/wake clips promptly. */
+export const AMBIENT_SPEAKING_WATCH_MAX_TURN_MS = 6_000;
+/** Tighter pre-roll while speaking so opening syllables survive without pulling 1.5s of prior TTS into the clip. */
+export const AMBIENT_SPEAKING_WATCH_PRE_ROLL_MS = 500;
+
+const AMBIENT_STOPWORD_NAMES = new Set([
+  "the", "and", "for", "are", "but", "not", "you", "all", "can", "her", "was", "one",
+  "our", "out", "day", "get", "has", "him", "his", "how", "man", "new", "now", "old",
+  "see", "two", "way", "who", "boy", "did", "its", "let", "put", "say", "she", "too",
+  "use", "hey", "bot", "set", "yes", "yep", "nah", "off", "run", "try", "ask", "well",
+  "just", "that", "this", "with", "from", "they", "have", "what", "when", "will",
+  "your", "okay", "sure", "yeah", "cool", "nice", "good", "chat", "help", "user",
+]);
+
+const WAKE_WORD_ALIASES: Record<string, ReadonlyArray<string>> = {
+  flint: ["flynt", "flinn"],
+  roxie: ["roxy"],
+};
+
+// Borderline STT homophones / plural / possessive forms that only wake at sentence start with an explicit greeting.
+const GREETING_WAKE_WORD_ALIASES: Record<string, ReadonlyArray<string>> = {
+  flint: ["flynn", "flints", "clint", "flin", "flyn", "flint's", "flint\u2019s"],
+};
+
+function escapeWakeRegex(token: string): string {
+  return token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractAmbientWakeToken(agentName?: string): string {
+  const first = String(agentName || "").trim().toLowerCase().split(/\s+/)[0] || "";
+  const cleaned = first.replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "");
+  if (!/^[a-z]{3,}$/.test(cleaned)) return "";
+  return cleaned;
+}
+
+/** True when `agentName`'s first word is a safe, non-stopword wake token (>= 3 ASCII letters). */
+export function isAmbientAgentNameSupported(agentName?: string): boolean {
+  const token = extractAmbientWakeToken(agentName);
+  return token.length >= 3 && !AMBIENT_STOPWORD_NAMES.has(token);
+}
+
+/** Displayable first-word wake label for UI copy (preserves original casing). */
+export function getAmbientWakeDisplayName(agentName?: string): string {
+  const first = String(agentName || "").trim().split(/\s+/)[0] || "";
+  const cleaned = first.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, "");
+  return cleaned || "Assistant";
+}
+
+function normalizeCustomWakeWords(raw?: string): string[] | null {
+  const trimmed = String(raw || "").trim().slice(0, AMBIENT_WAKE_WORD_MAX_CHARS);
+  if (!trimmed) return null;
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  if (parts.length === 0 || parts.length > 3) return null;
+  const words: string[] = [];
+  let totalLetters = 0;
+  for (const part of parts) {
+    const cleaned = part.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, "");
+    if (!/^[a-zA-Z]+$/.test(cleaned)) return null;
+    words.push(cleaned);
+    totalLetters += cleaned.length;
+  }
+  if (totalLetters < 3) return null;
+  if (words.length === 1 && AMBIENT_STOPWORD_NAMES.has(words[0].toLowerCase())) {
+    return null;
+  }
+  return words;
+}
+
+/** True when a non-empty custom wake word failed validation and fell back to auto/disabled. */
+export function isCustomAmbientWakeWordInvalid(customWakeWord?: string): boolean {
+  const trimmed = String(customWakeWord || "").trim();
+  if (!trimmed) return false;
+  return normalizeCustomWakeWords(trimmed) === null;
+}
+
+/**
+ * Resolve the effective Ambient wake phrase: returns a valid 1-to-3-word custom wake phrase
+ * (>= 3 ASCII letters, not a single common stopword), or falls back to the active agent's
+ * first word if supported via `isAmbientAgentNameSupported`.
+ */
+export function resolveAmbientWakePhrase(customWakeWord?: string, agentName?: string): string | null {
+  const customWords = normalizeCustomWakeWords(customWakeWord);
+  if (customWords) {
+    return customWords.join(" ");
+  }
+  if (isAmbientAgentNameSupported(agentName)) {
+    return getAmbientWakeDisplayName(agentName);
+  }
+  return null;
+}
+
+export type WakeWordMatch = {
+  matched: boolean;
+  bareWake: boolean;
+  strippedText: string;
+};
+
+/** How long played TTS text stays eligible as a mic echo source after playback starts or ends. */
+export const TTS_ECHO_WINDOW_MS = 6_000;
+const TTS_ECHO_MIN_CONTENT_WORDS = 3;
+
+const TTS_ECHO_STOPWORDS = new Set([
+  "the", "and", "for", "you", "your", "are", "was", "but", "not", "with", "this", "that", "its", "it's",
+  "have", "has", "had", "can", "will", "just", "now", "too", "then", "than", "into", "from", "what",
+]);
+
+function ttsEchoTokens(text: string): string[] {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[^\p{L}\p{N}'\s]/gu, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/** True when a mic transcript is mostly words the agent just spoke (its own TTS leaking into the mic). */
+export function isLikelyTtsEcho(transcript: string, recentTtsTexts: readonly string[], minOverlap = 0.85): boolean {
+  if (recentTtsTexts.length === 0) return false;
+  const words = ttsEchoTokens(transcript);
+  if (words.length === 0) return false;
+  const spoken = new Set(recentTtsTexts.flatMap((t) => ttsEchoTokens(t)));
+  if (spoken.size === 0) return false;
+  // Real echoes are long; short replies like "stop the deploy" are too easy to confuse with the agent's question.
+  const content = words.filter((w) => w.length >= 3 && !TTS_ECHO_STOPWORDS.has(w));
+  if (content.length < TTS_ECHO_MIN_CONTENT_WORDS) return false;
+  const shared = content.filter((w) => spoken.has(w)).length;
+  return shared / content.length >= minOverlap;
+}
+
+/** True when any recent TTS text already mentions the active wake phrase (or one of its aliases). */
+export function hasWakePhraseInTexts(texts: readonly string[], wakePhrase?: string): boolean {
+  const words = normalizeCustomWakeWords(wakePhrase);
+  if (!words || texts.length === 0) return false;
+  if (words.length === 1) {
+    const canonical = words[0].toLowerCase();
+    const tokenSet = new Set([
+      canonical,
+      ...(WAKE_WORD_ALIASES[canonical] ?? []),
+      ...(GREETING_WAKE_WORD_ALIASES[canonical] ?? []),
+    ]);
+    for (const text of texts) {
+      for (const token of ttsEchoTokens(text)) {
+        if (tokenSet.has(token)) return true;
+      }
+    }
+    return false;
+  }
+  const phrase = words.map((w) => w.toLowerCase()).join(" ");
+  for (const text of texts) {
+    const joined = ttsEchoTokens(text).join(" ");
+    if (
+      joined === phrase ||
+      joined.startsWith(`${phrase} `) ||
+      joined.endsWith(` ${phrase}`) ||
+      joined.includes(` ${phrase} `)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE = /^[\s.,!?;:'"“”‘’()[\]-]+|[\s.,!?;:'"“”‘’()[\]-]+$/g;
+const AMBIENT_SPEECH_STOP_RE =
+  /^(?:(?:hey|ok|okay|alright|all\s+right|please|no|wait|hold\s+on|yo)(?:[\s,!?:;]+))?(?:stop(?:[\s,!?:;]+stop){1,2}|stop(?:\s+(?:talking|reading(?:\s+that)?|speaking|it))?|you\s+can\s+stop(?:\s+(?:talking|reading|speaking|now))?|(?:that['’]?s|thats)\s+enough|be\s+quiet|quiet|shut\s+up|hush|shush|cancel\s+speech)(?:[\s,!?:;]+please)?$/i;
+
+const BLEED_STOP_BLOCKED_PREV_WORDS = new Set([
+  "don't", "dont", "didn't", "didnt", "can't", "cant", "won't", "wont",
+  "wouldn't", "couldn't", "shouldn't", "never", "not", "to", "a", "an", "the",
+  "my", "your", "his", "her", "our", "their", "will", "would", "should", "could",
+  "did", "do", "does",
+]);
+
+function stripTrailingWakeVocative(clean: string, wakePhrase?: string | null): string | null {
+  const words = normalizeCustomWakeWords(wakePhrase ?? undefined);
+  if (!words) return null;
+  let pattern: string;
+  if (words.length === 1) {
+    const canonical = words[0].toLowerCase();
+    const candidates = [
+      canonical,
+      ...(WAKE_WORD_ALIASES[canonical] ?? []),
+      ...(GREETING_WAKE_WORD_ALIASES[canonical] ?? []),
+    ]
+      .sort((a, b) => b.length - a.length)
+      .map(escapeWakeRegex);
+    pattern = `(?:hey\\s+)?(?:${candidates.join("|")})`;
+  } else {
+    pattern = words.map((w) => escapeWakeRegex(w.toLowerCase())).join("[\\s,!?:;]+");
+  }
+  const re = new RegExp(`(?:[\\s,!?:;\\u2014\\u2013-]+)${pattern}(?:[\\s,!?:;]+please)?$`, "i");
+  const m = re.exec(clean);
+  if (!m) return null;
+  const head = clean.slice(0, m.index).replace(AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE, "").trim();
+  return head || null;
+}
+
+function matchAmbientSpeechStopDetail(
+  text: string,
+  opts?: { wakePhrase?: string | null },
+): { matched: boolean; hasWakeWord: boolean } {
+  const clean = String(text || "")
+    .replace(AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return { matched: false, hasWakeWord: false };
+  if (AMBIENT_SPEECH_STOP_RE.test(clean)) return { matched: true, hasWakeWord: false };
+  if (opts?.wakePhrase) {
+    const withoutVocative = stripTrailingWakeVocative(clean, opts.wakePhrase);
+    if (withoutVocative && AMBIENT_SPEECH_STOP_RE.test(withoutVocative)) {
+      return { matched: true, hasWakeWord: true };
+    }
+    const wake = matchWakeWord(clean, opts.wakePhrase);
+    if (wake.matched && !wake.bareWake) {
+      const stripped = wake.strippedText
+        .replace(AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (stripped && AMBIENT_SPEECH_STOP_RE.test(stripped)) {
+        return { matched: true, hasWakeWord: true };
+      }
+    }
+  }
+  return { matched: false, hasWakeWord: false };
+}
+
+/**
+ * True when an utterance is a short, unambiguous speech-stop command ("stop", "stop talking",
+ * "be quiet", "okay stop", "stop, Flint", etc.). Anchored at both ends so longer background
+ * sentences never match.
+ */
+export function matchAmbientSpeechStop(text: string, opts?: { wakePhrase?: string | null }): boolean {
+  return matchAmbientSpeechStopDetail(text, opts).matched;
+}
+
+function matchesStandaloneTtsClause(text: string, recentTtsTexts: readonly string[]): boolean {
+  const norm = ttsEchoTokens(text).join(" ");
+  if (!norm || recentTtsTexts.length === 0) return false;
+  for (const tts of recentTtsTexts) {
+    for (const sentence of String(tts || "").split(/[.!?;:\n]+/)) {
+      if (ttsEchoTokens(sentence).join(" ") === norm) return true;
+      for (const clause of sentence.split(/(?:,\s+|[\u2014\u2013]+)/)) {
+        if (ttsEchoTokens(clause).join(" ") === norm) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function startsWithContiguousTtsRun(
+  bleedTokens: readonly string[],
+  recentTtsTexts: readonly string[],
+  minRun = 3,
+): boolean {
+  if (bleedTokens.length < minRun) return false;
+  for (const tts of recentTtsTexts) {
+    const ttsTokens = ttsEchoTokens(tts);
+    if (ttsTokens.length < minRun) continue;
+    for (let j = 0; j <= ttsTokens.length - minRun; j++) {
+      let k = 0;
+      while (k < minRun && bleedTokens[k] === ttsTokens[j + k]) {
+        k += 1;
+      }
+      if (k === minRun) return true;
+    }
+  }
+  return false;
+}
+
+const STOP_FILLER_TOKENS = new Set([
+  "hey", "ok", "okay", "alright", "all", "right", "please", "no", "wait", "hold", "on", "yo",
+  "you", "can", "it", "that", "that's", "thats", "be", "now",
+]);
+
+function isStopPhraseAbsentFromTts(
+  stopPart: string,
+  spokenTokens: ReadonlySet<string>,
+  spokenJoined: ReadonlyArray<string>,
+): boolean {
+  const tokens = ttsEchoTokens(stopPart);
+  if (tokens.length === 0) return false;
+  if (tokens.length === 1) {
+    return !spokenTokens.has(tokens[0]);
+  }
+  const phrase = tokens.join(" ");
+  for (const joined of spokenJoined) {
+    if (
+      joined === phrase ||
+      joined.startsWith(`${phrase} `) ||
+      joined.endsWith(` ${phrase}`) ||
+      joined.includes(` ${phrase} `)
+    ) {
+      return false;
+    }
+  }
+  const coreTokens = tokens.filter((t) => !STOP_FILLER_TOKENS.has(t));
+  if (coreTokens.length === 0) return false;
+  return coreTokens.some((t) => !spokenTokens.has(t));
+}
+
+function isLikelyBleedFragment(bleedPart: string, spokenTokens: ReadonlySet<string>): boolean {
+  const tokens = ttsEchoTokens(bleedPart);
+  if (tokens.length === 0) return false;
+  let matched = 0;
+  let hasContentMatch = false;
+  for (const tok of tokens) {
+    if (spokenTokens.has(tok)) {
+      matched += 1;
+      if (tok.length >= 3 && !TTS_ECHO_STOPWORDS.has(tok) && !BLEED_STOP_BLOCKED_PREV_WORDS.has(tok)) {
+        hasContentMatch = true;
+      }
+    }
+  }
+  if (!hasContentMatch) return false;
+  if (tokens.length <= 2) return matched === tokens.length;
+  return matched / tokens.length >= 0.75;
+}
+
+/**
+ * True when an utterance is a clean speech-stop command OR a speech-stop command preceded/followed
+ * by TTS echo bleed from `recentTtsTexts` (while rejecting TTS self-echoes that already contain
+ * the stop phrase and rejecting unaddressed room chatter).
+ */
+export function matchAmbientSpeechStopWithTtsBleed(
+  text: string,
+  recentTtsTexts: readonly string[],
+  opts?: { wakePhrase?: string | null; allowLeadingStopBleed?: boolean },
+): boolean {
+  const direct = matchAmbientSpeechStopDetail(text, opts);
+  if (direct.matched) {
+    // Require a wake word if recent TTS itself spoke the same standalone stop sentence/clause.
+    if (!direct.hasWakeWord && matchesStandaloneTtsClause(text, recentTtsTexts)) {
+      return false;
+    }
+    return true;
+  }
+  if (recentTtsTexts.length === 0) return false;
+
+  const trimmed = String(text || "").trim();
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length < 2) return false;
+
+  const spokenJoined = recentTtsTexts.map((t) => ttsEchoTokens(t).join(" ")).filter(Boolean);
+  const spokenTokens = new Set(recentTtsTexts.flatMap((t) => ttsEchoTokens(t)));
+  if (spokenTokens.size === 0) return false;
+
+  const maxStopWords = Math.min(6, words.length - 1);
+
+  // Check trailing stop command after TTS bleed (e.g., "all three modules. Stop." or "three modules, stop talking").
+  for (let k = maxStopWords; k >= 1; k--) {
+    const bleedPart = words.slice(0, words.length - k).join(" ");
+    const stopPart = words.slice(words.length - k).join(" ");
+    if (!matchAmbientSpeechStop(stopPart, opts)) continue;
+    const hasSentenceBreak = /[.!?]["')\]]*$/.test(bleedPart);
+    if (!hasSentenceBreak) {
+      const bleedTokens = ttsEchoTokens(bleedPart);
+      const prevToken = bleedTokens[bleedTokens.length - 1] ?? "";
+      if (BLEED_STOP_BLOCKED_PREV_WORDS.has(prevToken)) continue;
+    }
+    if (!isStopPhraseAbsentFromTts(stopPart, spokenTokens, spokenJoined)) continue;
+    if (isLikelyBleedFragment(bleedPart, spokenTokens)) return true;
+  }
+
+  // Check leading stop command followed by a sentence break and an opening 3+ token contiguous TTS bleed run
+  // (e.g., "Stop. The tests passed across all three modules."), never swallowing corrections like "Stop. Don't use the staging server.".
+  if (opts?.allowLeadingStopBleed !== false) {
+    for (let k = maxStopWords; k >= 1; k--) {
+      const stopPart = words.slice(0, k).join(" ");
+      const bleedPart = words.slice(k).join(" ");
+      if (!/[.!?]["')\]]*$/.test(stopPart)) continue;
+      if (!matchAmbientSpeechStop(stopPart, opts)) continue;
+      const bleedTokens = ttsEchoTokens(bleedPart);
+      if (!startsWithContiguousTtsRun(bleedTokens, recentTtsTexts, 3)) continue;
+      if (!isStopPhraseAbsentFromTts(stopPart, spokenTokens, spokenJoined)) continue;
+      if (isLikelyBleedFragment(bleedPart, spokenTokens)) return true;
+    }
+  }
+
+  return false;
+}
+
+const LIVE_AMBIENT_PAUSE_RE =
+  /^(?:(?:hey|ok|okay|alright|all\s+right|no|wait|hold\s+on|please|thanks|thank\s+you)(?:[\s,!?:;]+)){0,2}(?:pause(?:\s+(?:live|voice|listening|mode))?|(?:(?:go(?:\s+back)?|back|switch|return|enter|into)\s+(?:to\s+|into\s+)?)?stand\s*by(?:\s+mode)?|go(?:\s+back)?\s+to\s+sleep|sleep\s+mode|that(?:'?s|\s+is)\s+(?:all|it))(?:[\s,!?:;]+(?:for\s+now|please|thanks|thank\s+you)){0,2}$/i;
+
+/**
+ * True when an utterance in Ambient Live mode is an explicit standalone pause/standby command
+ * ("pause", "standby", "go to standby", "back to standby", "go back to standby", "that's all",
+ * "that's it", "go to sleep", optionally wake-prefixed or wake-suffixed). Rejects questions
+ * ending in "?" and lone "sleep", and anchors at both ends so contextual sentences never false-trigger.
+ */
+export function matchLiveAmbientPauseCommand(text: string, wakePhrase?: string): boolean {
+  const raw = String(text || "").trim();
+  if (!raw || /\?\s*$/.test(raw)) return false;
+  const clean = raw
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return false;
+  if (LIVE_AMBIENT_PAUSE_RE.test(clean)) return true;
+
+  if (wakePhrase) {
+    const withoutTrailingWake = stripTrailingWakeVocative(clean, wakePhrase);
+    if (withoutTrailingWake && LIVE_AMBIENT_PAUSE_RE.test(withoutTrailingWake)) {
+      return true;
+    }
+
+    const wake = matchWakeWord(clean, wakePhrase);
+    if (wake.matched && !wake.bareWake && wake.strippedText) {
+      const strippedClean = wake.strippedText
+        .replace(/[\u2018\u2019]/g, "'")
+        .replace(AMBIENT_SPEECH_STOP_EDGE_PUNCT_RE, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (strippedClean && LIVE_AMBIENT_PAUSE_RE.test(strippedClean)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+const WAKE_SENTENCE_BOUNDARY = `(?:^|[.!?]+["')\\]]*\\s+)["'(\\[\\s]*`;
+const WAKE_CLAUSE_BOUNDARY = `(?:[,;]+["')\\]]*\\s+|[\\u2014\\u2013]+["')\\]]*\\s*|\\s+-\\s+)["'(\\[\\s]*`;
+const WAKE_GREETING_SEP = `(?:[,!?:;.\\u2014\\u2013\\-]*\\s+|[,!?:;\\u2014\\u2013]+\\s*)`;
+const WAKE_SENTENCE_GREETINGS = `(?:hey|hi|yo|okay|ok|hello|alright|all\\s+right|um|uh)`;
+const WAKE_EXPLICIT_GREETINGS = `(?:hey|okay|ok|yo)`;
+const WAKE_TRAILING_BOUNDARY = `(?=$|[\\s,!?:;.\\u2014\\u2013)\\]"]|-(?:\\s|$))(?:[\\s,!?:;.\\u2014\\u2013)\\]"]+|-(?:\\s+|$))*`;
+
+/**
+ * Match a single-word wake name (bare or greeted at sentence start, or explicitly greeted after a
+ * clause boundary such as `,`, `;`, `—`, `–`, or ` - `) or a 2-to-3-word custom wake phrase at
+ * sentence start.
+ */
+export function matchWakeWord(text: string, wakePhrase?: string): WakeWordMatch {
+  const raw = String(text || "").trim();
+  if (!raw || !wakePhrase) {
+    return { matched: false, bareWake: false, strippedText: "" };
+  }
+
+  const words = normalizeCustomWakeWords(wakePhrase);
+  if (!words) {
+    return { matched: false, bareWake: false, strippedText: "" };
+  }
+
+  let wakeRe: RegExp;
+  if (words.length === 1) {
+    const canonical = words[0].toLowerCase();
+    const primaryCandidates = [canonical, ...(WAKE_WORD_ALIASES[canonical] ?? [])]
+      .sort((a, b) => b.length - a.length)
+      .map(escapeWakeRegex);
+    const greetingOnlyCandidates = (GREETING_WAKE_WORD_ALIASES[canonical] ?? [])
+      .slice()
+      .sort((a, b) => b.length - a.length)
+      .map(escapeWakeRegex);
+    const primaryPattern = primaryCandidates.join("|");
+    const branches = [
+      // Sentence-start canonical name or high-confidence alias (optional greeting/filler).
+      `${WAKE_SENTENCE_BOUNDARY}(?:${WAKE_SENTENCE_GREETINGS}${WAKE_GREETING_SEP})?(?:${primaryPattern})`,
+      // Clause-boundary explicit greeting restricted to canonical name + main aliases only.
+      `${WAKE_CLAUSE_BOUNDARY}${WAKE_EXPLICIT_GREETINGS}${WAKE_GREETING_SEP}(?:${primaryPattern})`,
+    ];
+    if (greetingOnlyCandidates.length > 0) {
+      // Borderline homophones/possessives require sentence start + explicit greeting with space (never "Okay, Flint's ...").
+      branches.push(
+        `${WAKE_SENTENCE_BOUNDARY}${WAKE_EXPLICIT_GREETINGS}\\s+(?:${greetingOnlyCandidates.join("|")})`,
+      );
+    }
+    wakeRe = new RegExp(`(?:${branches.map((b) => `(?:${b})`).join("|")})${WAKE_TRAILING_BOUNDARY}`, "i");
+  } else {
+    const corePattern = words
+      .map((w) => escapeWakeRegex(w.toLowerCase()))
+      .join("(?:[,!?:;\\u2014\\u2013\\-]*\\s+|[,!?:;\\u2014\\u2013]+\\s*)");
+    wakeRe = new RegExp(`${WAKE_SENTENCE_BOUNDARY}${corePattern}${WAKE_TRAILING_BOUNDARY}`, "i");
+  }
+
+  const match = wakeRe.exec(raw);
+  if (!match) {
+    return { matched: false, bareWake: false, strippedText: "" };
+  }
+
+  const rest = raw.slice(match.index + match[0].length).trim();
+  if (!rest || !/[\p{L}\p{N}]/u.test(rest)) {
+    return { matched: true, bareWake: true, strippedText: "" };
+  }
+  return { matched: true, bareWake: false, strippedText: rest };
+}
+
+type HotkeyTargetLike = {
+  tagName?: string;
+  isContentEditable?: boolean;
+  getAttribute?: (name: string) => string | null;
+  closest?: (selector: string) => unknown;
+  parentElement?: HotkeyTargetLike | null;
+} | null;
+
+export type AmbientWakeHotkeyEvent = {
+  key: string;
+  code?: string;
+  altKey: boolean;
+  shiftKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  repeat?: boolean;
+  defaultPrevented?: boolean;
+  target?: unknown;
+};
+
+function isEditableOrDialogElement(el: HotkeyTargetLike): boolean {
+  let cur: HotkeyTargetLike = el;
+  while (cur) {
+    const tag = typeof cur.tagName === "string" ? cur.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || tag === "select") return true;
+    if (cur.isContentEditable) return true;
+    const ce = cur.getAttribute?.("contenteditable");
+    if (ce !== null && ce !== undefined && ce.toLowerCase() !== "false") return true;
+    const role = cur.getAttribute?.("role");
+    if (role && role.toLowerCase() === "dialog") return true;
+    if (typeof cur.closest === "function") {
+      if (cur.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="dialog"]')) {
+        return true;
+      }
+      return false;
+    }
+    cur = cur.parentElement ?? null;
+  }
+  return false;
+}
+
+/** True when a keydown event is an unblocked `Alt+Shift+V` ambient wake/standby or speech-stop hotkey. */
+export function shouldHandleAmbientWakeHotkey(
+  e: AmbientWakeHotkeyEvent,
+  activeElement?: unknown,
+): boolean {
+  if (e.defaultPrevented || e.repeat) return false;
+  if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey) return false;
+  const isV = e.code === "KeyV" || String(e.key || "").toLowerCase() === "v";
+  if (!isV) return false;
+  if (isEditableOrDialogElement((e.target ?? null) as HotkeyTargetLike)) return false;
+  if (isEditableOrDialogElement((activeElement ?? null) as HotkeyTargetLike)) return false;
+  return true;
+}
+
+/** True when a keydown event is an unblocked `Alt+Shift+M` mute/unmute hotkey. */
+export function shouldHandleVoiceMuteHotkey(
+  e: AmbientWakeHotkeyEvent,
+  activeElement?: unknown,
+): boolean {
+  if (e.defaultPrevented || e.repeat) return false;
+  if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey) return false;
+  const isM = e.code === "KeyM" || String(e.key || "").toLowerCase() === "m";
+  if (!isM) return false;
+  if (isEditableOrDialogElement((e.target ?? null) as HotkeyTargetLike)) return false;
+  if (isEditableOrDialogElement((activeElement ?? null) as HotkeyTargetLike)) return false;
+  return true;
+}
+
+export type VoiceEarconKind =
+  | "ready"
+  | "sent"
+  | "chunk"
+  | "paused"
+  | "sleep"
+  | "stopped"
+  | "update"
+  | "error";
+
+/**
+ * Play a synthesized Web Audio earcon through an already-unlocked AudioContext.
+ * Connects to `opts.destination` (shared gain/compressor bus) when provided, else `ctx.destination`.
  * Returns true if scheduled, false if disabled or unsupported (never throws).
  */
 export function playVoiceEarcon(
   ctx: AudioContext | null | undefined,
   kind: VoiceEarconKind,
-  opts: { enabled?: boolean } = {},
+  opts: { enabled?: boolean; destination?: AudioNode | null } = {},
 ): boolean {
   if (opts.enabled === false) return false;
   if (!ctx || ctx.state !== "running") return false;
@@ -444,41 +2167,76 @@ export function playVoiceEarcon(
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
-    osc.type = "sine";
+    const dest = opts.destination ?? ctx.destination;
+    osc.type = kind === "stopped" ? "triangle" : "sine";
 
-    let duration = 0.065;
+    let duration = 0.08;
     if (kind === "ready") {
       osc.frequency.setValueAtTime(520, now);
-      osc.frequency.exponentialRampToValueAtTime(680, now + 0.06);
+      osc.frequency.exponentialRampToValueAtTime(740, now + 0.065);
       gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.045, now + 0.012);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.075);
-      duration = 0.08;
+      gain.gain.linearRampToValueAtTime(0.11, now + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.08);
+      duration = 0.085;
     } else if (kind === "sent") {
-      osc.frequency.setValueAtTime(580, now);
-      osc.frequency.exponentialRampToValueAtTime(840, now + 0.055);
+      osc.frequency.setValueAtTime(600, now);
+      osc.frequency.exponentialRampToValueAtTime(880, now + 0.055);
       gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.05, now + 0.01);
+      gain.gain.linearRampToValueAtTime(0.11, now + 0.01);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.07);
       duration = 0.075;
     } else if (kind === "chunk") {
       osc.frequency.setValueAtTime(640, now);
       gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.025, now + 0.008);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.04);
-      duration = 0.045;
+      gain.gain.linearRampToValueAtTime(0.085, now + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.042);
+      duration = 0.048;
+    } else if (kind === "sleep") {
+      // Gentle descending two-tone contour signaling standby sleep.
+      osc.frequency.setValueAtTime(520, now);
+      osc.frequency.setValueAtTime(360, now + 0.065);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.1, now + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
+      duration = 0.145;
+    } else if (kind === "stopped") {
+      // Crisp low-mid muted thud confirming speech stop / barge-in.
+      osc.frequency.setValueAtTime(260, now);
+      osc.frequency.exponentialRampToValueAtTime(140, now + 0.055);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.12, now + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.065);
+      duration = 0.07;
+    } else if (kind === "update") {
+      // Soft rising double-chime for pending background updates.
+      osc.frequency.setValueAtTime(660, now);
+      osc.frequency.setValueAtTime(880, now + 0.075);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.1, now + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.015, now + 0.068);
+      gain.gain.linearRampToValueAtTime(0.105, now + 0.085);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.15);
+      duration = 0.155;
+    } else if (kind === "error") {
+      // Soft descending minor third for errors / drops.
+      osc.frequency.setValueAtTime(440, now);
+      osc.frequency.setValueAtTime(370, now + 0.06);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.11, now + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.13);
+      duration = 0.135;
     } else {
       // paused / muted
       osc.frequency.setValueAtTime(540, now);
       osc.frequency.exponentialRampToValueAtTime(390, now + 0.065);
       gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.04, now + 0.012);
+      gain.gain.linearRampToValueAtTime(0.1, now + 0.012);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.075);
       duration = 0.08;
     }
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(dest);
     osc.start(now);
     osc.stop(now + duration);
     osc.onended = () => {
@@ -1063,6 +2821,11 @@ export type UnsolicitedWakePlan =
       action: "none";
       nextSuppressed: boolean;
       nextBaseline: VoiceListeningBaseline | null;
+      /** Speakable unsolicited message IDs held until the user finishes speaking/settling or cooldown passes. */
+      deferredIds?: string[];
+      deferReason?: "user_active" | "quiet_settle" | "cooldown";
+      /** Recommended delay (ms) before re-evaluating a time-gated deferral. */
+      retryAfterMs?: number;
     }
   | {
       action: "arm";
@@ -1070,11 +2833,15 @@ export type UnsolicitedWakePlan =
       trackerBaseline: VoiceListeningBaseline;
       nextSuppressed: false;
       nextBaseline: VoiceListeningBaseline;
+      /** Highest priority (0 | 1 | 2) among the speakable bubbles being armed (tail_bubble only). */
+      highestPriority?: VoiceUpdatePriority;
     };
 
 /**
  * Decide whether an idle listening workspace Voice Mode session should auto-arm TTS
  * for an unsolicited wake (async worker update, resolved decision, or another client's turn).
+ * Protects active user speech, drafts, and a post-speech quiet-settle grace window, and filters
+ * routine orchestrator chatter under quiet/summary verbosity tiers.
  */
 export function planUnsolicitedWake(opts: {
   isWorkspaceSession: boolean;
@@ -1086,6 +2853,20 @@ export function planUnsolicitedWake(opts: {
   speechCandidate?: boolean;
   /** True when the user has an accumulated or paused ramble draft waiting to be sent. */
   hasDraft?: boolean;
+  /** Timestamp when user microphone speech last stopped (without submitting), for quiet-settle protection. */
+  lastUserSpeechAtMs?: number | null;
+  /** Current clock timestamp in ms (defaults to Date.now()). */
+  nowMs?: number;
+  /** Post-speech quiet-settle grace window in ms (defaults to VOICE_QUIET_SETTLE_MS = 1500ms). */
+  quietSettleMs?: number;
+  /** True when the active thread is an orchestrator thread. */
+  isOrchestratorThread?: boolean;
+  /** Effective spoken verbosity for triage filtering (defaults to "full" when omitted). */
+  verbosity?: VoiceVerbosity;
+  /** Timestamp of the last unsolicited heads-up spoken in quiet mode (for orchestrator burst cooldown). */
+  lastHeadsUpAtMs?: number | null;
+  /** Orchestrator quiet-mode heads-up cooldown in ms (defaults to VOICE_ORCHESTRATOR_HEADSUP_COOLDOWN_MS = 60s). */
+  headsUpCooldownMs?: number;
   isBlocked: boolean;
   transcriptReady: boolean;
   suppressed: boolean;
@@ -1127,21 +2908,84 @@ export function planUnsolicitedWake(opts: {
     return { action: "none", nextSuppressed: true, nextBaseline: opts.baseline };
   }
 
-  if (
-    opts.awaitingReply ||
-    opts.voiceState !== "listening" ||
-    opts.transcribingOrSubmitting ||
-    opts.heardSpeech ||
-    opts.speechCandidate ||
-    opts.hasDraft
-  ) {
-    return { action: "none", nextSuppressed: false, nextBaseline: opts.baseline };
+  const verbosity: VoiceVerbosity = opts.verbosity ?? "full";
+  const isOrch = Boolean(opts.isOrchestratorThread);
+  const nowMs = opts.nowMs ?? Date.now();
+  const quietSettleMs = Math.max(0, opts.quietSettleMs ?? VOICE_QUIET_SETTLE_MS);
+  const headsUpCooldownMs = Math.max(0, opts.headsUpCooldownMs ?? VOICE_ORCHESTRATOR_HEADSUP_COOLDOWN_MS);
+
+  const { reconciled, newTail } = reconcileListeningBaseline(opts.baseline, opts.assistantMessages);
+
+  // Triage new tail bubbles against the active verbosity tier.
+  const screenOnlyIds = new Set<string>();
+  const speakableTail: Array<{ msg: VoiceAssistantMessage; priority: VoiceUpdatePriority }> = [];
+  for (const m of newTail) {
+    if (stripMarkdownForSpeech(m.text).length === 0) {
+      screenOnlyIds.add(m.id);
+      continue;
+    }
+    const cls = classifyVoiceUpdate({
+      text: m.text,
+      userInitiated: false,
+      isOrchestratorThread: isOrch,
+    });
+    const delivery = resolveVoiceUpdateDelivery(cls, verbosity);
+    if (delivery === "screen_only") {
+      screenOnlyIds.add(m.id);
+    } else {
+      speakableTail.push({ msg: m, priority: cls.priority });
+    }
   }
 
-  const { reconciled, hasSpeakableNewTail } = reconcileListeningBaseline(opts.baseline, opts.assistantMessages);
+  const speakableIds = speakableTail.map((entry) => entry.msg.id);
+  const highestPriority: VoiceUpdatePriority | undefined =
+    speakableTail.length > 0
+      ? (Math.min(...speakableTail.map((entry) => entry.priority)) as VoiceUpdatePriority)
+      : undefined;
+
+  const userActive = Boolean(
+    opts.awaitingReply ||
+      opts.voiceState !== "listening" ||
+      opts.transcribingOrSubmitting ||
+      opts.heardSpeech ||
+      opts.speechCandidate ||
+      opts.hasDraft,
+  );
+  if (userActive) {
+    return {
+      action: "none",
+      nextSuppressed: false,
+      nextBaseline: opts.baseline,
+      ...(speakableIds.length > 0 ? { deferredIds: speakableIds, deferReason: "user_active" as const } : {}),
+    };
+  }
+
+  // Respect quiet-settle grace window right after user speech stops so brief mid-thought pauses are never hijacked.
+  const settleRemainingMs =
+    typeof opts.lastUserSpeechAtMs === "number" && Number.isFinite(opts.lastUserSpeechAtMs)
+      ? Math.max(0, quietSettleMs - Math.max(0, nowMs - opts.lastUserSpeechAtMs))
+      : 0;
+  if (settleRemainingMs > 0) {
+    return {
+      action: "none",
+      nextSuppressed: false,
+      nextBaseline: reconciled,
+      ...(speakableIds.length > 0
+        ? {
+            deferredIds: speakableIds,
+            deferReason: "quiet_settle" as const,
+            retryAfterMs: settleRemainingMs,
+          }
+        : {}),
+    };
+  }
 
   // Path A: workspace session transitioned idle -> working on its own.
+  // In orchestrator quiet/summary modes, hold off on killing the mic until the actual reply lands so P2 chatter stays screen-only.
   if (!opts.prevIsChatActive && opts.isChatActive) {
+    if (isOrch && verbosity !== "full") {
+      return { action: "none", nextSuppressed: false, nextBaseline: reconciled };
+    }
     return {
       action: "arm",
       reason: "working_wake",
@@ -1151,18 +2995,91 @@ export function planUnsolicitedWake(opts: {
     };
   }
 
-  // Path B: fast wake / post-idle assistant bubble appended after baseline without observing working.
-  if (!opts.isChatActive && hasSpeakableNewTail) {
+  // Path B: fast wake / post-idle assistant bubble appended after baseline.
+  if (!opts.isChatActive && newTail.length > 0) {
+    if (speakableTail.length === 0) {
+      // Every new bubble was screen-only (e.g. routine chatter/heartbeat): advance baseline silently without arming TTS.
+      return {
+        action: "none",
+        nextSuppressed: false,
+        nextBaseline: createListeningBaseline(opts.assistantMessages),
+      };
+    }
+
+    // In quiet mode, throttle P1 bursts behind the orchestrator cooldown while letting P0 blockers/decisions bypass.
+    if (
+      verbosity === "quiet" &&
+      highestPriority !== 0 &&
+      typeof opts.lastHeadsUpAtMs === "number" &&
+      Number.isFinite(opts.lastHeadsUpAtMs)
+    ) {
+      const cooldownRemainingMs = Math.max(0, headsUpCooldownMs - Math.max(0, nowMs - opts.lastHeadsUpAtMs));
+      if (cooldownRemainingMs > 0) {
+        return {
+          action: "none",
+          nextSuppressed: false,
+          nextBaseline: reconciled,
+          deferredIds: speakableIds,
+          deferReason: "cooldown",
+          retryAfterMs: cooldownRemainingMs,
+        };
+      }
+    }
+
+    // Exclude any interleaved screen-only bubbles from trackerBaseline so stepReplyTracker speaks only triage-approved bubbles.
+    const trackerBaseline: VoiceListeningBaseline =
+      screenOnlyIds.size > 0
+        ? {
+            baselineIds: new Set([...reconciled.baselineIds, ...screenOnlyIds]),
+            baselineTexts: [...reconciled.baselineTexts],
+          }
+        : reconciled;
+
     return {
       action: "arm",
       reason: "tail_bubble",
-      trackerBaseline: reconciled,
+      trackerBaseline,
       nextSuppressed: false,
       nextBaseline: reconciled,
+      highestPriority,
     };
   }
 
   return { action: "none", nextSuppressed: false, nextBaseline: reconciled };
+}
+
+/**
+ * Collect the new assistant bubbles produced in the current turn after the tracker's baseline
+ * (handling ID rewrites and Load-earlier prepends identically to `stepReplyTracker`).
+ */
+export function collectTurnAssistantBubbles(
+  tracker: VoiceReplyTracker,
+  assistantMessages: ReadonlyArray<VoiceAssistantMessage>,
+): VoiceAssistantMessage[] {
+  const baselineIds = new Set(tracker.baselineIds);
+  const lastBaselineIdx = reconcileBaselineIndex(assistantMessages, baselineIds, tracker.baselineTexts);
+  let startIdx = lastBaselineIdx + 1;
+  if (lastBaselineIdx === -1 && tracker.nudgeTailId) {
+    const nudgeIdx = assistantMessages.findIndex((m) => m.id === tracker.nudgeTailId);
+    if (nudgeIdx >= 0) startIdx = Math.max(startIdx, nudgeIdx);
+  }
+  const eligible = assistantMessages.slice(startIdx);
+  if (!tracker.nudgeTailId) {
+    return eligible.filter((m) => m.text.trim().length > 0);
+  }
+  const out: VoiceAssistantMessage[] = [];
+  for (const m of eligible) {
+    if (m.id === tracker.nudgeTailId) {
+      const startOff = tracker.spokenOffsets.get(m.id) ?? 0;
+      const tail = m.text.slice(startOff);
+      if (tail.trim().length > 0) {
+        out.push({ ...m, text: tail });
+      }
+    } else if (m.text.trim().length > 0) {
+      out.push(m);
+    }
+  }
+  return out;
 }
 
 /**

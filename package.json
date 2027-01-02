@@ -1,6 +1,6 @@
 {
   "name": "stranger-agents",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Self-hosted AI chat workspace with artifacts, plugins, skills, and optional semantic memory.",
   "license": "GPL-2.0-or-later",
   "repository": {
@@ -24,6 +24,12 @@
     "start": "node server.mjs",
     "lint": "eslint",
     "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts test/*.test.mjs",
+    "test:voice": "node --experimental-strip-types --no-warnings --test test/voice*.test.ts test/live-dictation.test.ts test/webrtc-realtime.test.ts",
+    "test:voice:e2e": "node --experimental-strip-types --no-warnings --import ./test/e2e/helpers/register-ts.mjs --test test/e2e/voice-ux.e2e.test.ts",
+    "test:sessions": "node --experimental-strip-types --no-warnings --test test/session-*.test.ts test/herdr-*.test.ts",
+    "test:orchestrator": "node --experimental-strip-types --no-warnings --test test/orchestrator*.test.ts test/action-cards.test.ts",
+    "test:jobs": "node --experimental-strip-types --no-warnings --test test/jobs-*.test.ts test/jail-escape.test.ts",
+    "test:gateway": "npm --prefix plugins/gateway test",
     "cli": "node bin/agents-cli.mjs",
     "install:native": "/usr/bin/npm install",
     "rebuild:native": "/usr/bin/npm rebuild better-sqlite3",

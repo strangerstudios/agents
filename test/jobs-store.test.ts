@@ -1,8 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import Database from "better-sqlite3";
 import {
   aggregateChildren,
@@ -30,12 +27,11 @@ import {
 } from "../lib/jobs/store.ts";
 
 function freshDb() {
-  const dir = mkdtempSync(join(tmpdir(), "jobs-store-"));
-  const db = new Database(join(dir, "agents.db"));
+  const db = new Database(":memory:");
   db.pragma("foreign_keys = ON");
   ensureJobsSchema(db);
   ensureJobsSchema(db); // idempotent
-  return { db, cleanup: () => { db.close(); rmSync(dir, { recursive: true, force: true }); } };
+  return { db, cleanup: () => { db.close(); } };
 }
 
 const LEASE = 60_000;

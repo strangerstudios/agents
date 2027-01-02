@@ -1447,8 +1447,11 @@ export async function handleTurn({ deployment, context, text, userText = text, i
 
   // platformClient is the platform-agnostic messenger; slackClient kept as a
   // back-compat alias so any unported caller still works.
+  // X has no thumbs-up reaction confirmation, and conversational tweets that
+  // also ask for an image/video must reach the LLM so it can answer and invoke
+  // run_skill in the same turn — skip detectSkillIntent on X.
   const skillClient = platformClient || slackClient;
-  if (skillClient && deployment?.skills?.dir) {
+  if (skillClient && deployment?.skills?.dir && context.platform !== "x") {
     const skillResult = await detectSkillIntent({
       deployment, context, acl, text, history: effectiveHistory, client: skillClient,
     });
@@ -1467,11 +1470,16 @@ export async function handleTurn({ deployment, context, text, userText = text, i
   }
 
   // Parser-miss guard: a !skill/!workflow command reaching the LLM means no
-  // deterministic handler ran it (no client on this path, or the command was
-  // mangled). Tell the model so it never claims a run started or invents a
-  // skill catalog.
+  // deterministic handler ran it (no client on this path, X skips bang/NL
+  // interception, or the command was mangled). Tell the model so it never
+  // claims a run started or invents a skill catalog.
   if (isBangCommand(text)) {
-    text = `${text}\n\n[SYSTEM NOTE: The !-command above was NOT executed — no skill or workflow ran and no live skill list is available on this path. If the syntax looks wrong, suggest the corrected \`!skill run <name> PARAM=value\` form. Never claim a skill is running and never invent a list of available skills.]`;
+    const bangNote = context.platform === "x"
+      ? (skillClient && acl?.skills?.enabled
+          ? "[SYSTEM NOTE: `!skill` / `!workflow` bang commands do not run deterministically on X. To run a permitted skill on X, invoke the `run_skill` tool directly (never claim a run started unless `run_skill` returns `started: true`, and never invent a list of available skills).]"
+          : "[SYSTEM NOTE: The !-command above was NOT executed — skills are not available on this path. Never claim a skill is running and never invent a list of available skills.]")
+      : "[SYSTEM NOTE: The !-command above was NOT executed — no skill or workflow ran and no live skill list is available on this path. If the syntax looks wrong, suggest the corrected `!skill run <name> PARAM=value` form. Never claim a skill is running and never invent a list of available skills.]";
+    text = `${text}\n\n${bangNote}`;
   }
 
   const isPeerTurn = Boolean(context.peerTrigger);

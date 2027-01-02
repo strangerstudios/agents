@@ -58,7 +58,7 @@ secrets. `.env.local` loads before `.env`; both are git-ignored. Main vars:
 - `DISCORD_BOT_WHITELIST` — comma-separated bot ids the bot may converse with (optional)
 - `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GOOGLE_AI_API_KEY` /
   `OPENAI_COMPATIBLE_BASE_URL` + `OPENAI_COMPATIBLE_API_KEY`
-- `AUTOMEM_ENDPOINT` / `AUTOMEM_API_KEY`
+- `AUTOMEM_ENDPOINT` / `AUTOMEM_API_KEY` (skill runs get a scoped proxy instead; see [Skill memory scoping](#skill-memory-scoping))
 - `MESSAGES_DB_PATH`
 - `STRANGER_AGENTS_GATEWAY_RELEVANCE_GATE` — opt-in (`on`); see [Relevance gate](#relevance-gate)
 - `WALKIE_DISABLE_FLAG` — walkie soft kill-switch flag file (default `data/walkie.disabled`); see [Walkie hot-toggle](#walkie-hot-toggle)
@@ -84,7 +84,7 @@ context:
   input_budget_tokens: 128000
   reserve_tokens: 16384
   keep_recent_tokens: 20000
-  compaction_model: google/gemini-3.1-flash-lite-preview  # or "same" to use the active chat model
+  compaction_model: google/gemini-3.5-flash-lite  # or "same" to use the active chat model
 ```
 
 `compaction_enabled: false` turns off the proactive triggers (history
@@ -213,6 +213,37 @@ Before a run, the runner probes auth and caches the result for 5 minutes.
 calls the free models list instead. A 401 means signed out: the run is skipped
 and the thread gets the usual single line. Any other failure counts as unknown,
 and the run goes ahead.
+
+### Skill memory scoping
+
+Skill runs never get the gateway's own `AUTOMEM_API_KEY`. For each run the
+runner starts a loopback AutoMem proxy (`127.0.0.1`, random port, random
+per-run token) and gives the child `AUTOMEM_ENDPOINT` / `AUTOMEM_API_URL` and
+`AUTOMEM_API_KEY` / `AUTOMEM_API_TOKEN` pointing at it. The proxy enforces the
+same scope chat turns use (`memory.tags` / `recall_tags`, `tag_match`, the
+`ws:` workspace tag, `privacy.allowUntagged`, `privacy.privateTags`), stamps
+the deployment's tags on every store, keeps caller tags only inside the
+deployment's own namespace (`acme`, `acme:*`), refuses changes to memories the
+deployment didn't write, and answers 403 to everything else (admin, bulk
+delete, export, graph). It shuts down when the run ends, including on failure,
+timeout, or a worker that never started. All worker kinds (`local-claude`,
+`api`, `exec`) get the same treatment.
+
+```yaml
+memory:
+  skill_scope: proxy          # default; or none (no AutoMem) / unscoped (legacy, full key)
+  # skill_endpoint: https://memory.example.com   # an operator-run scoped endpoint instead
+  # skill_api_key: ${SKILL_AUTOMEM_KEY}
+```
+
+With `memory.enabled: false` or no `AUTOMEM_API_KEY`, skills get no AutoMem
+unless `skill_scope: unscoped` is set. `npm run check` prints the mode, the
+recall scope, and a warning when the worker user's Claude config
+(`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`, plus `.mcp.json` in
+the skills home) gives an MCP server its own AutoMem endpoint or key: any value
+other than a bare `${AUTOMEM_*}` reference to the injected variables.
+Such an entry ignores the scoped env, so drop the `env` values and let the
+server inherit them. See [docs/memory.md](../../docs/memory.md#skill-runs).
 
 ### Skill workspaces
 
@@ -365,7 +396,8 @@ model call through `handleTurn`'s `abortSignal` (a tool already executing may
 finish, but its result is dropped) and clears the queue; with no turn running it
 stops background skill jobs started from that thread. Skills post through an
 in-process messenger, so progress notes edit in place (`message.updated`) and
-`[UPLOAD:]` files are copied into the channel's store. The app has no
+`[UPLOAD:]` files are copied into the channel's store (only paths
+`uploads.allowed_roots` allows, as on every other platform). The app has no
 reactions: a plain "yes"/"no" reply answers a pending skill suggestion, and the
 watchdog's keep-going/stop asks take text replies as on Slack. User and
 assistant rows are mirrored into the history DB (`platform: android`) so
@@ -596,7 +628,7 @@ language:
   mirror: true
 verification:
   mode: auto          # off | on | auto
-  model: google/gemini-3.1-flash-lite-preview   # keep cheap — outside review
+  model: google/gemini-3.5-flash-lite   # keep cheap — outside review
   max_regens: 1
   rules_files: [verification/rules.md]
   evidence_sources: []

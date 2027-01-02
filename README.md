@@ -8,6 +8,8 @@ AutoMem semantic memory turn it into a full agent you can host yourself.
 > **New here?** See [docs/getting-started.md](docs/getting-started.md) for a
 > full server setup, or keep reading for the local-dev quickstart.
 
+Release notes live in [CHANGELOG.md](CHANGELOG.md).
+
 ## Local Dev
 
 ```bash
@@ -47,6 +49,17 @@ AUTOMEM_API_KEY=
 STRANGER_AGENTS_VIDEO_MODEL=gemini-3.8-flash
 STRANGER_AGENTS_VIDEO_MODEL_FALLBACK=gemini-3.6-flash
 STRANGER_AGENTS_VIDEO_AGENTIC_MIN_SECONDS=600
+
+# --- Optional: Voice Mode Dictate TTS (feature chat.voice) ---
+# Defaults to Gemini TTS (gemini-3.8-flash-lite-tts, voice Aoede) using GEMINI_API_KEY
+# or GOOGLE_AI_API_KEY. Override VOICE_TTS_BASE_URL + VOICE_TTS_API_KEY for xAI /v1/tts
+# (https://api.x.ai) or any custom OpenAI-compatible /v1/audio/speech host (e.g. Kokoro).
+# GEMINI_API_KEY=
+# VOICE_TTS_MODEL=gemini-3.8-flash-lite-tts
+# VOICE_TTS_VOICE=Aoede
+# VOICE_TTS_BASE_URL=https://generativelanguage.googleapis.com
+# VOICE_TTS_API_KEY=
+# VOICE_PRESETS_PATH=             # optional override for config/voice-presets.json (see docs/voice-mode.md)
 ```
 
 Only one provider key is strictly required to start chatting. See
@@ -113,6 +126,7 @@ Full docs live in [`docs/`](docs/):
 | [authentication.md](docs/authentication.md) | Login modes — email-only, magic link, Google OAuth |
 | [personality.md](docs/personality.md) | Give the agent an identity via personality files |
 | [memory.md](docs/memory.md) | AutoMem semantic memory backend (shared across surfaces) |
+| [sessions.md](docs/sessions.md) | Harness sessions (Claude Code, Codex, Antigravity, pi, shell) via `herdr` |
 | [chat-platforms.md](docs/chat-platforms.md) | Slack / Discord via a companion gateway, and Claude Code / Codex via shared memory |
 | [plugins.md](docs/plugins.md) | Plugin architecture and official plugins |
 | [github-plugin.md](docs/github-plugin.md) | Read-only GitHub browsing tools |

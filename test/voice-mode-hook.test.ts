@@ -9,6 +9,7 @@ import { register } from "node:module";
 import { JSDOM } from "jsdom";
 import type { ComposerVoice } from "../lib/use-voice-mode";
 import type { VoiceAssistantMessage, VoiceBlockedState } from "../lib/voice";
+import type * as VoiceClockModule from "./fixtures/voice-clock";
 
 register("./fixtures/tsx-loader.mjs", import.meta.url);
 
@@ -148,6 +149,9 @@ const { useVoiceMode } = await import("../lib/use-voice-mode" + ".ts");
 const { extractSessionAssistantMessages, isWorkspaceVoicePending } = await import("../lib/voice" + ".ts");
 const { foldedReminderReplies } = await import("../lib/sessions/app-messages" + ".ts");
 const { NUDGE_LEAD } = await import("../lib/orchestrator/unfiled-ask" + ".ts");
+const { enableVoiceClock, advanceClock, flushVoiceTicks } = (await import(
+  "./fixtures/voice-clock" + ".ts"
+)) as typeof VoiceClockModule;
 
 setFeatures([
   { id: "chat.voice", label: "Voice mode", stage: "beta", default: false, enabled: true, override: true },
@@ -202,11 +206,7 @@ function VoiceHarness(props: HarnessProps) {
 }
 
 async function flushTicks(count = 4) {
-  for (let i = 0; i < count; i++) {
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 0));
-    });
-  }
+  await flushVoiceTicks(act, count);
 }
 
 function makeHarnessFetch(opts: { transcribeText?: string; spokenTexts: string[] }): typeof fetch {
@@ -816,7 +816,8 @@ test("Wake #3: fast wake speaks new tail bubble without observing working, and i
   }
 });
 
-test("Wake #4: user already speaking (heardSpeech === true) is NEVER cut off by an unsolicited wake", async () => {
+test("Wake #4: user already speaking (heardSpeech === true) is NEVER cut off by an unsolicited wake", async (t) => {
+  const resetClock = enableVoiceClock(t);
   autoFinishPlayback = true;
   fakeMicByteValue = 128;
   const spokenTexts: string[] = [];
@@ -851,7 +852,7 @@ test("Wake #4: user already speaking (heardSpeech === true) is NEVER cut off by 
 
     // Feed loud mic input past VAD minSpeechMs (260ms) so heardSpeech becomes true.
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 380)); });
+    await advanceClock(t, act, 380);
     assert.equal(latestVoice.heardSpeech, true, "VAD should detect user speech");
 
     // Unsolicited wake arrives mid-sentence (both idle->working and a new bubble).
@@ -874,6 +875,7 @@ test("Wake #4: user already speaking (heardSpeech === true) is NEVER cut off by 
     fakeMicByteValue = 128;
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -1185,7 +1187,8 @@ test("Wake guardrails: plain chats never auto-arm unsolicited wakes, and blocked
 
 // ─── Voice UX polish bundle: voice barge-in, thinking ack, thread pinning, visibilitychange, muted wake caption ───
 
-test("UX #1: voice-activated barge-in during speaking cuts TTS, skips Escape in workspace, calls stop in plain chat, and respects prefs", async () => {
+test("UX #1: voice-activated barge-in during speaking cuts TTS, skips Escape in workspace, calls stop in plain chat, and respects prefs", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   autoFinishPlayback = false;
   activePlaybacks = [];
@@ -1234,7 +1237,7 @@ test("UX #1: voice-activated barge-in during speaking cuts TTS, skips Escape in 
 
     // Feed loud mic input (>= 0.065 RMS -> byte 220 = ~0.72 RMS) across 250ms grace + 350ms sustained window.
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 760)); });
+    await advanceClock(t, act, 760);
     await flushTicks();
 
     assert.equal(activePlaybacks[0].stopped, true, "voice barge-in must cut active TTS playback");
@@ -1255,7 +1258,7 @@ test("UX #1: voice-activated barge-in during speaking cuts TTS, skips Escape in 
     assert.equal(latestVoice.state, "speaking");
     const pb2 = activePlaybacks[activePlaybacks.length - 1];
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 720)); });
+    await advanceClock(t, act, 720);
     assert.equal(pb2.stopped, false, "voiceBargeIn=false must not interrupt playback");
     assert.equal(latestVoice.state, "speaking");
     fakeMicByteValue = 128;
@@ -1263,7 +1266,7 @@ test("UX #1: voice-activated barge-in during speaking cuts TTS, skips Escape in 
     // 3. Re-enable voiceBargeIn live in plain chat: sustained voice cuts TTS AND calls onStopGeneration.
     await act(async () => { latestVoice.updatePrefs({ voiceBargeIn: true }); });
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 760)); });
+    await advanceClock(t, act, 760);
     await flushTicks();
     assert.equal(pb2.stopped, true);
     assert.equal(stopCalls, 1, "plain-chat voice barge-in must abort active generation");
@@ -1274,10 +1277,12 @@ test("UX #1: voice-activated barge-in during speaking cuts TTS, skips Escape in 
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
-test("UX #2: conversational thinking ack plays after 900ms, returns to thinking, caches audio, cancels early, and skips in direct mode & wakes", async () => {
+test("UX #2: conversational thinking ack plays after 900ms, returns to thinking, caches audio, cancels early, and skips in direct mode & wakes", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   autoFinishPlayback = false;
   activePlaybacks = [];
@@ -1343,10 +1348,10 @@ test("UX #2: conversational thinking ack plays after 900ms, returns to thinking,
     assert.equal(latestVoice.state, "thinking");
     await renderWith({ isChatActive: true, assistantMessages: [] });
     // Before 900ms: no ack yet.
-    await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
+    await advanceClock(t, act, 300);
     assert.equal(spokenTexts.length, 0);
     // Past 900ms: first-person thinking ack plays!
-    await act(async () => { await new Promise((r) => setTimeout(r, 750)); });
+    await advanceClock(t, act, 750);
     await flushTicks(4);
     assert.equal(spokenTexts.length, 1);
     assert.equal(latestVoice.state, "speaking");
@@ -1383,7 +1388,7 @@ test("UX #2: conversational thinking ack plays after 900ms, returns to thinking,
     await flushTicks(4);
     await act(async () => { activePlaybacks[activePlaybacks.length - 1].resolve(); });
     await flushTicks(4);
-    await act(async () => { await new Promise((r) => setTimeout(r, 1000)); });
+    await advanceClock(t, act, 1000);
     assert.equal(speakFetchCount, fetchesBeforeFast + 1, "fast reply must cancel thinking ack (only real reply fetched)");
 
     // 3. Best-effort failure: a failed thinking-ack fetch never surfaces error or latches ttsFailedGenRef.
@@ -1397,7 +1402,7 @@ test("UX #2: conversational thinking ack plays after 900ms, returns to thinking,
         { id: "r2", text: "Instant answer.", complete: true },
       ],
     });
-    await act(async () => { await new Promise((r) => setTimeout(r, 1050)); });
+    await advanceClock(t, act, 1050);
     await flushTicks(4);
     assert.equal(latestVoice.error, null, "failed thinking ack must not surface error");
     await renderWith({
@@ -1426,7 +1431,7 @@ test("UX #2: conversational thinking ack plays after 900ms, returns to thinking,
           { id: "r3", text: "Real reply still speaks.", complete: true },
         ],
       });
-      await act(async () => { await new Promise((r) => setTimeout(r, 1000)); });
+      await advanceClock(t, act, 1000);
       await flushTicks(3);
       await act(async () => { latestVoice.bargeIn({ skipStopGeneration: true }); });
       await renderWith({
@@ -1450,7 +1455,7 @@ test("UX #2: conversational thinking ack plays after 900ms, returns to thinking,
         { id: "r3", text: "Real reply still speaks.", complete: true },
       ],
     });
-    await act(async () => { await new Promise((r) => setTimeout(r, 1000)); });
+    await advanceClock(t, act, 1000);
     await flushTicks(3);
     assert.equal(latestVoice.state, "speaking", "cached phrase 0 must play");
     assert.equal(latestVoice.caption, spokenTexts[0]);
@@ -1478,7 +1483,7 @@ test("UX #2: conversational thinking ack plays after 900ms, returns to thinking,
         { id: "r3", text: "Real reply still speaks.", complete: true },
       ],
     });
-    await act(async () => { await new Promise((r) => setTimeout(r, 1000)); });
+    await advanceClock(t, act, 1000);
     assert.equal(latestVoice.state, "thinking");
     assert.equal(speakFetchCount, fetchesBeforeDirect, "direct mode must not trigger thinking ack");
     await act(async () => { latestVoice.bargeIn({ skipStopGeneration: true }); });
@@ -1502,7 +1507,7 @@ test("UX #2: conversational thinking ack plays after 900ms, returns to thinking,
         { id: "r3", text: "Real reply still speaks.", complete: true },
       ],
     });
-    await act(async () => { await new Promise((r) => setTimeout(r, 1000)); });
+    await advanceClock(t, act, 1000);
     assert.equal(latestVoice.state, "thinking");
     assert.equal(speakFetchCount, fetchesBeforeWake, "unsolicited wakes must never trigger thinking ack");
   } finally {
@@ -1510,6 +1515,7 @@ test("UX #2: conversational thinking ack plays after 900ms, returns to thinking,
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -1664,10 +1670,10 @@ test("UX #4 & PR #538 cleanup: visibilitychange resumes suspended AudioContext, 
     assert.equal(audioCtxResumeCalls, resumesBefore + 1, "visibilitychange visible must call audioCtx.resume()");
     assert.equal(fakeAudioCtxState, "running");
 
-    // 2. Muted wake clears "Click the mic button to resume" caption immediately upon entering thinking.
+    // 2. Muted wake clears "Tap the mic button to resume" caption immediately upon entering thinking.
     await act(async () => { latestVoice.toggleMute(); });
     assert.equal(latestVoice.muted, true);
-    assert.equal(latestVoice.caption, "Click the mic button to resume");
+    assert.equal(latestVoice.caption, "Tap the mic button to resume");
     await renderWith({ isChatActive: true, assistantMessages: [] });
     assert.equal(latestVoice.state, "thinking");
     assert.equal(latestVoice.caption, "", "muted unsolicited wake must clear the muted resume caption");
@@ -1693,7 +1699,8 @@ test("UX #4 & PR #538 cleanup: visibilitychange resumes suspended AudioContext, 
   }
 });
 
-test("PR #540 Advisor M2: partial reply tokens at 600ms cancel pending 900ms thinking ack before first sentence finishes", async () => {
+test("PR #540 Advisor M2: partial reply tokens at 600ms cancel pending 900ms thinking ack before first sentence finishes", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   fakeMicTrack.enabled = true;
   autoFinishPlayback = true;
@@ -1750,14 +1757,14 @@ test("PR #540 Advisor M2: partial reply tokens at 600ms cancel pending 900ms thi
     assert.equal(latestVoice.state, "thinking");
 
     // Partial tokens stream at ~600ms with NO sentence boundary yet (no TTS chunk emitted yet).
-    await act(async () => { await new Promise((r) => setTimeout(r, 600)); });
+    await advanceClock(t, act, 600);
     await renderWith({
       isChatActive: true,
       assistantMessages: [{ id: "p1", text: "Looking at the diff right now", complete: false }],
     });
 
     // Wait past the 900ms thinking-ack mark: ack MUST NOT fire because real output has started streaming!
-    await act(async () => { await new Promise((r) => setTimeout(r, 500)); });
+    await advanceClock(t, act, 500);
     await flushTicks(4);
     assert.equal(speakFetches, 0, "thinking ack must be cancelled once partial reply tokens start streaming");
     assert.equal(latestVoice.state, "thinking");
@@ -1774,10 +1781,12 @@ test("PR #540 Advisor M2: partial reply tokens at 600ms cancel pending 900ms thi
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
-test("PR #540 Advisor Minor #1: voice barge-in skips thinking ack, and clicking Stop during ack returns to thinking without aborting generation", async () => {
+test("PR #540 Advisor Minor #1: voice barge-in skips thinking ack, and clicking Stop during ack returns to thinking without aborting generation", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   fakeMicTrack.enabled = true;
   autoFinishPlayback = false;
@@ -1815,14 +1824,14 @@ test("PR #540 Advisor Minor #1: voice barge-in skips thinking ack, and clicking 
     await act(async () => { latestVoice.sendNow(); });
     await flushTicks(4);
     await renderWith({ isChatActive: true, assistantMessages: [] });
-    await act(async () => { await new Promise((r) => setTimeout(r, 1020)); });
+    await advanceClock(t, act, 1020);
     await flushTicks(4);
     assert.equal(latestVoice.state, "speaking");
     assert.equal(activePlaybacks.length, 1);
 
     // 1. Automatic voice barge-in RMS detector must skip while only the thinking ack is playing.
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 760)); });
+    await advanceClock(t, act, 760);
     await flushTicks();
     assert.equal(activePlaybacks[0].stopped, false, "auto voice barge-in must not trigger on thinking ack");
     assert.equal(stopCalls, 0);
@@ -1853,6 +1862,7 @@ test("PR #540 Advisor Minor #1: voice barge-in skips thinking ack, and clicking 
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -1936,7 +1946,8 @@ function makeSineChunk(sampleCount: number, amplitude: number, freqHz = 440): Fl
   return out;
 }
 
-test("M1 Hook #1: voice barge-in preserves pre-roll speech recorded during the 350ms confirmation window in uploaded WAV", async () => {
+test("M1 Hook #1: voice barge-in preserves pre-roll speech recorded during the 350ms confirmation window in uploaded WAV", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   fakeMicTrack.enabled = true;
   autoFinishPlayback = false;
@@ -2003,7 +2014,7 @@ test("M1 Hook #1: voice barge-in preserves pre-roll speech recorded during the 3
     // (simulating the opening words spoken during the 250ms grace + 350ms barge-in confirmation window).
     mockWorklet.pushPcm(makeSineChunk(12_000, 0.35, 350)); // 750ms @ 16 kHz
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 760)); });
+    await advanceClock(t, act, 760);
     await flushTicks();
 
     assert.equal(latestVoice.state, "listening", "barge-in must transition immediately to listening");
@@ -2031,6 +2042,7 @@ test("M1 Hook #1: voice barge-in preserves pre-roll speech recorded during the 3
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -2133,7 +2145,8 @@ test("M1 Hook #2 & #3: Pause/Resume appends to one verbatim draft before Send, a
   }
 });
 
-test("M1 Hook #4: zero discard on unsolicited wake during first 260ms speech onset AND while draft is paused", async () => {
+test("M1 Hook #4: zero discard on unsolicited wake during first 260ms speech onset AND while draft is paused", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   fakeMicTrack.enabled = true;
   autoFinishPlayback = true;
@@ -2171,7 +2184,7 @@ test("M1 Hook #4: zero discard on unsolicited wake during first 260ms speech ons
 
     // Feed loud mic input for ~100ms (< 260ms minSpeechMs): heardSpeech is STILL false, speechCandidate is true!
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 100)); });
+    await advanceClock(t, act, 100);
     assert.equal(latestVoice.heardSpeech, false, "must still be inside the first 260ms onset window");
 
     // Unsolicited workspace wake arrives during that first 260ms window -> MUST NOT discard recording or wake!
@@ -2212,10 +2225,12 @@ test("M1 Hook #4: zero discard on unsolicited wake during first 260ms speech ons
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
-test("M1 Hook #5: chunked-on-pause background transcription accumulates verbatim segments while AudioWorklet stays hot", async () => {
+test("M1 Hook #5: chunked-on-pause background transcription accumulates verbatim segments while AudioWorklet stays hot", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   fakeMicTrack.enabled = true;
   autoFinishPlayback = true;
@@ -2271,13 +2286,13 @@ test("M1 Hook #5: chunked-on-pause background transcription accumulates verbatim
     // Speak clause 1 (>= 260ms loud across 60ms VAD ticks), then pause >1200ms (chunkPauseMs) -> background chunk transcribes automatically!
     mockWorklet.pushPcm(makeSineChunk(8_000, 0.35));
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    await advanceClock(t, act, 420);
     assert.equal(latestVoice.heardSpeech, true);
 
     // Go silent past 1200ms chunkPauseMs
     mockWorklet.pushPcm(new Float32Array(1_600));
     fakeMicByteValue = 128;
-    await act(async () => { await new Promise((r) => setTimeout(r, 1_350)); });
+    await advanceClock(t, act, 1_350);
     await flushTicks(6);
 
     assert.equal(latestVoice.state, "listening", "chunked-on-pause must stay listening in manual mode");
@@ -2298,10 +2313,12 @@ test("M1 Hook #5: chunked-on-pause background transcription accumulates verbatim
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
-test("M1 Hook #6: blocked dialog preserves active speech into paused draft instead of discarding it", async () => {
+test("M1 Hook #6: blocked dialog preserves active speech into paused draft instead of discarding it", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   fakeMicTrack.enabled = true;
   autoFinishPlayback = true;
@@ -2338,7 +2355,7 @@ test("M1 Hook #6: blocked dialog preserves active speech into paused draft inste
     // User starts speaking mid-sentence (>= 260ms loud across 60ms VAD ticks)
     mockWorklet.pushPcm(makeSineChunk(8_000, 0.35));
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    await advanceClock(t, act, 420);
     assert.equal(latestVoice.heardSpeech, true);
     fakeMicByteValue = 128;
 
@@ -2365,6 +2382,7 @@ test("M1 Hook #6: blocked dialog preserves active speech into paused draft inste
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -2425,7 +2443,8 @@ test("Advisor R1 M1: single-segment transcription failure (HTTP 413) surfaces er
   }
 });
 
-test("Advisor R1 M4: failed final segment retries once, pauses with preserved draft instead of submitting truncated text, then allows explicit Send", async () => {
+test("Advisor R1 M4: failed final segment retries once, pauses with preserved draft instead of submitting truncated text, then allows explicit Send", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   fakeMicTrack.enabled = true;
   autoFinishPlayback = true;
@@ -2491,7 +2510,7 @@ test("Advisor R1 M4: failed final segment retries once, pauses with preserved dr
     await act(async () => { latestVoice.resumeRamble(); });
     mockWorklet.pushPcm(makeSineChunk(8_000, 0.35));
     await act(async () => { latestVoice.sendNow(); });
-    await act(async () => { await new Promise((r) => setTimeout(r, 320)); });
+    await advanceClock(t, act, 320);
     await flushTicks(8);
 
     assert.equal(transcribeCalls, 3, "segment 2 must make 1 initial attempt + 1 bounded retry");
@@ -2511,6 +2530,7 @@ test("Advisor R1 M4: failed final segment retries once, pauses with preserved dr
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -2839,7 +2859,8 @@ function installStreamingWorkletAndWebRtc() {
   };
 }
 
-test("M2 Hook #1: live streaming shows interim deltas while speaking, gates track via replaceTrack, drains before commit, and submits resolved text", async () => {
+test("M2 Hook #1: live streaming shows interim deltas while speaking, gates track via replaceTrack, drains before commit, and submits resolved text", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   fakeMicTrack.enabled = true;
   autoFinishPlayback = true;
@@ -2909,7 +2930,7 @@ test("M2 Hook #1: live streaming shows interim deltas while speaking, gates trac
     // Speech onset triggers VAD -> opens delay-line gate and attaches delayTrack via replaceTrack!
     env.pushPcm(makeSineChunk(8_000, 0.35));
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    await advanceClock(t, act, 420);
     await flushTicks(4);
 
     assert.equal(latestVoice.heardSpeech, true);
@@ -2937,7 +2958,7 @@ test("M2 Hook #1: live streaming shows interim deltas while speaking, gates trac
     // Tap Send -> drains delay line, waits 180ms RTP settle, sends input_audio_buffer.commit, closes gate with replaceTrack(null)
     fakeMicByteValue = 128;
     await act(async () => { latestVoice.sendNow(); });
-    await act(async () => { await new Promise((r) => setTimeout(r, 240)); });
+    await advanceClock(t, act, 240);
     await flushTicks(4);
 
     assert.ok(env.sentDcEvents.some((e) => e.type === "input_audio_buffer.commit"));
@@ -2969,6 +2990,7 @@ test("M2 Hook #1: live streaming shows interim deltas while speaking, gates trac
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -2982,13 +3004,15 @@ test("M2 Hook #2: streaming 503/429 silently falls back to batch WAV with Batch 
   const submitted: string[] = [];
   let transcribeCalls = 0;
 
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     if (url.endsWith("/api/voice/realtime/session")) {
       return new Response(JSON.stringify({ error: "Not configured" }), { status: 503 });
     }
     if (url.endsWith("/api/transcribe")) {
       transcribeCalls += 1;
+      const form = init?.body as FormData | undefined;
+      assert.equal(form?.get("prompt") ?? null, null, "streaming fallback must not send wake prompt");
       return new Response(JSON.stringify({ text: "Seamless batch fallback works." }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -3135,7 +3159,8 @@ test("M2 Hook #3: toggling dictateEngine between streaming and batch hangs up cl
   }
 });
 
-test("Advisor R1 M1 (a): false-start cough while prior commit is pending sequences input_audio_buffer.clear without blanking the pending slot", async () => {
+test("Advisor R1 M1 (a): false-start cough while prior commit is pending sequences input_audio_buffer.clear without blanking the pending slot", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   fakeMicTrack.enabled = true;
   autoFinishPlayback = true;
@@ -3190,10 +3215,10 @@ test("Advisor R1 M1 (a): false-start cough while prior commit is pending sequenc
     // Clause 1: speak >= 260ms, then pause > 1200ms (chunkPauseMs) so slot 1 commits over streaming while still pending!
     env.pushPcm(makeSineChunk(8_000, 0.35));
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    await advanceClock(t, act, 420);
     env.pushPcm(new Float32Array(1_600));
     fakeMicByteValue = 128;
-    await act(async () => { await new Promise((r) => setTimeout(r, 1_550)); });
+    await advanceClock(t, act, 1_550);
     await flushTicks(4);
 
     assert.ok(env.sentDcEvents.some((e) => e.type === "input_audio_buffer.commit"), "slot 1 commit must be sent");
@@ -3213,10 +3238,10 @@ test("Advisor R1 M1 (a): false-start cough while prior commit is pending sequenc
     // Cough spike (120ms loud < 260ms) then 420ms silence -> triggers false-start discard path!
     env.pushPcm(makeSineChunk(2_000, 0.35));
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    await advanceClock(t, act, 120);
     env.pushPcm(new Float32Array(1_600));
     fakeMicByteValue = 128;
-    await act(async () => { await new Promise((r) => setTimeout(r, 450)); });
+    await advanceClock(t, act, 450);
     await flushTicks(4);
 
     // Clear was sent for the cough, AND slot 1's late .completed MUST still resolve into draftText (not blanked)!
@@ -3237,10 +3262,12 @@ test("Advisor R1 M1 (a): false-start cough while prior commit is pending sequenc
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
-test("Advisor R1 M1 (b): fast Pause->Resume mid-drain never cancels active drain, and cancelled drain clears OpenAI buffer before WAV fallback", async () => {
+test("Advisor R1 M1 (b): fast Pause->Resume mid-drain never cancels active drain, and cancelled drain clears OpenAI buffer before WAV fallback", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   fakeMicTrack.enabled = true;
   autoFinishPlayback = true;
@@ -3301,19 +3328,19 @@ test("Advisor R1 M1 (b): fast Pause->Resume mid-drain never cancels active drain
     env.setDrainBehavior({ samples: 8_000, delayMs: 120, cancelled: false });
     env.pushPcm(makeSineChunk(8_000, 0.35));
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    await advanceClock(t, act, 420);
     fakeMicByteValue = 128;
 
     const gateCloseBefore = env.workletCommands.filter((c) => c.type === "gate-close").length;
     await act(async () => { latestVoice.pauseRamble(); });
     // Tap Resume 40ms later while drain is STILL running!
-    await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+    await advanceClock(t, act, 40);
     await act(async () => { latestVoice.resumeRamble(); });
     const gateCloseAfter = env.workletCommands.filter((c) => c.type === "gate-close").length;
     assert.equal(gateCloseAfter, gateCloseBefore, "stopRecorder during Resume must NOT cancel an active drain");
 
     // Wait for drain + 180ms settle -> commit fires cleanly!
-    await act(async () => { await new Promise((r) => setTimeout(r, 340)); });
+    await advanceClock(t, act, 340);
     await flushTicks(4);
     assert.equal(env.sentDcEvents.filter((e) => e.type === "input_audio_buffer.commit").length, 1);
     await act(async () => {
@@ -3331,11 +3358,11 @@ test("Advisor R1 M1 (b): fast Pause->Resume mid-drain never cancels active drain
     env.setDrainBehavior({ samples: 4_000, delayMs: 10, cancelled: true });
     env.pushPcm(makeSineChunk(8_000, 0.35));
     fakeMicByteValue = 220;
-    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    await advanceClock(t, act, 420);
     fakeMicByteValue = 128;
     const clearBefore = env.sentDcEvents.filter((e) => e.type === "input_audio_buffer.clear").length;
     await act(async () => { latestVoice.sendNow(); });
-    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    await advanceClock(t, act, 120);
     await flushTicks(6);
 
     const clearAfter = env.sentDcEvents.filter((e) => e.type === "input_audio_buffer.clear").length;
@@ -3348,6 +3375,7 @@ test("Advisor R1 M1 (b): fast Pause->Resume mid-drain never cancels active drain
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -3476,7 +3504,8 @@ test("Reopen lifecycle: start -> stop -> start works while idle, mid-working tur
   }
 });
 
-test("Reopen race: stale transcribe/submit finally from a closed session never clobbers the reopened session's slot or commit", async () => {
+test("Reopen race: stale transcribe/submit finally from a closed session never clobbers the reopened session's slot or commit", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   fakeMicTrack.enabled = true;
   autoFinishPlayback = true;
@@ -3554,8 +3583,8 @@ test("Reopen race: stale transcribe/submit finally from a closed session never c
     // Wait for Session 1's late-settling fetch to run its finally block — must NOT delete Session 2's slot 1!
     await act(async () => {
       resolveFirstTranscribe(new Response(JSON.stringify({ text: "stale" }), { status: 200 }));
-      await new Promise((r) => setTimeout(r, 35));
     });
+    await advanceClock(t, act, 35, 20);
 
     // Now send Session 2 while slot 1 is still pending, then resolve Session 2's transcribe.
     await act(async () => { latestVoice.sendNow(); });
@@ -3571,6 +3600,7 @@ test("Reopen race: stale transcribe/submit finally from a closed session never c
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -3677,7 +3707,8 @@ test("PR #544 Advisor R1: bargeIn or cancelDraft while onSubmit is pending does 
   }
 });
 
-test("M3 Live mode: enforces strict mutual exclusion (no Dictate STT/TTS), remote <audio> AEC + non-destination analyser, mode switch teardown, pagehide keepalive DELETE, and two-step decision confirm", async () => {
+test("M3 Live mode: enforces strict mutual exclusion (no Dictate STT/TTS), remote <audio> AEC + non-destination analyser, mode switch teardown, pagehide keepalive DELETE, and two-step decision confirm", async (t) => {
+  const resetClock = enableVoiceClock(t);
   analyserConnectedToDestination.length = 0;
   win.localStorage.clear();
   win.localStorage.setItem(
@@ -3854,7 +3885,7 @@ test("M3 Live mode: enforces strict mutual exclusion (no Dictate STT/TTS), remot
       client1.emitEvent({ type: "output_audio_buffer.stopped" });
       client1.emitEvent({ type: "response.done", response: { id: "resp_prop" } });
     });
-    await new Promise((r) => setTimeout(r, 15));
+    await advanceClock(t, act, 15);
     await act(async () => {
       client1.emitEvent({ type: "input_audio_buffer.speech_started" });
       client1.emitEvent({ type: "input_audio_buffer.speech_stopped" });
@@ -3922,10 +3953,12 @@ test("M3 Live mode: enforces strict mutual exclusion (no Dictate STT/TTS), remot
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
-test("M3 Advisor R1 Majors #1, #2, #3 & Minor #5: 350ms barge-in confirm, fail-closed proposal read-back gating, fixed read-back template, and pausedAway pinned-thread guard", async () => {
+test("M3 Advisor R1 Majors #1, #2, #3 & Minor #5: 350ms barge-in confirm, fail-closed proposal read-back gating, fixed read-back template, and pausedAway pinned-thread guard", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   win.localStorage.setItem(
     "fg:voice:prefs:v1",
@@ -4047,15 +4080,15 @@ test("M3 Advisor R1 Majors #1, #2, #3 & Minor #5: 350ms barge-in confirm, fail-c
     });
     assert.equal(latestVoice.state, "speaking");
     // Let pre-speech ambient floor collect (~120ms quiet)
-    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    await advanceClock(t, act, 120);
 
     // 100ms cough spike followed by silence, while OpenAI server_vad delays speech_stopped until 600ms!
     fakeMicByteValue = 220;
     await act(async () => { activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "item_cough" }); });
-    await act(async () => { await new Promise((r) => setTimeout(r, 100)); });
+    await advanceClock(t, act, 100);
     fakeMicByteValue = 128;
     // Wait past 350ms (500ms total) BEFORE speech_stopped arrives — local RMS checkBarge MUST NOT barge in!
-    await act(async () => { await new Promise((r) => setTimeout(r, 500)); });
+    await advanceClock(t, act, 500);
     await act(async () => { activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" }); });
     assert.equal(activeClient.sent.some((e) => e.type === "response.cancel"), false, "100ms cough MUST NOT barge in even when speech_stopped is delayed to 600ms");
     assert.equal(activeClient.sent.some((e) => e.type === "output_audio_buffer.clear"), false);
@@ -4082,12 +4115,12 @@ test("M3 Advisor R1 Majors #1, #2, #3 & Minor #5: 350ms barge-in confirm, fail-c
       activeClient.emitEvent({ type: "response.created", response: { id: "resp_barge_2" } });
       activeClient.emitEvent({ type: "response.output_item.added", item: { type: "message", id: "item_msg_2" } });
     });
-    await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+    await advanceClock(t, act, 120);
     fakeMicByteValue = 220;
     await act(async () => {
       activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "item_sustained" });
     });
-    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    await advanceClock(t, act, 420);
     fakeMicByteValue = 128;
     const cancelEv = activeClient.sent.find((e) => e.type === "response.cancel");
     const clearEv = activeClient.sent.find((e) => e.type === "output_audio_buffer.clear");
@@ -4144,7 +4177,7 @@ test("M3 Advisor R1 Majors #1, #2, #3 & Minor #5: 350ms barge-in confirm, fail-c
       activeClient.emitEvent({ type: "output_audio_buffer.stopped", response_id: "resp_p1" });
       activeClient.emitEvent({ type: "response.done", response: { id: "resp_p1" } });
     });
-    await new Promise((r) => setTimeout(r, 15));
+    await advanceClock(t, act, 15);
     await act(async () => {
       activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "item_later_other" });
       activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
@@ -4178,7 +4211,7 @@ test("M3 Advisor R1 Majors #1, #2, #3 & Minor #5: 350ms barge-in confirm, fail-c
       activeClient.emitEvent({ type: "response.done", response: { id: "resp_p2" } });
     });
     assert.ok(latestVoice.pendingDecision?.proposalReadyAt !== null, "output_audio_buffer.stopped marks proposal ready");
-    await new Promise((r) => setTimeout(r, 15));
+    await advanceClock(t, act, 15);
     await act(async () => {
       activeClient.emitEvent({ type: "input_audio_buffer.speech_started" });
       activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
@@ -4221,10 +4254,12 @@ test("M3 Advisor R1 Majors #1, #2, #3 & Minor #5: 350ms barge-in confirm, fail-c
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
-test("Live mode settings: mid-call session.update on pace/sensitivity change, voiceBargeIn=false suppression, and manual sendNow commit", async () => {
+test("Live mode settings: mid-call session.update on pace/sensitivity change, voiceBargeIn=false suppression, and manual sendNow commit", async (t) => {
+  const resetClock = enableVoiceClock(t);
   win.localStorage.clear();
   fakeMicTrack.enabled = true;
   win.localStorage.setItem(
@@ -4384,7 +4419,7 @@ test("Live mode settings: mid-call session.update on pace/sensitivity change, vo
     await act(async () => {
       activeClient.emitEvent({ type: "input_audio_buffer.speech_started", item_id: "item_user_over" });
     });
-    await act(async () => { await new Promise((r) => setTimeout(r, 420)); });
+    await advanceClock(t, act, 420);
     fakeMicByteValue = 128;
     await act(async () => {
       activeClient.emitEvent({ type: "input_audio_buffer.speech_stopped" });
@@ -4488,6 +4523,7 @@ test("Live mode settings: mid-call session.update on pace/sensitivity change, vo
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+    resetClock();
   }
 });
 
@@ -4717,5 +4753,139 @@ test("PR #546 Advisor R1: Manual mode clears playback echo & confirms pending de
     win.localStorage.clear();
     await act(async () => { latestVoice.stop(); root.unmount(); });
     container.remove();
+  }
+});
+
+test("useVoiceMode start() in Ambient mode starts awake in Dictate and Live, then auto-sleeps to standby when idle", async (t) => {
+  const resetClock = enableVoiceClock(t);
+  win.localStorage.clear();
+  fakeMicTrack.enabled = true;
+  fakeMicByteValue = 128;
+
+  const submitted: string[] = [];
+  let liveConnects = 0;
+  let activeClient!: {
+    sent: Array<Record<string, unknown>>;
+    emitEvent: (ev: Record<string, unknown>) => void;
+    closed: boolean;
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.endsWith("/api/transcribe")) {
+      return Response.json({ text: "open the pull request list" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "POST") {
+      return Response.json({ sdp: "v=0\r\n", callId: "rtc_hook_awake", model: "gpt-realtime-2.1-mini", voice: "marin" });
+    }
+    if (url.endsWith("/api/voice/realtime/session") && method === "DELETE") {
+      return Response.json({ ok: true });
+    }
+    return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200 });
+  }) as typeof fetch;
+
+  const liveConnectWebRtc: Parameters<typeof useVoiceMode>[0]["liveConnectWebRtc"] = async (opts) => {
+    liveConnects += 1;
+    const ans = await opts.sdpExchange("v=0\r\n", new AbortController().signal);
+    const sent: Array<Record<string, unknown>> = [];
+    const client = { sent, closed: false, emitEvent: (ev: Record<string, unknown>) => opts.onEvent?.(ev) };
+    activeClient = client;
+    return {
+      send: (ev) => {
+        if (client.closed) return false;
+        sent.push(ev);
+        return true;
+      },
+      setTrack: async () => {},
+      close: () => { client.closed = true; },
+      getState: () => (client.closed ? "closed" : "connected"),
+      callId: ans.callId ?? null,
+      maxDurationMs: 900_000,
+    };
+  };
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  let latestVoice!: ComposerVoice;
+
+  function AwakeHookHarness({ onVoice }: { onVoice: (v: ComposerVoice) => void }) {
+    const v = useVoiceMode({
+      enabled: true,
+      activeThreadId: "t_hook_awake",
+      agentName: "Flint",
+      assistantMessages: [],
+      transcriptReady: true,
+      isChatActive: false,
+      ambientFollowUpMs: 140,
+      liveAmbientIdleHangupMs: 160,
+      liveConnectWebRtc,
+      onSubmitMessage: (txt) => { submitted.push(txt); },
+      initialCustomPresets: [],
+    });
+    onVoice(v);
+    return null;
+  }
+
+  try {
+    // 1. Ambient Dictate start(): starts awake, accepts unaddressed speech, and auto-sleeps if idle.
+    win.localStorage.setItem(
+      "fg:voice:prefs:v1",
+      JSON.stringify({ mode: "dictate", ambientMode: true, cadence: "normal", earcons: false }),
+    );
+    await act(async () => { root.render(React.createElement(AwakeHookHarness, { onVoice: (v) => { latestVoice = v; } })); });
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.ambientStandby, false);
+    assert.ok(latestVoice.ambientFollowUpRemainingSec > 0);
+
+    await act(async () => { latestVoice.sendNow(); });
+    await flushTicks(6);
+    assert.deepEqual(submitted, ["open the pull request list"]);
+
+    await act(async () => { latestVoice.stop(); });
+    await flushTicks(2);
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(4);
+    assert.equal(latestVoice.ambientStandby, false);
+    await advanceClock(t, act, 200);
+    await flushTicks(3);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    // 2. Ambient Live start(): connects awake immediately, then sleeps cleanly on idle or "pause".
+    await act(async () => { latestVoice.stop(); });
+    await flushTicks(2);
+    await act(async () => { latestVoice.updatePrefs({ mode: "live" }); });
+    await act(async () => { await latestVoice.start(); });
+    await flushTicks(6);
+    assert.equal(liveConnects, 1);
+    assert.equal(latestVoice.liveConnected, true);
+    assert.equal(latestVoice.ambientStandby, false);
+
+    await advanceClock(t, act, 210);
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, false);
+    assert.equal(latestVoice.ambientStandby, true);
+
+    await act(async () => { latestVoice.wakeAmbient(); });
+    await flushTicks(6);
+    assert.equal(latestVoice.liveConnected, true);
+    await act(async () => {
+      activeClient.emitEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "i_hook_pause",
+        transcript: "standby",
+        logprobs: [{ logprob: -0.05 }],
+      });
+    });
+    await flushTicks(4);
+    assert.equal(latestVoice.liveConnected, false);
+    assert.equal(latestVoice.ambientStandby, true);
+  } finally {
+    win.localStorage.clear();
+    await act(async () => { latestVoice?.stop(); root.unmount(); });
+    container.remove();
+    resetClock();
   }
 });

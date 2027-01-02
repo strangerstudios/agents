@@ -17,6 +17,7 @@ process.env.CLAUDE_PROJECTS_DIR = join(tmp, "claude-default");
 process.env.HERDR_BIN = fileURLToPath(new URL("./fixtures/fake-herdr.mjs", import.meta.url));
 // These tests rewrite the fake herdr's state between calls and expect the next snapshot to see it.
 process.env.HERDR_SNAPSHOT_CACHE_MS = "0";
+process.env.HERDR_START_SETTLE_MS = "0";
 process.env.FAKE_HERDR_BY_SOCKET = "1";
 process.env.STRANGER_AGENTS_FEATURES = "sessions,sessions.claude_account";
 process.env.STRANGER_AGENTS_SESSIONS_ALLOW_EMAIL_ONLY = "1";
@@ -132,6 +133,26 @@ test("admins need their own token too: no fallback to the server's login", async
   assert.equal(createCalls(sockB).length, 0);
   account.saveClaudeAccountToken(1, TOKEN_1);
   assert.equal((await start(1, "claude", "ws-all")).status, 201);
+  assert.deepEqual(envOf(createCalls(sockB)[0]), [`CLAUDE_CODE_OAUTH_TOKEN=${TOKEN_1}`, "ANTHROPIC_API_KEY="]);
+});
+
+test("a sessions:start key resolves to its admin's own Claude login, like the browser", async () => {
+  insertApiKey({ id: "ks1", userId: 1, name: "phone", keyHash: hashApiKey("fg_start1"), keyPrefix: "fg_start", scopes: ["sessions:start"] });
+  const startScoped = () => {
+    const threadId = createThread({ userId: 1, title: "t", workspaceId: "ws-all" }).id;
+    return startRoute.POST(new Request("http://x/api/sessions", {
+      method: "POST",
+      headers: { authorization: "Bearer fg_start1", "content-type": "application/json" },
+      body: JSON.stringify({ threadId, harness: "claude", workspaceId: "ws-all" }),
+    }));
+  };
+  const refused = await startScoped();
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).code, "claude_account_required");
+  assert.equal(createCalls(sockB).length, 0);
+  account.saveClaudeAccountToken(1, TOKEN_1);
+  const res = await startScoped();
+  assert.equal(res.status, 201, await res.clone().text());
   assert.deepEqual(envOf(createCalls(sockB)[0]), [`CLAUDE_CODE_OAUTH_TOKEN=${TOKEN_1}`, "ANTHROPIC_API_KEY="]);
 });
 

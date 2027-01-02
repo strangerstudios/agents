@@ -7,6 +7,11 @@ import { buildTranscript } from "../src/runtime/thread-summarizer.js";
 import { DiscordThreadWatcher } from "../src/platforms/discord/thread-watcher.js";
 import { createDiscordMessenger } from "../src/platforms/discord/messenger.js";
 import Database from "better-sqlite3";
+
+// Uploads arrive as fd-backed streams; compare them by the path they were opened from.
+const byPath = (payload) => (payload?.files
+  ? { ...payload, files: payload.files.map((file) => ({ ...file, attachment: file.attachment?.uploadPath ?? file.attachment })) }
+  : payload);
 import { getWatchedThread, updateWatchedThread } from "../src/history/store.js";
 
 const BOT = "900";
@@ -37,7 +42,7 @@ function setup(t, runTurn, { admin = true, canUpload = false } = {}) {
       },
     },
     async send(payload) {
-      calls.sent.push(payload);
+      calls.sent.push(byPath(payload));
       return calls.sent.length === 1 ? placeholder : { id: String(109 + calls.sent.length) };
     },
   };
@@ -204,7 +209,7 @@ test("failed watched delivery preserves the cursor and skips uploads, history, a
   writeFileSync(path, "example report");
   placeholder.edit = async () => { throw new Error("edit failed"); };
   channel.send = async (payload) => {
-    calls.sent.push(payload);
+    calls.sent.push(byPath(payload));
     if (calls.sent.length === 1) return placeholder;
     throw new Error("send failed");
   };
@@ -224,7 +229,7 @@ test("watched delivery passes the requester when progress could not send", async
   t.mock.method(globalThis, "setTimeout", () => ({ unref() {} }));
   const { watcher, thread, calls, channel } = setup(t, async () => ({ text: `Ask <@${HUMAN}> @everyone`, toolsUsed: [] }));
   channel.send = async (payload) => {
-    calls.sent.push(payload);
+    calls.sent.push(byPath(payload));
     if (calls.sent.length === 1) throw new Error("progress failed");
     return { id: "110" };
   };
@@ -248,7 +253,7 @@ function injectFailedDelivery(fixture, { progress = true, failDelete = false } =
   };
   placeholder.edit = async () => { throw new Error("edit failed"); };
   channel.send = async (payload) => {
-    calls.sent.push(payload);
+    calls.sent.push(byPath(payload));
     if (payload.content === "💭 Thinking…" && progress) {
       livePlaceholder = true;
       placeholder.deleted = false;
@@ -262,7 +267,7 @@ test("watched failed delivery deletes progress and retries delivery on the secon
   const fixture = setup(t, async () => ({ text: "Answer", toolsUsed: [] }));
   const { watcher, thread, readThread, calls, placeholder } = fixture;
   injectFailedDelivery(fixture);
-  thread.started_at = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  thread.started_at = new Date(Date.now() - 40 * 60 * 1000).toISOString();
   await watcher.checkThread(thread);
   assert.equal(placeholder.deleted, true);
   assert.equal(watcher.pendingDeliveries.get(THREAD)?.attempts, 1);
@@ -308,7 +313,7 @@ test("pending delivery redelivers past a leftover bot placeholder", async (t) =>
   assert.equal(pending.attempts, 1);
   assert.equal(placeholder.deleted, false);
   const sends = calls.sent.length;
-  channel.send = async (payload) => { calls.sent.push(payload); return { id: "110" }; };
+  channel.send = async (payload) => { calls.sent.push(byPath(payload)); return { id: "110" }; };
   await watcher.checkThread(readThread());
   assert.deepEqual(calls.sent.slice(sends).map((payload) => payload.content), pending.messages.map((content, index) => index ? content : `<@${HUMAN}> ${content}`));
   assert.equal(watcher.pendingDeliveries.has(THREAD), false);
@@ -359,7 +364,7 @@ for (const canUpload of [false, true]) {
       assert.equal(args.after, "102");
       return new Map();
     };
-    channel.send = async (payload) => { calls.sent.push(payload); return { id: String(110 + calls.sent.length) }; };
+    channel.send = async (payload) => { calls.sent.push(byPath(payload)); return { id: String(110 + calls.sent.length) }; };
     await watcher.checkThread(readThread());
     const sent = calls.sent.slice(before);
     assert.deepEqual(sent.slice(0, pending.messages.length).map((payload) => payload.content), pending.messages.map((content, index) => index ? content : `<@${HUMAN}> ${content}`));
@@ -423,7 +428,7 @@ test("watched partial delivery records incomplete metadata and advances normally
   const send = channel.send;
   channel.send = async (payload) => {
     if (calls.sent.length === 2) {
-      calls.sent.push(payload);
+      calls.sent.push(byPath(payload));
       throw new Error("second reply rejected");
     }
     return send(payload);
@@ -478,7 +483,7 @@ test("pending reply is discarded and newer messages get a fresh turn", async (t)
     const messages = args.before ? [previous, latest] : [previous, latest, newer];
     return new Map(messages.map((message) => [message.id, message]));
   };
-  channel.send = async (payload) => { calls.sent.push(payload); return { id: "110", async delete() {} }; };
+  channel.send = async (payload) => { calls.sent.push(byPath(payload)); return { id: "110", async delete() {} }; };
   await watcher.checkAllThreads();
   assert.equal(calls.turns.length, 2);
   assert.equal(calls.turns[1].text, newer.content);

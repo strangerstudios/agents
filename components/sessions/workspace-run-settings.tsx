@@ -192,7 +192,7 @@ export function WorkspaceRunSettings({ workspace, onSaved }: { workspace: Worksp
                         <option style={{ background: "var(--fg-page-bg)" }} value="medium">medium</option>
                         <option style={{ background: "var(--fg-page-bg)" }} value="high">high</option>
                         <option style={{ background: "var(--fg-page-bg)" }} value="xhigh">xhigh</option>
-                        {o.kind !== "codex" && <option style={{ background: "var(--fg-page-bg)" }} value="max">max</option>}
+                        <option style={{ background: "var(--fg-page-bg)" }} value="max">max</option>
                       </select>
                     </label>
                   )}

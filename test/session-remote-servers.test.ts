@@ -24,6 +24,7 @@ const fakeHerdr = fileURLToPath(new URL("./fixtures/fake-herdr.mjs", import.meta
 process.env.HERDR_BIN = fakeHerdr;
 // These tests rewrite the fake herdr's state between calls and expect the next snapshot to see it.
 process.env.HERDR_SNAPSHOT_CACHE_MS = "0";
+process.env.HERDR_START_SETTLE_MS = "0";
 process.env.FAKE_HERDR_BY_SOCKET = "1";
 const sockLocal = join(tmp, "local.sock");
 const sockRemote = join(tmp, "remote.sock");

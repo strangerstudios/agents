@@ -165,6 +165,7 @@ export function normalizeXConfig(xConfig, { logger = console, env = process.env 
       maxMessageChars: Math.max(200, Math.round(positive(dmsRaw.max_message_chars, 4000))),
       maxMessagesPerReply: clampInt(dmsRaw.max_messages_per_reply, 3, 1, 10),
       allowUrlsInReplies: dmsRaw.allow_urls_in_replies !== false,
+      relayAdminDms: dmsRaw.relay_admin_dms === true,
     },
   };
 }

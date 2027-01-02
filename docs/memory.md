@@ -129,6 +129,86 @@ If a surface runs on a **different machine**, expose the AutoMem API over a
 private network (Tailscale / WireGuard) — don't put port 8001 on the public
 internet — and set `AUTOMEM_ENDPOINT` to the private address.
 
+## Skill runs
+
+Gateway skills run as child processes (`claude -p`, the `api` worker's bash
+tool, or an `exec` script) that act on untrusted input: thread text, fetched
+pages, tool output. Chat turns scope memory per deployment, so skills must
+too. A skill never receives the gateway's AutoMem key. Instead, each run gets
+its own loopback proxy:
+
+```
+skill child ──AUTOMEM_ENDPOINT=http://127.0.0.1:<port>──▶ scoped proxy ──real key──▶ AutoMem
+             AUTOMEM_API_KEY=<per-run token>              (in the gateway)
+```
+
+| Request | What the proxy does |
+|---------|---------------------|
+| `GET /recall`, `GET /memory/by-tag` | Narrows `tags` to the deployment's recall tags (asking for another deployment's tag returns nothing), then filters every returned memory again by tag scope, `ws:` workspace, `allowUntagged`, and `privateTags`. Relation and expansion data is dropped. |
+| `POST /memory`, `POST /memory/batch`, tags on `PATCH` | Adds the deployment id, `memory.tags`, `<deployment id>:skill:<name>`, and the run's `ws:` tag. Caller tags survive only inside the deployment's own namespace: one of its own tags or a sub-tag (`acme`, `acme:notes`). Every other tag is dropped: another deployment's tag, top-level tags, `ws:` / `workspace:` tags in any case, private tags. Caller ids are dropped too. |
+| `GET/PATCH/DELETE /memory/<id>` | Fetches the memory first. Out of scope looks like 404. Changes also need a tag the deployment stamps (its id or `memory.tags`). |
+| `POST /associate` | Both memories must be readable and one must belong to the deployment. |
+| `GET /health` | Allowed. |
+| Anything else | 403 (admin, consolidate, backup, graph, bulk delete, ...). |
+
+Workspace tags match case-insensitively everywhere (`WS:finance` is
+`ws:finance`), as AutoMem does. Private tags never unlock on query words
+inside a skill run: whoever steers the skill controls the query. They're served only in their `allow`
+workspaces. The proxy closes when the run ends, so a leftover process loses
+access too.
+
+### Settings
+
+```yaml
+memory:
+  skill_scope: proxy        # default
+  # skill_scope: none       # skills get no AutoMem at all
+  # skill_scope: unscoped   # legacy: skills get the gateway key (full read/write/delete)
+  # skill_endpoint: https://memory.example.com   # your own scoped endpoint
+  # skill_api_key: ${SKILL_AUTOMEM_KEY}
+```
+
+With `memory.enabled: false` or no `AUTOMEM_API_KEY` on the gateway, skills get
+no AutoMem unless you set `skill_scope: unscoped`. With no `tags` and no
+`recall_tags` (or `recall_tags: []`), skill recall is corpus-wide, same as
+chat. `npm run check` warns about this.
+
+### Worker MCP config
+
+The runner sets `AUTOMEM_ENDPOINT`, `AUTOMEM_API_URL`, `AUTOMEM_API_KEY`, and
+`AUTOMEM_API_TOKEN` in every skill's env. Empty when the skill gets no
+AutoMem, so a `.env` file in the skill's working directory can't fill them
+back in. An MCP server inherits them only if its config doesn't set them
+itself. For the user the gateway runs as:
+
+```jsonc
+// ~/.claude.json: good, the server inherits the scoped values
+"mcpServers": {
+  "memory": { "command": "npx", "args": ["-y", "@verygoodplugins/mcp-automem"] }
+}
+// bad: a literal key here bypasses the proxy and is readable by any skill
+// "env": { "AUTOMEM_API_KEY": "..." }
+```
+
+`npm run check` (in `plugins/gateway`) lists any MCP entry that sets an
+AutoMem endpoint or key itself: `AUTOMEM_*`, `CLAUDE_PLUGIN_OPTION_API_*`,
+or an AutoMem server's auth header. A value passes only if it is a bare
+reference to a variable the runner injects (`${AUTOMEM_ENDPOINT}`,
+`${AUTOMEM_API_URL}`, `${AUTOMEM_API_KEY}`, `${AUTOMEM_API_TOKEN}`, or
+`Bearer ${AUTOMEM_API_KEY}` in a header). Literals, references to any other
+variable, and `${VAR:-fallback}` defaults are flagged. The gateway logs the
+same warning on the first skill run.
+
+### What this does not cover
+
+The proxy closes the paths a skill uses in practice: its env, its MCP server,
+and `curl $AUTOMEM_ENDPOINT`. A skill shell that runs as the **same Unix user**
+as the gateway can still find the real key by reading the gateway's `.env`
+file or `/proc/<gateway pid>/environ`. For a hard boundary, don't give the
+gateway user an unscoped key at all. Point the gateway's own
+`AUTOMEM_ENDPOINT` at a scoped endpoint run by another user, or run the
+gateway under a user that can't read the key file.
+
 ## Verify the round-trip
 
 ```bash

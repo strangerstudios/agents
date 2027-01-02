@@ -8,7 +8,7 @@
 import { getApiSession } from "@/lib/api-auth";
 import { getDb } from "@/lib/db";
 import { appConfig } from "@/config/app";
-import { isOutsideAllowedDomains, parseAllowedDomains } from "@/lib/access-policy";
+import { isOutsideGoogleAllowlist } from "@/lib/access-policy";
 
 export async function GET(request: Request) {
   const session = await getApiSession(request);
@@ -32,8 +32,11 @@ export async function POST(request: Request) {
   const existing = getDb().prepare("SELECT id FROM users WHERE lower(email) = ?").get(email);
   if (existing) return Response.json({ error: "User already exists" }, { status: 409 });
 
-  // Only outside-domain users are invited (read-only, let past the Google domain allowlist).
-  const invited = isOutsideAllowedDomains(email, parseAllowedDomains(appConfig.auth.googleAllowedDomains)) ? 1 : 0;
+  // Only outside-allowlist users are invited (read-only, let past Google sign-in restrictions).
+  const invited = isOutsideGoogleAllowlist(email, {
+    rawAllowedDomains: appConfig.auth.googleAllowedDomains,
+    rawAllowedEmails: appConfig.auth.googleAllowedEmails,
+  }) ? 1 : 0;
   getDb().prepare("INSERT INTO users (email, name, role, tool_profile, invited) VALUES (?, ?, ?, ?, ?)")
     .run(email, body.name || email.split("@")[0], body.role || "member", body.toolProfile || "chat", invited);
 

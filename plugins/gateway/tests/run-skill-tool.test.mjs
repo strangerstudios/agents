@@ -91,3 +91,78 @@ test("run_skill starts the runner in dry-run mode and uppercases params", async 
     delete process.env.STRANGER_AGENTS_GATEWAY_SKILLS_DRY_RUN;
   }
 });
+
+test("run_skill rejects missing required params without posting or starting a job", async () => {
+  process.env.STRANGER_AGENTS_GATEWAY_SKILLS_DRY_RUN = "1";
+  try {
+    const dir = makeSkillsDir();
+    writeFileSync(
+      join(dir, "stock-research.md"),
+      "---\nname: stock-research\ndescription: stock analysis\nexecution: background\nparams: [TICKER, PEERS]\n---\nResearch {{TICKER}}\n"
+    );
+    const deployment = makeDeployment(dir);
+    const posted = [];
+    const client = {
+      chat: { postMessage: async (msg) => { posted.push(msg); return { ts: "1" }; } },
+    };
+    const tools = buildTools({ context, profile: {}, deployment, acl, client });
+
+    const missingTicker = await tools.run_skill.execute({ skill: "stock-research", params: {} });
+    assert.equal(missingTicker.ok, false);
+    assert.match(missingTicker.error, /TICKER/);
+    assert.equal(posted.length, 0, "must not post anything when required param is missing");
+
+    const missingPrompt = await tools.run_skill.execute({ skill: "videogen" });
+    assert.equal(missingPrompt.ok, false);
+    assert.match(missingPrompt.error, /PROMPT/);
+    assert.equal(posted.length, 0);
+
+    // Providing primary param TICKER without optional PEERS succeeds.
+    const okRun = await tools.run_skill.execute({ skill: "stock-research", params: { ticker: "ANT" } });
+    assert.equal(okRun.ok, true);
+    assert.equal(okRun.started, true);
+    assert.equal(posted.length, 1);
+  } finally {
+    delete process.env.STRANGER_AGENTS_GATEWAY_SKILLS_DRY_RUN;
+  }
+});
+
+test("run_skill blocks duplicate calls with identical params in the same turn (prevents cache-replay spam)", async () => {
+  const dir = makeSkillsDir();
+  const cacheDir = mkdtempSync(join(tmpdir(), "run-skill-cache-"));
+  const today = new Date().toISOString().split("T")[0];
+  writeFileSync(
+    join(dir, "stock-research.md"),
+    "---\nname: stock-research\ndescription: stock analysis\nexecution: background\nparams: [TICKER, PEERS]\n---\nResearch {{TICKER}}\n"
+  );
+  writeFileSync(
+    join(cacheDir, `stock-research-ANT-${today}.txt`),
+    JSON.stringify({ filesPolicy: 2, rawOutput: "Cached ANT report" })
+  );
+  const deployment = {
+    deployment: { id: "test" },
+    memory: {},
+    history: {},
+    skills: { dir, cache_dir: cacheDir },
+  };
+  const posted = [];
+  const client = {
+    chat: { postMessage: async (msg) => { posted.push(msg); return { ts: String(posted.length + 1) }; } },
+  };
+  const tools = buildTools({ context, profile: {}, deployment, acl, client });
+
+  const first = await tools.run_skill.execute({ skill: "stock-research", params: { TICKER: "ANT" } });
+  assert.equal(first.ok, true);
+  assert.equal(first.cached, true);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setTimeout(r, 20));
+  const postsAfterFirst = posted.length;
+  assert.ok(postsAfterFirst >= 1, "first cache hit posts to thread");
+
+  // Second identical call in the same turn is blocked before hitting the runner or posting again.
+  const second = await tools.run_skill.execute({ skill: "stock-research", params: { ticker: "ANT" } });
+  assert.equal(second.ok, false);
+  assert.equal(second.duplicate, true);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(posted.length, postsAfterFirst, "duplicate call must not spam Slack");
+});

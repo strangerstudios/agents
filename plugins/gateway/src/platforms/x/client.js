@@ -3,7 +3,7 @@ import { resolveXUserProfile, getProfileDefinition } from "../../config/resolve-
 import { handleTurn } from "../../runtime/turn-handler.js";
 import { isDmAllowed } from "../../runtime/acl.js";
 import { classifyErrorMessage, detectStopCommand } from "../../runtime/thread-utils.js";
-import { classifyUploadPaths, filterUploadPaths } from "../../runtime/upload-paths.js";
+import { readVerifiedUpload, screenUploadPaths } from "../../runtime/upload-paths.js";
 import {
   getOrCreateConversationSession,
   getPlatformState,
@@ -18,6 +18,7 @@ import { extractUploads } from "../discord/helpers.js";
 import { shouldRespond } from "../slack/response-decision.js";
 import { XApiClient, XApiError, extractTweetText, resolveXMediaInfo } from "./api.js";
 import { markdownToXText, splitForX, stripLeadingAuthorMention, stripLeadingMentions, xWeightedLength } from "./format.js";
+import { createXMessenger } from "./messenger.js";
 
 const MAX_SEEN = 5000;
 const ONE_HOUR_MS = 60 * 60_000;
@@ -667,14 +668,17 @@ export class XClient {
     const rawText = String(ev?.text || "").trim();
     const senderLabel = username ? `@${username}` : senderId;
     const relayKey = `x:dm:${dmConversationId}`;
+    const relayDm = this.shouldRelayDm(resolution);
 
     if (!isDmAllowed(this.deployment, this.settings.workspace, resolution)) {
       this.logger.log?.(`[agents-gateway][x] DM ACL refused sender=${senderId} profile=${resolution.profileName}`);
-      await this.relay?.relayInbound(relayKey, rawText, {
-        sender: senderLabel,
-        label: "X DM",
-        note: "skipped: dm acl",
-      });
+      if (relayDm) {
+        await this.relay?.relayInbound(relayKey, rawText, {
+          sender: senderLabel,
+          label: "X DM",
+          note: "skipped: dm acl",
+        });
+      }
       return false;
     }
 
@@ -684,11 +688,13 @@ export class XClient {
       this.logger.log?.(
         `[agents-gateway][x] DM allowlist skip sender=${senderId}${username ? ` (@${username})` : ""} event=${eventId}`,
       );
-      await this.relay?.relayInbound(relayKey, rawText, {
-        sender: senderLabel,
-        label: "X DM",
-        note: "skipped: allowlist",
-      });
+      if (relayDm) {
+        await this.relay?.relayInbound(relayKey, rawText, {
+          sender: senderLabel,
+          label: "X DM",
+          note: "skipped: allowlist",
+        });
+      }
       return false;
     }
     if (dmMode === "following" && !explicitlyAllowed) {
@@ -697,19 +703,23 @@ export class XClient {
         this.logger.log?.(
           `[agents-gateway][x] DM following-only skip sender=${senderId}${username ? ` (@${username})` : ""} event=${eventId}`,
         );
-        await this.relay?.relayInbound(relayKey, rawText, {
-          sender: senderLabel,
-          label: "X DM",
-          note: "skipped: not following",
-        });
+        if (relayDm) {
+          await this.relay?.relayInbound(relayKey, rawText, {
+            sender: senderLabel,
+            label: "X DM",
+            note: "skipped: not following",
+          });
+        }
         return false;
       }
     }
 
-    await this.relay?.relayInbound(relayKey, rawText, {
-      sender: senderLabel,
-      label: "X DM",
-    });
+    if (relayDm) {
+      await this.relay?.relayInbound(relayKey, rawText, {
+        sender: senderLabel,
+        label: "X DM",
+      });
+    }
     this.enqueue({
       kind: "dm",
       event: ev,
@@ -722,6 +732,10 @@ export class XClient {
       resolution,
     });
     return true;
+  }
+
+  shouldRelayDm(resolution) {
+    return resolution?.permissionLevel !== "admin" || this.settings.dms?.relayAdminDms === true;
   }
 
   enqueue(item) {
@@ -888,7 +902,7 @@ export class XClient {
     }
   }
 
-  async executeTurnWithTimeout({ context, text, history, logLabel }) {
+  async executeTurnWithTimeout({ context, text, history, logLabel, platformClient = null }) {
     const controller = new AbortController();
     let timer = null;
     const timedOut = new Promise((resolve) => {
@@ -908,6 +922,7 @@ export class XClient {
           text,
           images: [],
           history,
+          platformClient,
           abortSignal: controller.signal,
         }),
         timedOut,
@@ -928,48 +943,83 @@ export class XClient {
     return result;
   }
 
-  async uploadReplyImages({ uploadPaths, conversationId, resolution, profile }) {
-    if (!uploadPaths.length) return [];
-    if (resolution.permissionLevel !== "admin" && profile?.can_upload_files !== true) {
+  async uploadReplyMedia({ uploadPaths, conversationId, resolution, profile, dm = false, extraRoots = [] }) {
+    if (!uploadPaths?.length) return [];
+    const isAdmin = resolution?.permissionLevel === "admin";
+    if (dm) {
+      if (!isAdmin) {
+        this.logger.log?.(`[agents-gateway][x] DM upload skipped for non-admin requester: ${uploadPaths.length} path(s)`);
+        return [];
+      }
+    } else if (!isAdmin && profile?.can_upload_files !== true) {
       this.logger.log?.(`[agents-gateway][x] upload skipped for non-elevated requester: ${uploadPaths.length} path(s)`);
       return [];
     }
 
-    const { allowed, denied } = filterUploadPaths(uploadPaths, { allowedRoots: this.deployment.uploads?.allowed_roots });
-    const { valid, missing } = classifyUploadPaths(allowed);
+    const { valid, missing, placeholders, denied } = screenUploadPaths(uploadPaths, {
+      allowedRoots: this.deployment.uploads?.allowed_roots,
+      extraRoots,
+    });
     for (const entry of denied) {
       this.logger.warn?.(`[agents-gateway][x] upload denied conv=${conversationId} file=${basename(entry.path)} reason=${entry.reason}`);
     }
     for (const filePath of missing) {
       this.logger.warn?.(`[agents-gateway][x] upload missing conv=${conversationId} file=${basename(filePath)}`);
     }
+    for (const filePath of placeholders) {
+      this.logger.warn?.(`[agents-gateway][x] upload placeholder skipped conv=${conversationId} file=${basename(filePath)}`);
+    }
 
+    // X media rules: DM allows 1 attachment (image, GIF, or video); posts allow
+    // either 1 video, 1 GIF, or up to 4 static images (no mixing). Videos are admin-only.
     const selected = [];
+    let selectedKind = null;
     for (const filePath of valid) {
-      const mediaInfo = resolveXMediaInfo(filePath);
+      const mediaInfo = resolveXMediaInfo(filePath, { dm });
       if (!mediaInfo) {
         this.logger.warn?.(`[agents-gateway][x] unsupported upload type skipped conv=${conversationId} file=${basename(filePath)}`);
         continue;
       }
-      if (mediaInfo.mediaCategory === "tweet_gif") {
-        if (selected.length === 0) {
-          selected.push(filePath);
-          break;
+      if (mediaInfo.kind === "video" && !isAdmin) {
+        this.logger.warn?.(`[agents-gateway][x] video upload skipped for non-admin conv=${conversationId} file=${basename(filePath)}`);
+        continue;
+      }
+      if (dm) {
+        if (selected.length >= 1) {
+          this.logger.warn?.(`[agents-gateway][x] X DM supports 1 attachment, skipping file=${basename(filePath)}`);
+          continue;
         }
-        this.logger.warn?.(`[agents-gateway][x] cannot mix gif with static images, skipping file=${basename(filePath)}`);
+        selected.push({ filePath, mediaInfo });
+        selectedKind = mediaInfo.kind;
+        continue;
+      }
+      if (selectedKind === "video" || selectedKind === "gif") {
+        this.logger.warn?.(`[agents-gateway][x] cannot attach extra media alongside ${selectedKind}, skipping file=${basename(filePath)}`);
+        continue;
+      }
+      if (mediaInfo.kind === "video" || mediaInfo.kind === "gif") {
+        if (selected.length === 0) {
+          selected.push({ filePath, mediaInfo });
+          selectedKind = mediaInfo.kind;
+        } else {
+          this.logger.warn?.(`[agents-gateway][x] cannot mix ${mediaInfo.kind} with static images, skipping file=${basename(filePath)}`);
+        }
         continue;
       }
       if (selected.length >= MAX_X_MEDIA_PER_POST) {
         this.logger.warn?.(`[agents-gateway][x] capped at ${MAX_X_MEDIA_PER_POST} images, skipping file=${basename(filePath)}`);
         continue;
       }
-      selected.push(filePath);
+      selected.push({ filePath, mediaInfo });
+      selectedKind = "image";
     }
 
     const mediaIds = [];
-    for (const filePath of selected) {
+    for (const { filePath, mediaInfo } of selected) {
       try {
-        const uploaded = await this.api.uploadMedia({ filePath });
+        // Same per-type cap uploadMedia enforces, applied before reading.
+        const data = readVerifiedUpload(filePath, { maxBytes: mediaInfo.maxBytes });
+        const uploaded = await this.api.uploadMedia({ filePath, data, dm });
         if (uploaded?.id) mediaIds.push(uploaded.id);
       } catch (err) {
         this.logger.warn?.(
@@ -978,6 +1028,240 @@ export class XClient {
       }
     }
     return mediaIds;
+  }
+
+  async uploadReplyImages(args) {
+    return this.uploadReplyMedia(args);
+  }
+
+  async postMentionReply({
+    text = "",
+    uploadPaths = [],
+    extraRoots = [],
+    conversationId,
+    replyToTweetId,
+    authorId,
+    authorUsername = null,
+    resolution,
+    profile = null,
+    session = null,
+    store = null,
+    assistantName = "Assistant",
+    metadataExtra = {},
+    turnResult = null,
+    allowUrls = null,
+    maxPosts = null,
+    requireMedia = false,
+  }) {
+    const { workspace } = this.settings;
+    if (this.isConversationMuted(conversationId)) {
+      return { posted: false, postedIds: [], mediaCount: 0, muted: true };
+    }
+
+    const mediaIds = await this.uploadReplyMedia({
+      uploadPaths,
+      extraRoots,
+      conversationId,
+      resolution,
+      profile,
+      dm: false,
+    });
+    if (requireMedia && uploadPaths.length > 0 && mediaIds.length === 0) {
+      return { posted: false, postedIds: [], mediaCount: 0, mediaUploadFailed: true };
+    }
+
+    const effectiveAllowUrls = allowUrls === null || allowUrls === undefined
+      ? this.settings.allowUrlsInReplies
+      : Boolean(allowUrls);
+    const effectiveMaxPosts = Number.isFinite(maxPosts) && maxPosts > 0
+      ? Math.min(this.settings.maxThreadPosts, Math.floor(maxPosts))
+      : this.settings.maxThreadPosts;
+
+    const formatted = stripLeadingAuthorMention(
+      markdownToXText(text, { allowUrls: effectiveAllowUrls }),
+      authorUsername,
+    );
+    const splitPosts = splitForX(formatted, {
+      maxChars: this.settings.maxPostChars,
+      maxPosts: effectiveMaxPosts,
+    });
+    let posts = splitPosts.length ? splitPosts : (mediaIds.length ? [""] : []);
+    if (!posts.length) return { posted: false, postedIds: [], mediaCount: 0 };
+
+    let replyTargetId = replyToTweetId;
+    const postedIds = [];
+    let fellBackToStandard = false;
+    for (let idx = 0; idx < posts.length; idx += 1) {
+      if (this.isConversationMuted(conversationId)) break;
+      try {
+        const posted = await this.api.createPost({
+          text: posts[idx],
+          replyToTweetId: replyTargetId,
+          mediaIds: idx === 0 && mediaIds.length ? mediaIds : null,
+        });
+        if (posted?.id) {
+          postedIds.push(posted.id);
+          replyTargetId = posted.id;
+        }
+      } catch (err) {
+        if (
+          idx === 0 &&
+          !fellBackToStandard &&
+          this.settings.maxPostChars > STANDARD_X_POST_CHARS &&
+          xWeightedLength(posts[0]) > STANDARD_X_POST_CHARS &&
+          isLongPostRejectedError(err)
+        ) {
+          fellBackToStandard = true;
+          const fallbackPosts = splitForX(formatted, {
+            maxChars: STANDARD_X_POST_CHARS,
+            maxPosts: effectiveMaxPosts,
+          });
+          if (fallbackPosts.length) {
+            this.logger.warn?.(
+              `[agents-gateway][x] long post rejected (${err.status}), falling back to ${STANDARD_X_POST_CHARS}-char split ws=${workspace} conv=${conversationId}: ${err.detail || err.message}`,
+            );
+            posts = fallbackPosts;
+            idx = -1;
+            continue;
+          }
+        }
+        this.logger.error?.(
+          `[agents-gateway][x] reply failed ws=${workspace} conv=${conversationId} target=${replyTargetId}: ${err.message}`,
+        );
+        break;
+      }
+    }
+
+    if (!postedIds.length) return { posted: false, postedIds: [], mediaCount: 0 };
+
+    const textSummary = posts.filter(Boolean).join("\n\n");
+    const attachmentNote = mediaIds.length ? `_[attached ${mediaIds.length} media file(s)]_` : "";
+    const storedContent = [textSummary, attachmentNote].filter(Boolean).join("\n");
+
+    this.recordReplySent({ authorId, conversationId });
+    await this.relay?.relayOutbound(`x:mention:${conversationId}`, storedContent, {
+      recipient: authorUsername ? `@${authorUsername}` : authorId,
+      label: "X mention",
+      url: `https://x.com/i/status/${postedIds[0]}`,
+    });
+    this.logger.log?.(
+      `[agents-gateway] x reply ws=${workspace} conv=${conversationId} posts=${postedIds.length} media=${mediaIds.length} session=${session?.id || "-"} model=${turnResult?.model || "-"} tier=${turnResult?.tier || "fixed"}`,
+    );
+
+    const extraMeta = {
+      ...metadataExtra,
+      ...(postedIds.length < posts.length ? { deliveryIncomplete: true, postedIds } : { postedIds }),
+      ...(mediaIds.length ? { mediaIds } : {}),
+    };
+    store?.({
+      userId: "assistant",
+      userName: assistantName,
+      role: "assistant",
+      content: storedContent,
+      metadata: turnResult ? buildAssistantTurnMetadata(turnResult, extraMeta) : extraMeta,
+      platformMessageId: postedIds[0],
+    });
+    if (session?.id) trackSessionActivity({ dbPath: this.dbPath, sessionId: session.id, increment: 2 });
+    return { posted: true, postedIds, mediaCount: mediaIds.length };
+  }
+
+  async postDmReply({
+    text = "",
+    uploadPaths = [],
+    extraRoots = [],
+    dmConversationId,
+    authorId,
+    authorUsername = null,
+    resolution,
+    profile = null,
+    session = null,
+    store = null,
+    assistantName = "Assistant",
+    metadataExtra = {},
+    turnResult = null,
+    allowUrls = null,
+    maxPosts = null,
+    requireMedia = false,
+  }) {
+    const { workspace } = this.settings;
+    const dmSettings = this.settings.dms;
+
+    const mediaIds = await this.uploadReplyMedia({
+      uploadPaths,
+      extraRoots,
+      conversationId: dmConversationId,
+      resolution,
+      profile,
+      dm: true,
+    });
+    if (requireMedia && uploadPaths.length > 0 && mediaIds.length === 0) {
+      return { posted: false, postedIds: [], mediaCount: 0, mediaUploadFailed: true };
+    }
+
+    const effectiveAllowUrls = allowUrls === null || allowUrls === undefined
+      ? dmSettings.allowUrlsInReplies
+      : Boolean(allowUrls);
+    const effectiveMaxPosts = Number.isFinite(maxPosts) && maxPosts > 0
+      ? Math.min(dmSettings.maxMessagesPerReply, Math.floor(maxPosts))
+      : dmSettings.maxMessagesPerReply;
+
+    const formatted = markdownToXText(text, { allowUrls: effectiveAllowUrls });
+    const splitChunks = splitForX(formatted, {
+      maxChars: dmSettings.maxMessageChars,
+      maxPosts: effectiveMaxPosts,
+    });
+    const chunks = splitChunks.length ? splitChunks : (mediaIds.length ? [""] : []);
+    if (!chunks.length) return { posted: false, postedIds: [], mediaCount: 0 };
+
+    const sentIds = [];
+    for (let idx = 0; idx < chunks.length; idx += 1) {
+      try {
+        const sent = await this.api.sendDm({
+          conversationId: dmConversationId,
+          text: chunks[idx],
+          mediaId: idx === 0 && mediaIds.length ? mediaIds[0] : null,
+        });
+        if (sent?.id) sentIds.push(sent.id);
+      } catch (err) {
+        this.logger.error?.(
+          `[agents-gateway][x] DM send failed ws=${workspace} conv=${dmConversationId}: ${err.message}`,
+        );
+        break;
+      }
+    }
+
+    if (!sentIds.length) return { posted: false, postedIds: [], mediaCount: 0 };
+
+    const textSummary = chunks.filter(Boolean).join("\n\n");
+    const attachmentNote = mediaIds.length ? `_[attached ${mediaIds.length} media file(s)]_` : "";
+    const storedContent = [textSummary, attachmentNote].filter(Boolean).join("\n");
+
+    this.recordReplySent({ authorId });
+    if (this.shouldRelayDm(resolution)) {
+      await this.relay?.relayOutbound(`x:dm:${dmConversationId}`, storedContent, {
+        recipient: authorUsername ? `@${authorUsername}` : authorId,
+        label: "X DM",
+      });
+    }
+    this.logger.log?.(
+      `[agents-gateway] x dm reply ws=${workspace} conv=${dmConversationId} chunks=${sentIds.length} media=${mediaIds.length} session=${session?.id || "-"} model=${turnResult?.model || "-"} tier=${turnResult?.tier || "fixed"}`,
+    );
+
+    const extraMeta = {
+      ...metadataExtra,
+      ...(sentIds.length < chunks.length ? { deliveryIncomplete: true, sentIds } : { sentIds }),
+      ...(mediaIds.length ? { mediaIds } : {}),
+    };
+    store?.({
+      userId: "assistant",
+      userName: assistantName,
+      role: "assistant",
+      content: storedContent,
+      metadata: turnResult ? buildAssistantTurnMetadata(turnResult, extraMeta) : extraMeta,
+      platformMessageId: sentIds[0],
+    });
+    if (session?.id) trackSessionActivity({ dbPath: this.dbPath, sessionId: session.id, increment: 2 });
+    return { posted: true, postedIds: sentIds, mediaCount: mediaIds.length };
   }
 
   async runTurn(item) {
@@ -1157,103 +1441,48 @@ export class XClient {
       }
     }
 
+    // Admin-only skill messenger: non-admins always receive platformClient: null
+    // so run_skill is structurally impossible for non-admins on X.
+    const xMessenger = resolution.permissionLevel === "admin"
+      ? createXMessenger(this, {
+          isDM: false,
+          conversationId,
+          replyToTweetId: tweetId,
+          authorId,
+          authorUsername,
+          authorDisplay,
+          resolution,
+          profile,
+          session,
+          store,
+          assistantName,
+        })
+      : null;
+
     const result = await this.executeTurnWithTimeout({
       context,
       text: cleanedText,
       history,
       logLabel: `ws=${workspace} conv=${conversationId}`,
+      platformClient: xMessenger,
     });
     if (!result || result.silent) return;
 
     const { cleanOutput, uploadPaths } = extractUploads(result?.text || "");
-    const mediaIds = await this.uploadReplyImages({ uploadPaths, conversationId, resolution, profile });
-
-    const formatted = stripLeadingAuthorMention(
-      markdownToXText(cleanOutput, { allowUrls: this.settings.allowUrlsInReplies }),
+    await this.postMentionReply({
+      text: cleanOutput,
+      uploadPaths,
+      conversationId,
+      replyToTweetId: tweetId,
+      authorId,
       authorUsername,
-    );
-    const splitPosts = splitForX(formatted, {
-      maxChars: this.settings.maxPostChars,
-      maxPosts: this.settings.maxThreadPosts,
+      resolution,
+      profile,
+      session,
+      store,
+      assistantName,
+      turnResult: result,
     });
-    let posts = splitPosts.length ? splitPosts : (mediaIds.length ? [""] : []);
-    if (!posts.length) return;
-
-    let replyTargetId = tweetId;
-    const postedIds = [];
-    let fellBackToStandard = false;
-    for (let idx = 0; idx < posts.length; idx += 1) {
-      if (this.isConversationMuted(conversationId)) break;
-      try {
-        const posted = await this.api.createPost({
-          text: posts[idx],
-          replyToTweetId: replyTargetId,
-          mediaIds: idx === 0 && mediaIds.length ? mediaIds : null,
-        });
-        if (posted?.id) {
-          postedIds.push(posted.id);
-          replyTargetId = posted.id;
-        }
-      } catch (err) {
-        if (
-          idx === 0 &&
-          !fellBackToStandard &&
-          this.settings.maxPostChars > STANDARD_X_POST_CHARS &&
-          xWeightedLength(posts[0]) > STANDARD_X_POST_CHARS &&
-          isLongPostRejectedError(err)
-        ) {
-          fellBackToStandard = true;
-          const fallbackPosts = splitForX(formatted, {
-            maxChars: STANDARD_X_POST_CHARS,
-            maxPosts: this.settings.maxThreadPosts,
-          });
-          if (fallbackPosts.length) {
-            this.logger.warn?.(
-              `[agents-gateway][x] long post rejected (${err.status}), falling back to ${STANDARD_X_POST_CHARS}-char split ws=${workspace} conv=${conversationId}: ${err.detail || err.message}`,
-            );
-            posts = fallbackPosts;
-            idx = -1;
-            continue;
-          }
-        }
-        this.logger.error?.(
-          `[agents-gateway][x] reply failed ws=${workspace} conv=${conversationId} target=${replyTargetId}: ${err.message}`,
-        );
-        break;
-      }
-    }
-
-    if (!postedIds.length) return;
-
-    const textSummary = posts.filter(Boolean).join("\n\n");
-    const attachmentNote = mediaIds.length ? `_[attached ${mediaIds.length} image(s)]_` : "";
-    const storedContent = [textSummary, attachmentNote].filter(Boolean).join("\n");
-
-    this.recordReplySent({ authorId, conversationId });
-    await this.relay?.relayOutbound(`x:mention:${conversationId}`, storedContent, {
-      recipient: authorUsername ? `@${authorUsername}` : authorId,
-      label: "X mention",
-      url: `https://x.com/i/status/${postedIds[0]}`,
-    });
-    this.logger.log?.(
-      `[agents-gateway] x reply ws=${workspace} conv=${conversationId} posts=${postedIds.length} media=${mediaIds.length} session=${session?.id || "-"} model=${result?.model || "-"} tier=${result?.tier || "fixed"}`,
-    );
-
-    store({
-      userId: "assistant",
-      userName: assistantName,
-      role: "assistant",
-      content: storedContent,
-      metadata: buildAssistantTurnMetadata(
-        result || {},
-        {
-          ...(postedIds.length < posts.length ? { deliveryIncomplete: true, postedIds } : { postedIds }),
-          ...(mediaIds.length ? { mediaIds } : {}),
-        },
-      ),
-      platformMessageId: postedIds[0],
-    });
-    if (session?.id) trackSessionActivity({ dbPath: this.dbPath, sessionId: session.id, increment: 2 });
   }
 
   async runDmTurn(item) {
@@ -1266,10 +1495,12 @@ export class XClient {
       this.logger.log?.(
         `[agents-gateway][x] DM skipped ${guard.reason} sender=${authorId} conv=${dmConversationId} event=${eventId}`,
       );
-      await this.relay?.relayOutbound(`x:dm:${dmConversationId}`, `(no DM reply sent — ${guard.reason})`, {
-        recipient: authorUsername ? `@${authorUsername}` : authorId,
-        label: "X DM",
-      });
+      if (this.shouldRelayDm(resolution)) {
+        await this.relay?.relayOutbound(`x:dm:${dmConversationId}`, `(no DM reply sent — ${guard.reason})`, {
+          recipient: authorUsername ? `@${authorUsername}` : authorId,
+          label: "X DM",
+        });
+      }
       return;
     }
 
@@ -1364,57 +1595,44 @@ export class XClient {
       platformMessageId: eventId,
     });
 
+    const xMessenger = resolution.permissionLevel === "admin"
+      ? createXMessenger(this, {
+          isDM: true,
+          conversationId: dmConversationId,
+          replyToTweetId: null,
+          authorId,
+          authorUsername,
+          authorDisplay,
+          resolution,
+          profile,
+          session,
+          store,
+          assistantName,
+        })
+      : null;
+
     const result = await this.executeTurnWithTimeout({
       context,
       text: rawText,
       history,
       logLabel: `DM ws=${workspace} conv=${dmConversationId}`,
+      platformClient: xMessenger,
     });
     if (!result || result.silent) return;
 
-    const { cleanOutput } = extractUploads(result?.text || "");
-    const formatted = markdownToXText(cleanOutput, { allowUrls: dmSettings.allowUrlsInReplies });
-    const chunks = splitForX(formatted, {
-      maxChars: dmSettings.maxMessageChars,
-      maxPosts: dmSettings.maxMessagesPerReply,
+    const { cleanOutput, uploadPaths } = extractUploads(result?.text || "");
+    await this.postDmReply({
+      text: cleanOutput,
+      uploadPaths,
+      dmConversationId,
+      authorId,
+      authorUsername,
+      resolution,
+      profile,
+      session,
+      store,
+      assistantName,
+      turnResult: result,
     });
-    if (!chunks.length) return;
-
-    const sentIds = [];
-    for (const chunk of chunks) {
-      try {
-        const sent = await this.api.sendDm({ conversationId: dmConversationId, text: chunk });
-        if (sent?.id) sentIds.push(sent.id);
-      } catch (err) {
-        this.logger.error?.(
-          `[agents-gateway][x] DM send failed ws=${workspace} conv=${dmConversationId}: ${err.message}`,
-        );
-        break;
-      }
-    }
-
-    if (!sentIds.length) return;
-
-    this.recordReplySent({ authorId });
-    await this.relay?.relayOutbound(`x:dm:${dmConversationId}`, chunks.join("\n\n"), {
-      recipient: authorUsername ? `@${authorUsername}` : authorId,
-      label: "X DM",
-    });
-    this.logger.log?.(
-      `[agents-gateway] x dm reply ws=${workspace} conv=${dmConversationId} chunks=${sentIds.length} session=${session?.id || "-"} model=${result?.model || "-"} tier=${result?.tier || "fixed"}`,
-    );
-
-    store({
-      userId: "assistant",
-      userName: assistantName,
-      role: "assistant",
-      content: chunks.join("\n\n"),
-      metadata: buildAssistantTurnMetadata(
-        result || {},
-        sentIds.length < chunks.length ? { deliveryIncomplete: true, sentIds } : { sentIds },
-      ),
-      platformMessageId: sentIds[0],
-    });
-    if (session?.id) trackSessionActivity({ dbPath: this.dbPath, sessionId: session.id, increment: 2 });
   }
 }

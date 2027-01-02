@@ -112,7 +112,7 @@ function InboxRow({ item, agent, active, focused, stale, meta, projects, actions
         onDoubleClick={actions.onTogglePin}
         type="button"
       >
-        <span className="mt-0.5 flex h-9 w-9 shrink-0 md:h-7 md:w-7">
+        <span className="mt-0.5 flex h-9 w-9 shrink-0 md:h-7 md:w-7" data-inbox-avatar="">
           <AgentAvatar activityAt={item.activityAt} agent={agent} chatId={item.id} fallbackIcon={Icons.chats} harness={item.harness} state={avatarState} />
         </span>
         <span className="min-w-0 flex-1">
@@ -441,7 +441,7 @@ export function InboxColumn({
       <div aria-hidden className="h-2 shrink-0" />
 
       {/* Rows */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-2" role="list">
+      <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-1.5 pb-2" role="list">
         {empty && loaded && (
           <div className="flex flex-col items-center px-4 py-10 text-center">
             <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-full border" style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-dim)" }}>{Icons.inbox}</div>

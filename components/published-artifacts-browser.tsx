@@ -226,7 +226,7 @@ export function PublishedArtifactsBrowser({ adminMode, canPublish, currentUserId
 
         <p
           className="mb-4 flex-1 text-xs"
-          style={{ color: "var(--fg-text-dim)", fontFamily: "var(--fg-mono-font, monospace)" }}
+          style={{ color: "var(--fg-text-dim)", fontFamily: "var(--font-geist-mono), ui-monospace, monospace" }}
         >
           {row.url}
         </p>

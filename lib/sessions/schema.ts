@@ -26,6 +26,10 @@ export function ensureSessionsSchema(db: Database.Database): void {
   if (!cols.some((c) => c.name === "transcript_path")) db.exec("ALTER TABLE agent_sessions ADD COLUMN transcript_path TEXT");
   // Last pane status the watcher saw; survives restarts so a finished turn is noticed once.
   if (!cols.some((c) => c.name === "last_status")) db.exec("ALTER TABLE agent_sessions ADD COLUMN last_status TEXT");
+  // When last_status last changed (the orchestrator heartbeat's "working for N min").
+  if (!cols.some((c) => c.name === "status_since")) db.exec("ALTER TABLE agent_sessions ADD COLUMN status_since TEXT");
+  // 0 when a session started without an initial prompt (so heartbeat never flags it as unprompted).
+  if (!cols.some((c) => c.name === "prompt_expected")) db.exec("ALTER TABLE agent_sessions ADD COLUMN prompt_expected INTEGER NOT NULL DEFAULT 1");
   // herdr's unique terminal id: pane ids like "w1:p1" are reused, terminal ids aren't.
   if (!cols.some((c) => c.name === "terminal_id")) db.exec("ALTER TABLE agent_sessions ADD COLUMN terminal_id TEXT");
   // The start attempt that owns the row, so a retried request gets its own session back.

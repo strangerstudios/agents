@@ -110,6 +110,12 @@ Without the config block the gateway does not listen for `app_home_opened`.
 5. Enable Developer Mode in Discord, right-click yourself → Copy User ID → `DISCORD_ADMIN_ID`.
 6. Invite the bot with **Attach Files** permission if replies may include generated files (`[UPLOAD: path]`).
 
+On every platform, `[UPLOAD:]` paths must sit under the deployment's
+`uploads.allowed_roots` (default `data/uploads`) or be one of the gateway's own
+exports; anything else, plus dotfiles and secret-looking names, is skipped with
+an "Attachment skipped" note instead of being attached. See the `uploads`
+block in `plugins/gateway/config/deployments/example/deployment.yaml`.
+
 Discord replies follow the same contract as Slack: long answers are split
 into messages that each stay under Discord's 2000-character limit with code
 fences kept intact, markdown tables render as aligned code blocks (header

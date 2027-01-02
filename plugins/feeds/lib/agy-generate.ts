@@ -56,7 +56,7 @@ export function parseAgyStream(stdout: string): AgyResult | null {
 export async function generateWithAgy(
   prompt: string,
   model: string,
-  opts: { bin?: string; timeoutMs?: number; signal?: AbortSignal } = {},
+  opts: { bin?: string; timeoutMs?: number; killGraceMs?: number; signal?: AbortSignal } = {},
 ): Promise<string> {
   const payload = JSON.stringify({ event: "user", message: { role: "user", content: prompt } }) + "\n";
   const bytes = Buffer.byteLength(payload);
@@ -66,6 +66,10 @@ export async function generateWithAgy(
   opts.signal?.throwIfAborted();
   const bin = opts.bin ?? process.env.STRANGER_AGENTS_AGY_BIN ?? "agy";
   const timeoutMs = opts.timeoutMs ?? AGY_TIMEOUT_MS;
+  const killGraceMs =
+    typeof opts.killGraceMs === "number" && Number.isFinite(opts.killGraceMs) && opts.killGraceMs >= 0
+      ? opts.killGraceMs
+      : KILL_GRACE_MS;
   const args = [
     "--model",
     model,
@@ -104,7 +108,7 @@ export async function generateWithAgy(
           if (stopped) return;
           stopped = reason;
           signal("SIGTERM");
-          killTimer = setTimeout(() => signal("SIGKILL"), KILL_GRACE_MS);
+          killTimer = setTimeout(() => signal("SIGKILL"), killGraceMs);
         };
         const timer = setTimeout(() => stop(`timed out after ${timeoutMs}ms`), timeoutMs);
         const onAbort = () => stop("aborted");

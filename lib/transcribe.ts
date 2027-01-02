@@ -7,6 +7,78 @@
 /** Well under OpenAI's 25 MB cap and the proxy body limit; ~25 minutes of opus at 48 kbps. */
 export const DICTATION_MAX_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_TRANSCRIBE_MODEL = "gpt-transcribe";
+export const MAX_TRANSCRIBE_PROMPT_CHARS = 80;
+
+const STRIP_CONTROL_CHARS_RE =
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+const EDGE_PUNCTUATION_RE = /^[\s.,!?;:'"“”‘’()[\]-]+|[\s.,!?;:'"“”‘’()[\]-]+$/g;
+
+/**
+ * Sanitize an optional vocabulary hint prompt for OpenAI transcription:
+ * strips control/zero-width/bidi characters, collapses whitespace, trims,
+ * and caps at 80 Unicode code points without splitting surrogate pairs.
+ */
+export function sanitizeTranscribePrompt(raw?: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const collapsed = raw
+    .replace(STRIP_CONTROL_CHARS_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!collapsed) return undefined;
+  const capped = Array.from(collapsed).slice(0, MAX_TRANSCRIBE_PROMPT_CHARS).join("").trim();
+  return capped.length > 0 ? capped : undefined;
+}
+
+const WAKE_GREETING_PREFIX_RE = /^(?:hey|hi|yo|okay|ok)\b/i;
+
+/**
+ * Build a non-wake-matching STT vocabulary hint sentence for Ambient standby and mid-turn wake checks.
+ * Includes the wake name and greeted form while keeping them mid-sentence so verbatim echoes do not
+ * trigger start-of-sentence or clause-boundary wake rules (and omits "stop" so noisy clips never
+ * hallucinate a speech-stop command).
+ */
+export function buildWakeTranscribePrompt(wakePhrase?: string | null): string | undefined {
+  const cleanWake = sanitizeTranscribePrompt(wakePhrase);
+  if (!cleanWake) return undefined;
+  const full = WAKE_GREETING_PREFIX_RE.test(cleanWake)
+    ? `Speaker may address ${cleanWake}.`
+    : `Speaker may address ${cleanWake} (Hey ${cleanWake}).`;
+  if (Array.from(full).length <= MAX_TRANSCRIBE_PROMPT_CHARS) {
+    return sanitizeTranscribePrompt(full);
+  }
+  return sanitizeTranscribePrompt(`Speaker may address ${cleanWake}.`);
+}
+
+function normalizeForPromptEcho(text: string): string {
+  return text
+    .replace(STRIP_CONTROL_CHARS_RE, "")
+    .replace(/[()[\]]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(EDGE_PUNCTUATION_RE, "")
+    .toLowerCase();
+}
+
+/** True when a transcript is a verbatim or distinctive partial echo of the sent STT vocabulary hint prompt. */
+export function isTranscribePromptEcho(transcript: string, sentPrompt?: string | null): boolean {
+  if (!sentPrompt) return false;
+  const normPrompt = normalizeForPromptEcho(sentPrompt);
+  if (!normPrompt) return false;
+  const normTranscript = normalizeForPromptEcho(transcript);
+  if (!normTranscript) return false;
+  if (normTranscript === normPrompt) return true;
+
+  // Catch truncated or partial echoes that reproduce the boilerplate prefix or a >=4-word span of the prompt.
+  const promptWords = normPrompt.split(" ").filter(Boolean);
+  const transcriptWords = normTranscript.split(" ").filter(Boolean);
+  if (promptWords.length >= 3 && transcriptWords.length >= 3) {
+    const boilerplatePrefix = promptWords.slice(0, 3).join(" ");
+    if (normTranscript.startsWith(boilerplatePrefix)) return true;
+  }
+  if (transcriptWords.length >= 4 && normPrompt.includes(normTranscript)) {
+    return true;
+  }
+  return false;
+}
 
 /** True when either dictation or inline voice mode allows calling /api/transcribe. */
 export function isTranscribeEnabled(isEnabled: (id: string) => boolean): boolean {
@@ -55,6 +127,7 @@ export function dictationFileName(mimeType: string): string | null {
 export type TranscribeOptions = {
   apiKey: string;
   model?: string;
+  prompt?: string;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 };
@@ -70,6 +143,8 @@ export async function transcribeClip(clip: Blob, opts: TranscribeOptions): Promi
   const form = new FormData();
   form.append("file", clip, fileName);
   form.append("model", opts.model || DEFAULT_TRANSCRIBE_MODEL);
+  const cleanPrompt = sanitizeTranscribePrompt(opts.prompt);
+  if (cleanPrompt) form.append("prompt", cleanPrompt);
 
   const timeout = AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS);
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;

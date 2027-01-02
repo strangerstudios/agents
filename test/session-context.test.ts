@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 register("../scripts/test-ts-loader.mjs", import.meta.url);
-const { screenContext, sessionContext } = await import("../lib/sessions/live-status" + ".js");
+const { screenContext, sessionContext, screenModel, impliedWindow } = await import("../lib/sessions/live-status" + ".js");
 const { lastContext } = await import("../lib/sessions/transcript" + ".js");
 
 test("reads % and tokens off a Claude Code statusline", () => {
@@ -59,4 +59,25 @@ test("lastContext ignores usage from before the last compaction", async () => {
   const boundary = JSON.stringify({ type: "system", subtype: "compact_boundary", content: "Conversation compacted" });
   writeFileSync(path, [turn, boundary].join("\n") + "\n");
   assert.equal(await lastContext("claude", path), null);
+});
+
+test("lastContext ignores Codex token_count entries before ContextCompaction", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctx-codex-"));
+  const path = join(dir, "rollout.jsonl");
+  const before = JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 180_000, output_tokens: 4_000 }, model_context_window: 272_000 } } });
+  const compacted = JSON.stringify({ type: "event_msg", payload: { type: "item_completed", item: { id: "c1", type: "ContextCompaction" } } });
+  writeFileSync(path, [before, compacted].join("\n") + "\n");
+  assert.equal(await lastContext("codex", path), null);
+
+  const after = JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 12_000, output_tokens: 500 }, model_context_window: 272_000 } } });
+  writeFileSync(path, [before, compacted, after].join("\n") + "\n");
+  assert.deepEqual(await lastContext("codex", path), { tokens: 12_500, window: 272_000 });
+});
+
+test("Codex screenModel recognizes Astra/Sol footers across reasoning levels and impliedWindow snaps 500k", () => {
+  assert.equal(screenModel(["  GPT-6.3-Astra max · ~/proj"], "codex"), "gpt-6.3-astra");
+  assert.equal(screenModel(["  GPT-6.3-Astra ultra · ~/proj"], "codex"), "gpt-6.3-astra");
+  assert.equal(screenModel(["  GPT-6.3-Astra persistent · ~/proj"], "codex"), "gpt-6.3-astra");
+  assert.equal(screenModel(["  GPT-6.2-Sol high · ~/proj"], "codex"), "gpt-6.2-sol");
+  assert.equal(impliedWindow(250_000, 50), 500_000);
 });

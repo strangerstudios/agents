@@ -7,15 +7,17 @@
  * a time and the toggles switch between them.
  */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { closeView as closeLayoutView, moveView, openView, readLayout, resizeViews, writeLayout, type WorkspaceLayout } from "@/lib/workspace-layout";
+import { closeView as closeLayoutView, moveView, openView, partitionWorkspaceViews, readLayout, resizeViews, writeLayout, type WorkspaceLayout, type WorkspaceViewTier } from "@/lib/workspace-layout";
 
-export { closeView, normalizeLayout, openView, type WorkspaceLayout } from "@/lib/workspace-layout";
+export { WORKSPACE_PANE_FULLSCREEN, closeView, normalizeLayout, openView, partitionWorkspaceViews, resolveFullscreenView, shouldIgnoreFullscreenEscape, type WorkspaceLayout, type WorkspaceViewTier } from "@/lib/workspace-layout";
 
 export type WorkspaceViewSpec = {
   id: string;
   label: string;
   /** Short hint for the View menu. */
   hint?: string;
+  /** Toolbar placement: pinned primary icon or inside the `⋯` overflow menu. Defaults to `"primary"`. */
+  tier?: WorkspaceViewTier;
   /** Optional attention count badge shown on the view's toolbar toggle. */
   badge?: number;
   /** Optional action buttons rendered in the card header before Maximize/Close. */
@@ -35,13 +37,28 @@ const maximizeIcon = (on: boolean) => (
       : <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" strokeLinecap="round" strokeLinejoin="round" />}
   </svg>
 );
+const fullScreenIcon = (on: boolean) => (
+  <svg className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+    {on ? (
+      <>
+        <rect height="16" rx="2" width="18" x="3" y="4" />
+        <path d="M10 14l-3 3m0-3v3h3M14 10l3-3m0 3V7h-3" strokeLinecap="round" strokeLinejoin="round" />
+      </>
+    ) : (
+      <>
+        <rect height="16" rx="2" width="18" x="3" y="4" />
+        <path d="M14 8h3v3m0-3l-4 4M10 16H7v-3m0 3l4-4" strokeLinecap="round" strokeLinejoin="round" />
+      </>
+    )}
+  </svg>
+);
 const closeIcon = (
   <svg className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
     <path d="M6 18L18 6M6 6l12 12" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
 
-const iconBtn = "flex h-6 w-6 items-center justify-center rounded transition hover:opacity-70";
+const iconBtn = "flex h-6 w-6 items-center justify-center rounded transition hover:opacity-70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]";
 
 /** Line icons for the built-in views; plugin views fall back to their first letter. */
 const VIEW_ICONS: Record<string, string> = {
@@ -51,7 +68,22 @@ const VIEW_ICONS: Record<string, string> = {
   artifacts: "M6 3h9l4 4v14H6zM14 3v5h5",
   terminal: "M4 17l6-6-6-6M12 19h8",
   browser: "M12 3a9 9 0 100 18 9 9 0 000-18zM3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18",
+  "voice-debug": "M3 12h3l2.5-6 3 12 2.5-8 2 2h5",
 };
+
+const moreIcon = (
+  <svg aria-hidden className="h-3.5 w-3.5" fill="currentColor" viewBox="0 0 24 24">
+    <circle cx="5" cy="12" r="1.75" />
+    <circle cx="12" cy="12" r="1.75" />
+    <circle cx="19" cy="12" r="1.75" />
+  </svg>
+);
+
+const checkIcon = (
+  <svg aria-hidden className="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth={2.2} viewBox="0 0 24 24">
+    <path d="M5 13l4 4L19 7" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
 
 function ViewIcon({ view }: { view: WorkspaceViewSpec }) {
   const d = VIEW_ICONS[view.id];
@@ -64,9 +96,9 @@ function ViewIcon({ view }: { view: WorkspaceViewSpec }) {
 }
 
 /**
- * One toggle per available view in the panel header: filled when the view is
- * open. With `stack` on a click opens or closes that view; with it off a click
- * switches to it.
+ * One toggle per primary view in the panel header, plus a `⋯` overflow menu
+ * for secondary/plugin views when any exist. With `stack` on a click opens or
+ * closes that view; with it off a click switches to it.
  */
 export function WorkspaceViewMenu({
   views,
@@ -81,6 +113,45 @@ export function WorkspaceViewMenu({
   onOpen: (id: string) => void;
   onClose?: (id: string) => void;
 }) {
+  const { primary, overflow, hasOpenOverflow, overflowBadge } = partitionWorkspaceViews(views, layout.open);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const closeMenu = useCallback((returnFocus: boolean) => {
+    setMenuOpen(false);
+    if (returnFocus) {
+      triggerRef.current?.focus();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    itemRefs.current[0]?.focus();
+    const onDown = (e: PointerEvent) => {
+      if (!wrapRef.current?.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    // Claim Escape in capture phase before brew-chat-workspace's window Escape handler interrupts the turn.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenu(true);
+      }
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [closeMenu, menuOpen]);
+
+  const effectiveMenuOpen = menuOpen && overflow.length > 0;
+
   return (
     <div
       aria-label="Views"
@@ -88,7 +159,7 @@ export function WorkspaceViewMenu({
       role="toolbar"
       style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-input-bg, var(--fg-elevated))" }}
     >
-      {views.map((v) => {
+      {primary.map((v) => {
         const open = layout.open.includes(v.id);
         const action = !stack ? (open ? `${v.label} (showing)` : `Show ${v.label}`) : open ? `Hide ${v.label}` : `Show ${v.label}`;
         return (
@@ -96,9 +167,9 @@ export function WorkspaceViewMenu({
             key={v.id}
             aria-label={action}
             aria-pressed={open}
-            className="relative flex h-6 w-7 items-center justify-center rounded transition hover:opacity-80"
+            className="relative flex h-10 min-w-10 items-center justify-center rounded transition hover:opacity-80 md:h-6 md:min-w-0 md:w-7"
             onClick={() => { if (open && stack && onClose) onClose(v.id); else if (!open || !stack) onOpen(v.id); }}
-            style={open ? { background: "var(--fg-accent-subtle-bg)", color: "var(--fg-accent)" } : { color: "var(--fg-text-dim)" }}
+            style={open ? { background: "var(--fg-accent-subtle-bg)", color: "var(--fg-accent)" } : { color: "var(--fg-text-muted)" }}
             title={v.hint ? `${v.label}: ${v.hint}` : v.label}
             type="button"
           >
@@ -114,6 +185,122 @@ export function WorkspaceViewMenu({
           </button>
         );
       })}
+      {overflow.length > 0 && (
+        <div
+          className="relative flex"
+          onBlur={(e) => {
+            if (menuOpen && !wrapRef.current?.contains(e.relatedTarget as Node | null)) {
+              setMenuOpen(false);
+            }
+          }}
+          ref={wrapRef}
+        >
+          <button
+            ref={triggerRef}
+            aria-expanded={effectiveMenuOpen}
+            aria-haspopup="menu"
+            aria-label="More views"
+            className="relative flex h-10 min-w-10 items-center justify-center rounded transition hover:opacity-80 md:h-6 md:min-w-0 md:w-7"
+            onClick={() => setMenuOpen((o) => !o)}
+            style={effectiveMenuOpen || hasOpenOverflow ? { background: "var(--fg-accent-subtle-bg)", color: "var(--fg-accent)" } : { color: "var(--fg-text-muted)" }}
+            title="More views"
+            type="button"
+          >
+            {moreIcon}
+            {overflowBadge > 0 ? (
+              <span
+                className="absolute -right-1 -top-1 flex h-3.5 min-w-[14px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none tabular-nums"
+                style={{ background: "var(--fg-state-attention)", color: "var(--fg-state-attention-text)" }}
+              >
+                {overflowBadge > 9 ? "9+" : overflowBadge}
+              </span>
+            ) : hasOpenOverflow ? (
+              <span
+                aria-hidden
+                className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full"
+                style={{ background: "var(--fg-accent)" }}
+              />
+            ) : null}
+          </button>
+          {effectiveMenuOpen && (
+            <div
+              aria-label="More views"
+              className="absolute right-0 top-full z-40 mt-1 min-w-[14rem] max-w-[18rem] rounded-lg border p-1 shadow-lg"
+              onKeyDown={(e) => {
+                if (e.key === "Tab") {
+                  setMenuOpen(false);
+                  return;
+                }
+                const items = itemRefs.current.slice(0, overflow.length).filter((el): el is HTMLButtonElement => el !== null);
+                if (items.length === 0) return;
+                const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  items[(idx + 1) % items.length]?.focus();
+                } else if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  items[(idx - 1 + items.length) % items.length]?.focus();
+                } else if (e.key === "Home") {
+                  e.preventDefault();
+                  items[0]?.focus();
+                } else if (e.key === "End") {
+                  e.preventDefault();
+                  items[items.length - 1]?.focus();
+                }
+              }}
+              role="menu"
+              style={{ background: "var(--fg-elevated)", borderColor: "var(--fg-elevated-border, var(--fg-panel-border))" }}
+            >
+              {overflow.map((v, i) => {
+                const open = layout.open.includes(v.id);
+                return (
+                  <button
+                    key={v.id}
+                    ref={(el) => { itemRefs.current[i] = el; }}
+                    aria-checked={open}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition hover:opacity-80 focus:outline-none focus-visible:ring-1"
+                    onClick={() => {
+                      if (stack) {
+                        if (open && onClose) onClose(v.id);
+                        else if (!open) onOpen(v.id);
+                      } else {
+                        onOpen(v.id);
+                        closeMenu(true);
+                      }
+                    }}
+                    role={stack ? "menuitemcheckbox" : "menuitemradio"}
+                    style={{ color: open ? "var(--fg-accent)" : "var(--fg-text)" }}
+                    type="button"
+                  >
+                    <span className="flex h-4 w-4 shrink-0 items-center justify-center" style={{ color: open ? "var(--fg-accent)" : "var(--fg-text-muted)" }}>
+                      <ViewIcon view={v} />
+                    </span>
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate font-medium">{v.label}</span>
+                      {v.hint && (
+                        <span className="line-clamp-2 text-[10px] leading-tight" style={{ color: "var(--fg-text-dim)" }}>
+                          {v.hint}
+                        </span>
+                      )}
+                    </span>
+                    {typeof v.badge === "number" && v.badge > 0 && (
+                      <span
+                        className="flex h-4 min-w-[16px] shrink-0 items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none tabular-nums"
+                        style={{ background: "var(--fg-state-attention)", color: "var(--fg-state-attention-text)" }}
+                      >
+                        {v.badge > 9 ? "9+" : v.badge}
+                      </span>
+                    )}
+                    <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center" style={{ color: "var(--fg-accent)" }}>
+                      {open ? checkIcon : null}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -162,16 +349,24 @@ export function useWorkspaceLayoutStore(layoutKey: string, stack: boolean, defau
 const DRAG_MIME = "application/x-agents-workspace-view";
 const RESIZE_STEP_PX = 24;
 
+export function WorkspaceFullscreenIcon({ active }: { active: boolean }) {
+  return fullScreenIcon(active);
+}
+
 export function WorkspacePanel({
   views,
   layout,
   stack,
   onLayoutChange,
+  fullscreenView = null,
+  onFullscreenChange,
 }: {
   views: WorkspaceViewSpec[];
   layout: WorkspaceLayout;
   stack: boolean;
   onLayoutChange: (layout: WorkspaceLayout) => void;
+  fullscreenView?: string | null;
+  onFullscreenChange?: (id: string | null) => void;
 }) {
   const sectionRefs = useRef(new Map<string, HTMLElement>());
   // Reorder drag: the view being dragged and the insertion index it would drop at.
@@ -182,6 +377,7 @@ export function WorkspacePanel({
 
   const byId = new Map(views.map((v) => [v.id, v]));
   const open = cur.open.map((id) => byId.get(id)).filter((v): v is WorkspaceViewSpec => !!v);
+  const activeFullscreen = fullscreenView && open.some((v) => v.id === fullscreenView) ? fullscreenView : null;
 
   if (open.length === 0) {
     return (
@@ -197,9 +393,9 @@ export function WorkspacePanel({
 
   // Every open view stays mounted (a terminal would lose its shell); hidden ones get display:none.
   const shown = open;
-  const isHidden = (id: string) => !!cur.maximized && cur.maximized !== id;
-  const isCollapsed = (id: string) => cur.collapsed.includes(id) && cur.maximized !== id;
-  const canReorder = !cur.maximized && open.length > 1;
+  const isHidden = (id: string) => !!cur.maximized && cur.maximized !== id && activeFullscreen !== id;
+  const isCollapsed = (id: string) => cur.collapsed.includes(id) && cur.maximized !== id && activeFullscreen !== id;
+  const canReorder = !cur.maximized && !activeFullscreen && open.length > 1;
   const busy = !!drag || !!live;
 
   // Views without a stored size get the average share, so a new view isn't a sliver.
@@ -242,12 +438,13 @@ export function WorkspacePanel({
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {shown.map((v, idx) => {
+        const isFullscreen = activeFullscreen === v.id;
         const collapsed = isCollapsed(v.id);
         const maximized = cur.maximized === v.id;
         const hidden = isHidden(v.id);
         // The divider pairs this view with the next expanded one, even across collapsed headers.
         const next = shown.slice(idx + 1).find((n) => !isCollapsed(n.id) && !isHidden(n.id));
-        const resizable = !!next && !hidden && !collapsed;
+        const resizable = !!next && !hidden && !collapsed && !activeFullscreen;
         const dropBefore = drag && drag.over === idx && drag.id !== v.id && shown[idx - 1]?.id !== drag.id;
         const dropAfter = drag && idx === shown.length - 1 && drag.over === shown.length && drag.id !== v.id;
         return (
@@ -255,7 +452,12 @@ export function WorkspacePanel({
             <section
               ref={(el) => { if (el) sectionRefs.current.set(v.id, el); else sectionRefs.current.delete(v.id); }}
               aria-label={v.label}
-              className="relative flex min-h-0 flex-1 flex-col overflow-hidden border-b"
+              className={
+                isFullscreen
+                  ? "fixed inset-0 z-[52] flex flex-col overflow-hidden"
+                  : "relative flex min-h-0 flex-1 flex-col overflow-hidden border-b"
+              }
+              data-workspace-fullscreen={isFullscreen ? v.id : undefined}
               onDragOver={(e) => {
                 if (!drag) return;
                 e.preventDefault();
@@ -265,12 +467,20 @@ export function WorkspacePanel({
                 if (over !== drag.over) setDrag({ ...drag, over });
               }}
               onDrop={(e) => { if (!drag) return; e.preventDefault(); dropAt(drag.over); }}
-              style={{ borderColor: "var(--fg-elevated-border)", opacity: drag?.id === v.id ? 0.5 : 1 }}
+              style={
+                isFullscreen
+                  ? { background: "var(--fg-panel)", color: "var(--fg-text)" }
+                  : { borderColor: "var(--fg-elevated-border)", opacity: drag?.id === v.id ? 0.5 : 1 }
+              }
             >
               {dropBefore && <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-0.5" style={{ background: "var(--fg-accent)" }} />}
               {dropAfter && <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-0.5" style={{ background: "var(--fg-accent)" }} />}
               <div
-                className="flex h-8 shrink-0 items-center gap-1 px-2"
+                className={
+                  isFullscreen
+                    ? "flex h-10 shrink-0 items-center gap-1.5 border-b px-3"
+                    : "flex h-8 shrink-0 items-center gap-1 px-2"
+                }
                 draggable={canReorder}
                 onDragEnd={() => setDrag(null)}
                 onDragStart={(e) => {
@@ -278,13 +488,17 @@ export function WorkspacePanel({
                   e.dataTransfer.effectAllowed = "move";
                   setDrag({ id: v.id, over: idx });
                 }}
-                style={{ background: "var(--fg-accent-subtle-bg)", cursor: canReorder ? "grab" : undefined }}
+                style={{
+                  background: "var(--fg-accent-subtle-bg)",
+                  borderColor: isFullscreen ? "var(--fg-elevated-border)" : undefined,
+                  cursor: canReorder ? "grab" : undefined,
+                }}
                 title={canReorder ? "Drag to reorder (Alt+↑/↓ from the keyboard)" : undefined}
               >
                 <button
                   aria-expanded={!collapsed}
                   className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11px] font-semibold uppercase tracking-[0.12em] transition hover:opacity-80"
-                  disabled={maximized}
+                  disabled={maximized || isFullscreen}
                   onClick={() => onLayoutChange({
                     ...layout,
                     collapsed: collapsed ? layout.collapsed.filter((c) => c !== v.id) : [...layout.collapsed, v.id],
@@ -295,10 +509,10 @@ export function WorkspacePanel({
                     onLayoutChange(moveView(layout, v.id, e.key === "ArrowUp" ? Math.max(0, idx - 1) : idx + 2));
                   }}
                   style={{ color: "var(--fg-text-muted)" }}
-                  title={collapsed ? "Expand" : "Collapse"}
+                  title={isFullscreen ? v.label : collapsed ? "Expand" : "Collapse"}
                   type="button"
                 >
-                  {chevron(!collapsed)}
+                  {!isFullscreen && chevron(!collapsed)}
                   <span className="truncate">{v.label}</span>
                 </button>
                 {v.headerActions && (
@@ -306,22 +520,63 @@ export function WorkspacePanel({
                     {v.headerActions}
                   </div>
                 )}
-                {open.length > 1 && (
+                {open.length > 1 && !isFullscreen && (
                   <button
                     aria-label={maximized ? `Restore ${v.label}` : `Maximize ${v.label}`}
                     className={iconBtn}
                     onClick={() => onLayoutChange({ ...layout, maximized: maximized ? null : v.id, collapsed: layout.collapsed.filter((c) => c !== v.id) })}
                     style={{ color: "var(--fg-text-muted)" }}
-                    title={maximized ? "Restore" : "Maximize"}
+                    title={maximized ? "Restore panel" : "Maximize in column"}
                     type="button"
                   >
                     {maximizeIcon(maximized)}
                   </button>
                 )}
+                {onFullscreenChange && (
+                  isFullscreen ? (
+                    <button
+                      aria-label={`Exit full screen ${v.label}`}
+                      aria-pressed
+                      className="flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)]"
+                      onClick={() => onFullscreenChange(null)}
+                      style={{
+                        background: "var(--fg-elevated)",
+                        borderColor: "var(--fg-elevated-border)",
+                        color: "var(--fg-text)",
+                      }}
+                      title="Exit full screen (Esc)"
+                      type="button"
+                    >
+                      {fullScreenIcon(true)}
+                      <span>Exit full screen</span>
+                      <kbd
+                        className="hidden rounded border px-1 py-0.5 font-mono text-[10px] leading-none sm:inline"
+                        style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-dim)" }}
+                      >
+                        Esc
+                      </kbd>
+                    </button>
+                  ) : (
+                    <button
+                      aria-label={`Full screen ${v.label}`}
+                      aria-pressed={false}
+                      className={iconBtn}
+                      onClick={() => onFullscreenChange(v.id)}
+                      style={{ color: "var(--fg-text-muted)" }}
+                      title="Full screen"
+                      type="button"
+                    >
+                      {fullScreenIcon(false)}
+                    </button>
+                  )
+                )}
                 <button
                   aria-label={`Close ${v.label}`}
                   className={iconBtn}
-                  onClick={() => onLayoutChange(closeLayoutView(layout, v.id))}
+                  onClick={() => {
+                    if (isFullscreen) onFullscreenChange?.(null);
+                    onLayoutChange(closeLayoutView(layout, v.id));
+                  }}
                   style={{ color: "var(--fg-text-muted)" }}
                   title="Close view"
                   type="button"

@@ -182,6 +182,8 @@ export function PublishedArtifactPreview({
   onNavigateRoot,
   onNavigatePublished,
   onChanged,
+  isFullscreen = false,
+  onToggleFullscreen,
 }: {
   item: SmartPublishedItem;
   threadId: string | null | undefined;
@@ -189,6 +191,8 @@ export function PublishedArtifactPreview({
   onNavigateRoot: () => void;
   onNavigatePublished: () => void;
   onChanged: () => void;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
 }) {
   const [reloadNonce, setReloadNonce] = useState(0);
   const [copied, setCopied] = useState(false);
@@ -263,6 +267,21 @@ export function PublishedArtifactPreview({
           <button className="rounded border px-2 py-0.5 transition hover:opacity-80" onClick={reloadFrame} style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" }} title="Reload artifact" type="button">
             Reload
           </button>
+          {onToggleFullscreen && (
+            <button
+              aria-label={isFullscreen ? "Exit full screen" : "Full screen"}
+              aria-pressed={isFullscreen}
+              className="rounded border px-2 py-0.5 transition hover:opacity-80"
+              onClick={onToggleFullscreen}
+              style={isFullscreen
+                ? { borderColor: "var(--fg-accent)", background: "var(--fg-accent-subtle-bg)", color: "var(--fg-text)" }
+                : { borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" }}
+              title={isFullscreen ? "Exit full screen (Esc)" : "Full screen"}
+              type="button"
+            >
+              {isFullscreen ? "Exit full screen" : "Full screen"}
+            </button>
+          )}
           <a className="rounded border px-2 py-0.5 transition hover:opacity-80" href={item.url} rel="noreferrer" style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" }} target="_blank">
             Open ↗
           </a>

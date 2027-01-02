@@ -1,14 +1,24 @@
 # Harness sessions
 
-Admins can run **Claude Code**, **Codex**, **pi**, or a plain **shell** from the web UI. Each session is a [herdr](https://herdr.dev) pane on the server that runs the app. The pane shows up as a chat: its inbox row tracks Working, Blocked, and Needs you, and its transcript is read from the harness's own session log.
+Admins can run **Claude Code**, **Codex**, **Antigravity**, **pi**, or a plain **shell** from the web UI. Each session is a [herdr](https://herdr.dev) pane on the server that runs the app. The pane shows up as a chat: its inbox row tracks Working, Blocked, and Needs you, and its transcript is read from the harness's own session log.
 
 Experimental, off by default: turn on **Settings → Features → Harness sessions** (or `STRANGER_AGENTS_FEATURES=sessions`). Admins can use every workspace; other users only the workspaces that list them (see [Letting non-admins run sessions](#letting-non-admins-run-sessions)). Sessions refuse to run under `AUTH_MODE=email-only` unless `STRANGER_AGENTS_SESSIONS_ALLOW_EMAIL_ONLY=1` (local testing only).
 
 ## Requirements
 
 - `herdr` installed for the service user. The app talks to its socket, `~/.config/herdr/herdr.sock` by default (`HERDR_SOCKET`, `HERDR_BIN` override).
-- The harness CLIs (`claude`, `codex`, `pi`) installed and logged in for the same user. They run as that user, with its logins.
+- The harness CLIs (`claude`, `codex`, `agy`, `pi`) installed and logged in for the same user. They run as that user, with its logins.
 - A herdr server running (`herdr` in a terminal, or as a service). Sessions are panes in it, so you can also attach from a terminal.
+
+### Codex setup
+
+To run OpenAI Codex sessions (including GPT-6 Astra and Sol models):
+
+1. Install the Codex CLI (`npm i -g @openai/codex`) and sign in (`codex login`) as the user that runs the herdr server (the service user, or the server's `runAs` user). Make sure `codex` is on that user's `PATH`.
+2. Copy `config/sessions.example.json` to `config/sessions.json` and restart the app. The example `codex` entry ships with current GPT-6 Astra, Sol, Terra, and Luna models, their `context_window` sizes, `-m {model}`, `--no-daemon`, and `--dangerously-bypass-approvals-and-sandbox`.
+   - `--no-daemon` keeps each Codex pane out of Codex's shared background server so per-pane environment variables and hooks stay scoped to that pane; remove it only if you are on an older Codex CLI release that does not recognize the flag.
+3. Codex writes session rollouts under `~/.codex/sessions/YYYY/MM/DD/` and reads defaults and trusted directories from `~/.codex/config.toml`. Override the rollout directory with `CODEX_SESSIONS_DIR` for the default server, or `codexSessionsDir` on a named entry in `config/sessions.json` `servers` (and in **Admin → Usage** settings for subscription quota meters).
+4. In **Workspaces → select workspace → Settings**, bind the workspace to an agent, enable **Codex** (and optionally **Chat** / **Shell**), and pick its default model and reasoning effort.
 
 ## Starting a session
 
@@ -37,6 +47,12 @@ Each agents workspace maps to a herdr workspace, and each session is a tab in it
 
 A harness started outside the web app (from a phone client or a terminal) can be turned into a session chat with `POST /api/sessions/adopt` and `{ "paneId": "w1:p4" (or "terminalId"), "workspaceId"?: "…", "title"?: "…", "move"?: true }`. Without `workspaceId`, the caller's workspace whose folder is the pane's folder and which runs that harness is used. The pane moves into the workspace's herdr workspace unless `move` is `false` (its pane id changes; use the one returned). Adopting a pane that already has a session returns that session (200 instead of 201). An adopted pane left in place (`move: false`) is not used to place later sessions. Adopted sessions record their permission mode as unknown, so a resume starts with prompts on. An API key with the `sessions:adopt` scope can call this route and nothing else, which suits a companion service. Any admin (or such a key) can adopt any pane on the herdr server; admins already share that trust through Shell sessions. If the pane moved but the chat couldn't be saved, the error carries the new `pane_id` for a retry; `terminalId` (stable across moves) can be sent instead of `paneId`. A `model` must be one the workspace allows; without one, the model seen in the pane is kept if allowed, else the harness default. Without `workspaceId`, only a workspace whose folder is exactly the pane's folder is picked; pass `workspaceId` for a pane in a subfolder. Adopted sessions are ended by the idle-sessions job like any other.
 
+### Starting sessions with a scoped key
+
+A companion service (a phone client's server, say) can start and drive agent sessions with an API key carrying the `sessions:start` scope instead of an unscoped key. Its only routes are `POST /api/threads` (create a chat), `POST /api/sessions` (start a session), `POST /api/sessions/<threadId>/prompt` (send a message), `GET /api/sessions/catalog`, and `GET /api/sessions/workspaces`; every other route (reading or deleting chats, input, resume, adopt, the inbox, jobs) answers 401, and reading replies isn't part of this scope. Only an admin can create such a key, and it acts as that admin on its own chats, with a few limits: no shell harness (starting or prompting one is 403 `shell_not_allowed`, and a prompt to a session whose agent has exited is 409 `no_agent` rather than being run in the leftover shell), a session starts only in the chat's own workspace (`workspace_required`, `workspace_mismatch`), the worker and agent fields (`orchestratorThreadId`, `taskId`, `roleLabel`, `agentId`, `expectedMinutes`) are 400 `field_not_allowed`, and the `POST /api/threads` retry conflict returns only `{ id }`. Permission prompts follow the workspace's normal default, which bypasses them, so the key can run an agent that executes commands unattended as the server's user: treat it like shell access for that admin and keep it on a trusted server. A top orchestrator it starts gets the same briefing, env, and pin as one started in the browser, and Claude Code still needs the admin's connected Claude account. As with any API-key start, personal connections and workspace-scoped proxies aren't added to the pane. The app never passes the caller's key into a pane: an orchestrator reads `STRANGER_AGENTS_API_KEY` from its own environment.
+
+Before downgrading to a version without the `sessions:start` scope, revoke these keys: an older version doesn't recognize the scope, so it treats the key as unrestricted.
+
 If the harness opens on a startup dialog (Claude's folder-trust prompt, a Codex update notice), the chat shows it as **Blocked** with a button per option. The first message waits and is sent once the harness is ready.
 
 Messages keep their line breaks in Claude Code, Codex, pi, and Antigravity chats: the prompt is pasted as one block (CRLF becomes LF, control characters are dropped, trailing spaces go, and three or more blank lines shrink to one). Shell sessions, harnesses herdr knows that we haven't checked, and the `pane run` fallback get the message on one line, since a newline there would run or submit early. Answers typed into a question dialog are always one line. In the chat view, a user message over six lines (or long enough to wrap past them) shows its first six lines with **Show more** / **Show less**; the choice survives transcript refreshes.
@@ -51,11 +67,11 @@ Sessions start with the harness's permission bypass flags (`skipPermissionsArgs`
 
 ## Catalog
 
-`config/sessions.json` (untracked, read once per process: restart after editing it) lists the harnesses, their models, and launch arguments. See `config/sessions.example.json`. Without it, Claude Code, Codex, pi, and Shell are offered with a free-form model field. In `args`, `"{model}"` is replaced by the chosen model; a flag right before `"{model}"` is dropped when no model is picked.
+`config/sessions.json` (untracked, read once per process: restart after editing it) lists the harnesses, their models, and launch arguments. See `config/sessions.example.json`. Without it, Claude Code, Codex, pi, Antigravity, and Shell are offered with a free-form model field. In `args`, `"{model}"` is replaced by the chosen model; a flag right before `"{model}"` is dropped when no model is picked.
 
 ### Reasoning effort
 
-`POST /api/sessions` takes an optional `effort` (`low | medium | high | xhigh | max`; anything else is 400 `invalid_effort`), mapped per harness at launch: Claude Code `--effort <level>`, Codex `-c model_reasoning_effort=<level>` (no `max`: 400 `effort_unsupported`), pi `--thinking <level>`. Antigravity carries effort in the model id: a model ending in `-<effort>` that disagrees with `effort` is 400 `effort_mismatch`; one without a suffix switches to its `<model>-<effort>` sibling when the catalog lists it (else 400 `effort_unsupported`); a suffixed model with no `effort` records the suffix. A catalog entry whose `args` already fix the effort (the flag, or for pi a `:<level>` suffix on `--model`) keeps it: a different `effort` is 400 `effort_mismatch`, and the fixed level is what gets recorded. Without `effort` the harness starts on its own default, as before. The level is stored on `agent_sessions.effort` and reused by a resume. Managed workers must send it (see [orchestrator.md](orchestrator.md)).
+`POST /api/sessions` takes an optional `effort` (`low | medium | high | xhigh | max`; anything else is 400 `invalid_effort`), mapped per harness at launch: Claude Code `--effort <level>`, Codex `-c model_reasoning_effort=<level>`, pi `--thinking <level>`. Antigravity carries effort in the model id: a model ending in `-<effort>` that disagrees with `effort` is 400 `effort_mismatch`; one without a suffix switches to its `<model>-<effort>` sibling when the catalog lists it (else 400 `effort_unsupported`); a suffixed model with no `effort` records the suffix. A catalog entry whose `args` already fix the effort (the flag, or for pi a `:<level>` suffix on `--model`) keeps it: a different `effort` is 400 `effort_mismatch`, and the fixed level is what gets recorded. Without `effort` the harness starts on its own default, as before. The level is stored on `agent_sessions.effort` and reused by a resume. Managed workers must send it (see [orchestrator.md](orchestrator.md)).
 
 ## More than one herdr server
 

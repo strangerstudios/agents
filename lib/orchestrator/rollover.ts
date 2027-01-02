@@ -29,6 +29,11 @@ export function carryOrchestrationOnSplit(oldThreadId: string, newThreadId: stri
   // 'sending' too: a send in flight that fails is released by row id and must retry on the new chat.
   db.prepare("UPDATE orchestrator_compactions SET thread_id = ? WHERE thread_id = ? AND handback_status IN ('pending', 'retry', 'sending')").run(newThreadId, oldThreadId);
   db.prepare("UPDATE OR IGNORE orchestrator_ask_nudges SET thread_id = ? WHERE thread_id = ? AND delivered_at IS NULL").run(newThreadId, oldThreadId);
+  // The heartbeat setting follows the orchestrator (a row the new chat already has wins).
+  db.prepare(`
+    INSERT OR IGNORE INTO orchestrator_settings (thread_id, heartbeat_minutes, last_heartbeat_at)
+    SELECT ?, heartbeat_minutes, last_heartbeat_at FROM orchestrator_settings WHERE thread_id = ?
+  `).run(newThreadId, oldThreadId);
   // Tasks (through their event path), the current objective, and artifacts.
   carryTaskLedgerOnSplit(oldThreadId, newThreadId);
   // The pin follows the conversation.

@@ -15,6 +15,7 @@ process.env.DATA_DIR = join(tmp, "data");
 mkdirSync(process.env.DATA_DIR, { recursive: true });
 process.env.CLAUDE_PROJECTS_DIR = join(tmp, "claude-projects");
 process.env.HERDR_BIN = fileURLToPath(new URL("./fixtures/fake-herdr.mjs", import.meta.url));
+process.env.HERDR_START_SETTLE_MS = "0";
 process.env.FAKE_HERDR_BY_SOCKET = "1";
 const sock = join(tmp, "herdr.sock");
 process.env.HERDR_SOCKET = sock;

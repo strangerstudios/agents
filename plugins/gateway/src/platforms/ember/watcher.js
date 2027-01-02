@@ -132,7 +132,10 @@ export class EmberThreadWatcher {
     // Without the key there is nothing to read with; the next delivery teaches it.
     if (!key || !botId) return this.reschedule(thread);
     // A turn already running or queued in the room will answer or has answered.
-    if (this.client.isRoomBusy(roomId)) return this.reschedule(thread);
+    if (this.client.isRoomBusy(roomId)) {
+      this.logger.log?.(`[agents-gateway][ember] watched skip (room busy) ws=${this.workspace} room=${roomId} thread=${parentId}`);
+      return this.reschedule(thread);
+    }
 
     const messages = await readWithClientKeys(this.client, roomId, (roomKey) => this.fetchThread({ origin: this.settings.origin, roomId, key: roomKey, parentId, fetchImpl: this.client.fetchImpl }));
     if (!messages) {

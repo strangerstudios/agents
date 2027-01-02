@@ -82,9 +82,14 @@ function splitHeader(buf: Buffer): { header: { size: number; truncated: boolean 
 }
 
 export type FileEntry = { name: string; type: "directory" | "file"; size: number | null; mtime: number | null };
+export type RunAsStat = { type: "directory" | "file" | "other"; size: number; mtime: number };
 
 export async function listFilesAs(runAs: RunAs, ws: DbWorkspace, relDir = ""): Promise<FileEntry[]> {
   return JSON.parse((await runFileHelper(runAs, ["list", ws.root_path, relDir], { maxBytes: 16 * 1024 * 1024 })).toString("utf8"));
+}
+
+export async function statFileAs(runAs: RunAs, ws: DbWorkspace, relPath: string): Promise<RunAsStat> {
+  return JSON.parse((await runFileHelper(runAs, ["stat", ws.root_path, relPath], { maxBytes: 16 * 1024 })).toString("utf8")) as RunAsStat;
 }
 
 export async function readFileAs(runAs: RunAs, ws: DbWorkspace, relPath: string): Promise<{ content: string; truncated: boolean }> {

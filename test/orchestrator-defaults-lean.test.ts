@@ -82,9 +82,10 @@ test("workspace config defaultEffort validates, round-trips, and resolves on ses
   assert.equal(normalized.harnesses[0].defaultEffort, "low");
   assert.equal(normalized.harnesses[1].defaultEffort, "high");
 
-  assert.throws(() => cfg.normalizeSessionsConfig({
+  const codexMax = cfg.normalizeSessionsConfig({
     harnesses: [{ id: "codex", defaultEffort: "max" }],
-  }, catalog), /up to xhigh/);
+  }, catalog);
+  assert.equal(codexMax.harnesses[0].defaultEffort, "max");
 
   assert.throws(() => cfg.normalizeSessionsConfig({
     harnesses: [{ id: "agy", default: "gemini-4-neon-high", defaultEffort: "low" }],

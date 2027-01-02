@@ -19,7 +19,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { appConfig } from "@/config/app";
-import { decideFolderAccess, isEffectivelyInvited, parseAllowedDomains, type FolderAccess } from "@/lib/access-policy";
+import { decideFolderAccess, isEffectivelyInvited, type FolderAccess } from "@/lib/access-policy";
 import { getDb, getUserContextPrefs, setUserContextSelected, type DbUserContext } from "@/lib/db";
 import { plainHeadingText, sanitizeFrontmatterValue } from "@/lib/heading-text";
 
@@ -394,7 +394,10 @@ export function isInvitedUser(userId: number): boolean {
     | { invited?: number; email: string }
     | undefined;
   if (!row) return false;
-  return isEffectivelyInvited(row.invited, row.email, parseAllowedDomains(appConfig.auth.googleAllowedDomains));
+  return isEffectivelyInvited(row.invited, row.email, {
+    rawAllowedDomains: appConfig.auth.googleAllowedDomains,
+    rawAllowedEmails: appConfig.auth.googleAllowedEmails,
+  });
 }
 
 /** A folder or file id that is safe to join onto a section dir (no separators, no dot-dot). */

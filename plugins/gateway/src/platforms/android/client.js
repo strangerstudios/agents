@@ -10,7 +10,7 @@ import { resolveAcl } from "../../runtime/acl.js";
 import { describeCapabilities } from "../../runtime/prompt-builder.js";
 import { discoverSkills } from "../../runtime/skills/discover.js";
 import { classifyErrorMessage } from "../../runtime/thread-utils.js";
-import { classifyUploadPaths } from "../../runtime/upload-paths.js";
+import { buildUploadSkippedNotice, openUploadStream, screenUploadPaths, uploadDisplayName, UploadChangedError } from "../../runtime/upload-paths.js";
 import { downscaleImage } from "../../runtime/image-utils.js";
 import { getOrCreateConversationSession, storeMessage, trackSessionActivity, updateMessageContent } from "../../history/store.js";
 import { buildAssistantTurnMetadata } from "../../history/tool-trace.js";
@@ -976,12 +976,22 @@ export class AndroidChannelClient {
     const files = [];
     const notes = [];
     if (uploadPaths.length) {
-      const { valid, missing } = classifyUploadPaths(uploadPaths);
+      const { valid, missing, denied } = screenUploadPaths(uploadPaths, { allowedRoots: this.deployment.uploads?.allowed_roots });
+      for (const { path, reason } of denied) {
+        this.logger.warn?.(`[agents-gateway][android] upload skipped thread=${threadId} file=${basename(path)} reason=${reason}`);
+        notes.push(buildUploadSkippedNotice(path, reason));
+      }
       for (const path of valid) {
         try {
-          files.push(await this.storeFile(threadId, { name: basename(path), source: path }));
+          // Read from a verified fd, never by re-opening the path (see openVerifiedUpload).
+          files.push(await this.storeFile(threadId, { name: uploadDisplayName(path), source: openUploadStream(path) }));
         } catch (err) {
-          notes.push(`_Attachment failed: \`${basename(path)}\` (${err.message})._`);
+          if (err instanceof UploadChangedError) {
+            this.logger.warn?.(`[agents-gateway][android] upload skipped thread=${threadId} file=${basename(path)} reason=${err.reason}`);
+            notes.push(buildUploadSkippedNotice(path, err.reason));
+          } else {
+            notes.push(`_Attachment failed: \`${basename(path)}\` (${err.message})._`);
+          }
         }
       }
       for (const path of missing) notes.push(`_Attachment failed: \`${basename(path)}\` was referenced but doesn't exist on disk._`);

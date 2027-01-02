@@ -1,7 +1,16 @@
-const AUTOMEM_ENDPOINT = process.env.AUTOMEM_ENDPOINT || "http://127.0.0.1:8001";
-const AUTOMEM_API_KEY = process.env.AUTOMEM_API_KEY;
 const TIMEOUT_MS = 5000;
 const DEEP_RECALL_TIMEOUT_MS = 20000;
+
+// Read at call time, not import time: entry points (check-config, the
+// gateway) load .env after their imports are evaluated.
+const AUTOMEM_ENDPOINT = () => process.env.AUTOMEM_ENDPOINT || "http://127.0.0.1:8001";
+const AUTOMEM_API_KEY = () => process.env.AUTOMEM_API_KEY || "";
+
+// The gateway's own AutoMem endpoint and key. Skill runs never receive these;
+// the scoped proxy (scoped-proxy.js) forwards to them on a skill's behalf.
+export function automemUpstream() {
+  return { endpoint: AUTOMEM_ENDPOINT(), apiKey: AUTOMEM_API_KEY() };
+}
 
 // Explicit remembering language opts a query into the expensive recall options
 // (auto_decompose + expand_entities) and the longer timeout; everything else
@@ -55,12 +64,14 @@ function passesPrivateRules(tags, workspace, query, rules) {
 }
 
 export function filterMemoriesForWorkspace(memories = [], workspace, { allowUntagged = true, privateTags } = {}, query = "") {
-  const currentTag = workspaceTag(workspace);
+  const currentTag = workspaceTag(workspace).toLowerCase();
   const rules = compilePrivateRules(privateTags);
   return memories.filter((entry) => {
     const tags = getTags(entry);
     if (!passesPrivateRules(tags, workspace || "unknown", query, rules)) return false;
-    const workspaceTags = tags.filter((tag) => String(tag).startsWith("ws:"));
+    // AutoMem matches tags case-insensitively, so "WS:finance" is the same
+    // workspace tag as "ws:finance" and must not read as untagged.
+    const workspaceTags = tags.map((tag) => String(tag).trim().toLowerCase()).filter((tag) => tag.startsWith("ws:"));
     if (!workspaceTags.length) return allowUntagged;
     return workspaceTags.includes(currentTag) || workspaceTags.includes("ws:public");
   });
@@ -78,7 +89,7 @@ async function withTimeout(url, options = {}, timeoutMs = TIMEOUT_MS) {
 
 function buildHeaders(extra = {}) {
   return {
-    "X-API-Key": AUTOMEM_API_KEY,
+    "X-API-Key": AUTOMEM_API_KEY(),
     ...extra,
   };
 }
@@ -115,7 +126,7 @@ export function boundedRecallQuery(query) {
 
 export async function recallMemories(query, config = {}, context = {}) {
   query = boundedRecallQuery(query);
-  if (!AUTOMEM_API_KEY || !config?.enabled || !query) return [];
+  if (!AUTOMEM_API_KEY() || !config?.enabled || !query) return [];
 
   const params = new URLSearchParams({
     query,
@@ -130,7 +141,7 @@ export async function recallMemories(query, config = {}, context = {}) {
   params.append("expand_entities", String(deep));
 
   try {
-    const response = await withTimeout(`${AUTOMEM_ENDPOINT}/recall?${params.toString()}`, {
+    const response = await withTimeout(`${AUTOMEM_ENDPOINT()}/recall?${params.toString()}`, {
       headers: buildHeaders({ Accept: "application/json" }),
     }, deep ? DEEP_RECALL_TIMEOUT_MS : TIMEOUT_MS);
     if (!response.ok) {
@@ -153,7 +164,7 @@ export async function recallMemories(query, config = {}, context = {}) {
 
 export async function lookupMemories({ query, tags = [], limit = 5, autoDecompose = true, expandEntities = true, workspace, privacy = {}, tagMatch } = {}) {
   query = boundedRecallQuery(query);
-  if (!AUTOMEM_API_KEY || !query) return [];
+  if (!AUTOMEM_API_KEY() || !query) return [];
 
   const params = new URLSearchParams({
     query,
@@ -167,7 +178,7 @@ export async function lookupMemories({ query, tags = [], limit = 5, autoDecompos
   if (tagMatch) params.append("tag_match", tagMatch);
 
   try {
-    const response = await withTimeout(`${AUTOMEM_ENDPOINT}/recall?${params.toString()}`, {
+    const response = await withTimeout(`${AUTOMEM_ENDPOINT()}/recall?${params.toString()}`, {
       headers: buildHeaders({ Accept: "application/json" }),
     }, autoDecompose || expandEntities ? DEEP_RECALL_TIMEOUT_MS : TIMEOUT_MS);
     if (!response.ok) {
@@ -189,14 +200,14 @@ export async function lookupMemories({ query, tags = [], limit = 5, autoDecompos
 }
 
 export async function storeMemory({ content, tags = [], importance = 0.5, type = "Context", workspace } = {}) {
-  if (!AUTOMEM_API_KEY || !content) return false;
+  if (!AUTOMEM_API_KEY() || !content) return false;
   const finalTags = [...new Set([
     ...tags,
     ...(workspace ? [workspaceTag(workspace)] : []),
   ])];
 
   try {
-    const response = await withTimeout(`${AUTOMEM_ENDPOINT}/memory`, {
+    const response = await withTimeout(`${AUTOMEM_ENDPOINT()}/memory`, {
       method: "POST",
       headers: buildHeaders({
         "Content-Type": "application/json",
@@ -215,7 +226,7 @@ export async function storeMemory({ content, tags = [], importance = 0.5, type =
 }
 
 export async function archiveExchange({ deploymentId, query, responseText, context, memoryConfig }) {
-  if (!AUTOMEM_API_KEY || !memoryConfig?.enabled || !memoryConfig.archive_messages) return false;
+  if (!AUTOMEM_API_KEY() || !memoryConfig?.enabled || !memoryConfig.archive_messages) return false;
   if (!query || query.trim().length < 5) return false;
 
   const tags = [
@@ -229,7 +240,7 @@ export async function archiveExchange({ deploymentId, query, responseText, conte
   const content = `[${context.userName} -> ${context.assistantName} in ${context.location}] Q: ${query.slice(0, 200)} A: ${(responseText || "").slice(0, 260)}`;
 
   try {
-    const response = await withTimeout(`${AUTOMEM_ENDPOINT}/memory`, {
+    const response = await withTimeout(`${AUTOMEM_ENDPOINT()}/memory`, {
       method: "POST",
       headers: buildHeaders({
         "Content-Type": "application/json",

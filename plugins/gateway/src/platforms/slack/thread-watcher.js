@@ -578,6 +578,7 @@ export class SlackThreadWatcher {
         if (uploadPaths.length > 0) {
           await this.helpers.uploadFilesToThread(this.slackClient, thread.channel_id, thread.thread_ts, [...new Set(uploadPaths)], {
             rememberOwnPost: this.rememberOwnPost,
+            allowedRoots: this.deployment.uploads?.allowed_roots,
           });
         }
 

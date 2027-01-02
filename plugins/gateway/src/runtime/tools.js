@@ -7,7 +7,7 @@ import { tool, generateText } from "ai";
 import { z } from "zod";
 import { lookupMemories, storeMemory, recallTagsFor } from "../memory/automem.js";
 import Database from "better-sqlite3";
-import { homedir, tmpdir } from "os";
+import { homedir } from "os";
 import { randomUUID } from "node:crypto";
 import net from "node:net";
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -22,6 +22,7 @@ import { buildPluginTools, mergePluginTools } from "./tool-plugins.js";
 import { describeImage, findTurnImage } from "./image-analysis.js";
 import { getUserPluginSecretByEmail, getRequesterPluginSecret } from "./user-plugin-secrets.js";
 import { extractDocumentText } from "./document-extract.js";
+import { writeBuiltinExport } from "./upload-paths.js";
 import { createReminder, listReminders, cancelReminder, getReminder } from "../services/reminders/store.js";
 import { getMessenger, listMessengerKeys } from "../services/reminders/messengers.js";
 import { canTargetOthers, resolveDeliveryTarget } from "../services/reminders/delivery.js";
@@ -743,8 +744,7 @@ ${transcript}
 \`\`\`
 `;
 
-  const filePath = join(tmpdir(), `agents-gateway-chat-summary-${Date.now()}.md`);
-  await writeFile(filePath, markdown, "utf8");
+  const filePath = writeBuiltinExport("chat-summary.md", markdown);
   return { title: generatedTitle, filePath, messageCount: messages.length, summary: summaryBody };
 }
 
@@ -779,6 +779,9 @@ export function buildTools({ context, profile, deployment, acl, onToolEvent, tur
 
   // Populated after plugin tools merge and ACL filtering runs; read lazily on execution.
   let allowedToolNames = null;
+  // Prevent a model loop from re-firing the same skill (or replaying its cache
+  // into Slack) multiple times within a single turn.
+  const invokedSkills = new Set();
   const urlGuards = deployment.tools?.url_guards || [];
   const checkUrlGuard = (url) => evaluateUrlGuard(url, urlGuards, allowedToolNames);
 
@@ -1129,10 +1132,7 @@ export function buildTools({ context, profile, deployment, acl, onToolEvent, tur
         filename: z.string().min(1).describe("Filename with extension, e.g. notes.md"),
       }),
       execute: async ({ content, filename }) => {
-        const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, "-");
-        const filePath = join(tmpdir(), `agents-gateway-export-${Date.now()}-${safeName}`);
-        await writeFile(filePath, content, "utf8");
-        return `[UPLOAD:${filePath}]`;
+        return `[UPLOAD:${writeBuiltinExport(filename, content)}]`;
       },
     }),
     list_directory: tool({
@@ -1183,6 +1183,32 @@ export function buildTools({ context, profile, deployment, acl, onToolEvent, tur
           if (value === undefined || value === null || value === "") continue;
           stringParams[String(key).toUpperCase()] = String(value);
         }
+        // Reject missing required params before starting the runner or writing cache.
+        const explicitReq = Array.isArray(loaded.frontmatter?.required_params)
+          ? loaded.frontmatter.required_params.map((k) => String(k).toUpperCase())
+          : [];
+        const rawFmParams = Array.isArray(loaded.frontmatter?.params) ? loaded.frontmatter.params : [];
+        const isObjectParamList = rawFmParams.some((p) => p && typeof p === "object");
+        const mustHave = explicitReq.length
+          ? explicitReq
+          : isObjectParamList
+            ? (loaded.required_params || []).map((k) => String(k).toUpperCase())
+            : (loaded.required_params?.length ? [String(loaded.required_params[0]).toUpperCase()] : []);
+        const missing = mustHave.filter((k) => !stringParams[k]);
+        if (missing.length > 0) {
+          return {
+            ok: false,
+            error: `Missing required param(s) for skill '${loaded.name}': ${missing.join(", ")}. Pass them via params, e.g. { ${missing[0]}: "..." }.`,
+          };
+        }
+        const dedupeKey = `${loaded.name}:${JSON.stringify(Object.entries(stringParams).sort(([a], [b]) => a.localeCompare(b)))}`;
+        if (invokedSkills.has(dedupeKey)) {
+          return {
+            ok: false,
+            duplicate: true,
+            error: `Skill '${loaded.name}' was already started or served from cache with these exact params in this turn. Do not call run_skill again with the same arguments.`,
+          };
+        }
         try {
           const handle = await startSkillRunner({
             deployment,
@@ -1200,8 +1226,9 @@ export function buildTools({ context, profile, deployment, acl, onToolEvent, tur
             skillFile: loaded.filename,
             platform: context.platform,
           });
+          invokedSkills.add(dedupeKey);
           if (handle?.cached) {
-            return { ok: true, cached: true, note: "Served from today's cache — output already posted to this thread. Suggest REFRESH=1 for a fresh run." };
+            return { ok: true, cached: true, note: "Served from today's cache — output already posted to this thread. Do NOT call run_skill again; suggest REFRESH=1 to the user if they want a fresh run." };
           }
           return {
             ok: true,
@@ -1439,13 +1466,23 @@ export function buildTools({ context, profile, deployment, acl, onToolEvent, tur
       }),
       execute: async ({ query, hook }) => {
         const accounts = getGistAccounts();
+        if (!accounts.length) {
+          return "search_gists is not configured (GATEWAY_GIST_ACCOUNTS is empty), so gists were NOT searched. Say so; don't report that no gist exists.";
+        }
         const queryLc = query.toLowerCase();
         const hookLc = hook ? hook.toLowerCase() : null;
         const results = [];
+        const failed = [];
         for (const user of accounts) {
           const r = await ghFetch(`/users/${encodeURIComponent(user)}/gists?per_page=100`);
-          if (!r.ok) continue;
-          for (const g of (r.data || [])) {
+          // A 200 with an unreadable body isn't "no gists": count it as a failure.
+          if (!r.ok || !Array.isArray(r.data)) {
+            // An HTML error page would put raw markup in the agent's context; use the status.
+            const error = !r.ok ? (r.status && /</.test(r.error || "") ? `HTTP ${r.status}` : r.error) : "Invalid GitHub response";
+            failed.push({ user, error });
+            continue;
+          }
+          for (const g of r.data) {
             const desc = String(g.description || "").toLowerCase();
             const fileNames = Object.keys(g.files || {});
             const fileBlob = fileNames.join(" ").toLowerCase();
@@ -1456,10 +1493,21 @@ export function buildTools({ context, profile, deployment, acl, onToolEvent, tur
             }
           }
         }
-        if (results.length === 0) {
-          return `No existing gists found for "${query}"${hook ? ` (hook: ${hook})` : ""} across accounts: ${accounts.join(", ")}. You may need to create a new one.`;
+        // One line per distinct error, so a missing token isn't repeated per account.
+        const byError = new Map();
+        for (const { user, error } of failed) byError.set(error, [...(byError.get(error) || []), user]);
+        const gap = failed.length
+          ? ` Could not read ${[...byError].map(([error, users]) => `${users.join(", ")} (${error})`).join("; ")}, so ${failed.length === 1 ? "that account was" : "those accounts were"} NOT searched.`
+          : "";
+        if (failed.length === accounts.length) {
+          return `Gist search failed for every account, so gists were NOT searched.${gap}`;
         }
-        let out = `Found ${results.length} existing snippet(s):\n\n`;
+        const failedSet = new Set(failed.map((f) => f.user));
+        const searched = accounts.filter((u) => !failedSet.has(u));
+        if (results.length === 0) {
+          return `No gist descriptions or file names matched "${query}"${hook ? ` (hook: ${hook})` : ""} in the newest 100 public gists of: ${searched.join(", ")}.${gap} Older gists, secret gists and gist code were not searched.`;
+        }
+        let out = `Found ${results.length} existing snippet(s):${gap}\n\n`;
         for (const r of results) {
           out += `**[${r.source}]** ${r.description}\n  URL: ${r.url}\n  Files: ${r.files.join(", ")}\n\n`;
         }

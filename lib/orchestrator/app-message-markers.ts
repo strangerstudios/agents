@@ -9,6 +9,7 @@ export const WORKER_EVENT_VERBS = {
   worker_done: "finished",
   worker_blocked: "is blocked",
   worker_gone: "exited unexpectedly",
+  worker_stalled: "is stalled",
 } as const;
 export type WorkerEventType = keyof typeof WORKER_EVENT_VERBS;
 
@@ -38,3 +39,11 @@ export function decisionPingLead(seq: number, verb: DecisionPingVerb): string {
 export const DECISION_DONE_TAIL = ": user says it's done. Verify.";
 /** Fixed tail of an action card's `handed off` ping: the user owns the rest, so the agent drops it. */
 export const DECISION_HANDOFF_TAIL = ": the user is taking it from here. Your part is done: do not verify it, follow up on it, or schedule a check-in.";
+
+/** A periodic check-in while workers run: `[Heartbeat] N workers running ...`, ending `Next: <HEARTBEAT_NEXT>`. */
+export const HEARTBEAT_LEAD = "[Heartbeat]";
+/** The whole reply to a heartbeat when nothing needs the user; the chat view folds it into the heartbeat row. */
+export const HEARTBEAT_QUIET_REPLY = "Heartbeat: all on track.";
+export const HEARTBEAT_NEXT = `look at the workers marked ⚠ (their screen: GET /api/sessions/<id>/transcript?limit=20). Tell the user only what is unexpected: stuck, blocked, over time, or finished and not followed up. If nothing is, reply with exactly "${HEARTBEAT_QUIET_REPLY}" and nothing else. Keep the board current and add Suggested next items for follow-up work you see.`;
+/** The user moved a board item: `[Board] The user ...` (one line). */
+export const BOARD_LEAD = "[Board]";

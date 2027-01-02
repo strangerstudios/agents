@@ -10,6 +10,8 @@ import { normalizeWorkspaceRootPath } from "@/lib/workspace-file-links";
 import { HtmlContent, looksLikeHtmlFragment } from "./html-content";
 import { ArtifactPane, type PendingDiff } from "./artifact-pane";
 import { Icons } from "./nav/icons";
+import { TurnHoverFooter } from "./turn-hover-footer";
+import { formatTurnCost, formatTurnDuration, formatTurnReasoning, type TurnMetadata } from "@/lib/turn-metadata";
 import { Rail, AccountMenuItem, RAIL_WIDTH_ICONS, RAIL_WIDTH_LABELED, type RailItem } from "./nav/rail";
 import { InboxColumn } from "./nav/inbox-column";
 import { EndSessionDialog } from "./nav/end-session-dialog";
@@ -27,7 +29,7 @@ import { appBadgeSupported, isInstalledApp, useAppBadge } from "./nav/app-badge"
 import { shouldKeepArtifactInApp, shouldOpenArtifactInSameTab } from "@/lib/artifact-nav";
 import { dropPushSubscription, reportPresence, useWebPush } from "./nav/web-push";
 import { fetchThread, forgetThread, getCachedThread, prefetchThread, wasDenied, type ThreadPayload } from "./nav/thread-cache";
-import { prefetchSession, setSessionCacheUser } from "@/lib/session-cache";
+import { forgetSession, prefetchSession, setSessionCacheUser } from "@/lib/session-cache";
 import { setDecisionsCacheUser } from "@/lib/decisions-cache";
 import { shouldAttachChatTurn } from "@/lib/chat-turn-attach";
 import { ThreadSkeleton } from "./nav/thread-skeleton";
@@ -50,7 +52,8 @@ import { ContextFileEditor } from "./context-panel";
 import { WorkspacePane, WorkspaceTerminal, WorkspacesView } from "./workspace-pane";
 import { BrowserView } from "./workspace/browser-view";
 import { browserProfileFor } from "@/lib/browser/profile";
-import { WorkspacePanel, WorkspaceViewMenu, closeView, normalizeLayout, openView, useWorkspaceLayoutStore, type WorkspaceViewSpec } from "./workspace/workspace-panel";
+import { WORKSPACE_PANE_FULLSCREEN, WorkspaceFullscreenIcon, WorkspacePanel, WorkspaceViewMenu, closeView, normalizeLayout, openView, resolveFullscreenView, shouldIgnoreFullscreenEscape, useWorkspaceLayoutStore, type WorkspaceViewSpec } from "./workspace/workspace-panel";
+import { VoiceDebugPanel } from "./workspace/voice-debug-panel";
 import { DecisionsPanel, type DecisionFocusTarget } from "./orchestrator/decisions-panel";
 import { FOCUS_DECISION_EVENT } from "./orchestrator/decision-chip";
 import { WorkspaceChanges } from "./workspace-changes";
@@ -80,6 +83,7 @@ import {
   type Artifact,
 } from "@/lib/artifacts";
 import { setStorageUser, userGet, userSet } from "@/lib/user-storage";
+import { applyBlurOlderRecent, readBlurOlderRecent } from "@/lib/display-settings";
 import { loadDraft, loadDraftPastes, saveDraft, clearDraft, draftThreadIds, sessionDraftKey } from "@/lib/composer-drafts";
 import { withDecisionReply } from "@/lib/decision-reply";
 import { beginSend, discardUnsent, sendFailed, sendSucceeded } from "@/lib/unsent-messages";
@@ -111,6 +115,15 @@ import { ComposerActions, useComposerDictation } from "./composer-actions";
 import { FloatingVoicePill, VoiceOrbDock } from "./voice-orb-dock";
 import { useVoiceMode, type ComposerVoice } from "@/lib/use-voice-mode";
 import { isVoiceModeAllowed, isWorkspaceVoicePending, type VoiceAssistantMessage, type VoiceBlockedState } from "@/lib/voice";
+import {
+  decideWorkspaceUiAction,
+  formatWorkspaceUiPromptMeta,
+  resolveFullscreenTargetPanel,
+  WorkspaceUiEventDeduper,
+  type WorkspaceUiGuardReason,
+  type WorkspaceUiResolvedTarget,
+} from "@/lib/workspace-ui-client";
+import type { WorkspaceUiActionEvent } from "@/lib/workspace-ui-events";
 
 const EMPTY_VOICE_MESSAGES: VoiceAssistantMessage[] = [];
 import { ContextMeter, type ContextReading } from "./sessions/context-meter";
@@ -195,6 +208,9 @@ function discardEarlyUploads(files: PendingFile[]) {
 
 type MessageDebugMeta = {
   model?: string;
+  reasoningLevel?: string | null;
+  durationMs?: number;
+  costUsd?: number;
   inputTokens?: number;
   outputTokens?: number;
   cacheReadTokens?: number;
@@ -427,6 +443,25 @@ function useIsMobile() {
   return isMobile;
 }
 
+// Compact desktop viewports (<= 1366px, e.g. 1280px second monitors) auto-collapse the
+// labeled left rail when both Inbox and Workspace panes are open so the center column breathes.
+function useIsCompactDesktop() {
+  const [isCompact, setIsCompact] = useState(false);
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(max-width: 1366px)");
+    const update = () => setIsCompact(mq.matches);
+    update();
+    if (mq.addEventListener) mq.addEventListener("change", update);
+    else mq.addListener(update);
+    return () => {
+      if (mq.removeEventListener) mq.removeEventListener("change", update);
+      else mq.removeListener(update);
+    };
+  }, []);
+  return isCompact;
+}
+
 function useMobileTextInputFocused(isMobile: boolean): boolean {
   const [focused, setFocused] = useState(false);
   const shrunkRef = useRef(false);
@@ -623,8 +658,10 @@ export function BrewChatWorkspace() {
   const canPickModel = currentUser?.role === "admin";
   const selectedModel = canPickModel ? selectedModelPick : "auto";
   const isMobile = useIsMobile();
+  const isCompactDesktop = useIsCompactDesktop();
   const mobileTextInputFocused = useMobileTextInputFocused(isMobile);
   const layout = useLayoutState(currentUser?.email ?? null, isMobile, activeThreadId);
+  const [railCompactOverride, setRailCompactOverride] = useState<boolean | null>(null);
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
   const setSidebarOpenRef = useRef(layout.setSidebarOpen);
@@ -666,6 +703,22 @@ export function BrewChatWorkspace() {
   // Bumped when the user picks All files: the Files view closes any open file and shows the tree.
   const [wsShowTree, setWsShowTree] = useState(0);
   const [wsFilesRefreshing, setWsFilesRefreshing] = useState(false);
+  const wsFilesDirtyRef = useRef(false);
+  const handleWsFilesDirtyChange = useCallback((dirty: boolean) => {
+    wsFilesDirtyRef.current = dirty;
+  }, []);
+  const uiActionDeduperRef = useRef<WorkspaceUiEventDeduper | null>(null);
+  if (!uiActionDeduperRef.current) uiActionDeduperRef.current = new WorkspaceUiEventDeduper();
+  const [pendingUiAction, setPendingUiAction] = useState<{
+    event: WorkspaceUiActionEvent;
+    target: WorkspaceUiResolvedTarget;
+    reason: WorkspaceUiGuardReason;
+  } | null>(null);
+  const applyWorkspaceUiTargetRef = useRef<(target: WorkspaceUiResolvedTarget, fromPrompt?: boolean) => void>(() => {});
+  const handleWorkspaceUiActionRef = useRef<(ev: WorkspaceUiActionEvent) => void>(() => {});
+  const handleWorkspaceUiAction = useCallback((ev: WorkspaceUiActionEvent) => {
+    handleWorkspaceUiActionRef.current(ev);
+  }, []);
   const sessionFilesRefreshAt = useRef(0);
   const [wsVersionsNonce, setWsVersionsNonce] = useState(0);
   const [pendingDiff, setPendingDiff] = useState<PendingDiff | null>(null);
@@ -691,6 +744,20 @@ export function BrewChatWorkspace() {
   const [contextEditTarget, setContextEditTarget] = useState<{ sectionId: string; sectionName: string; fileId: string; folderId?: string } | null>(null);
   const [contextRefresh, setContextRefresh] = useState(0);
   const [skillEditTarget, setSkillEditTarget] = useState<{ skillId: string; skillName: string } | null>(null);
+  const autoCollapseRail = !isMobile && isCompactDesktop && centerView === "chat" && layout.sidebarOpen && layout.artifactOpen;
+  const [prevAutoCollapseRail, setPrevAutoCollapseRail] = useState(autoCollapseRail);
+  if (prevAutoCollapseRail !== autoCollapseRail) {
+    setPrevAutoCollapseRail(autoCollapseRail);
+    if (!autoCollapseRail && railCompactOverride !== null) setRailCompactOverride(null);
+  }
+  const effectiveRailLabels = autoCollapseRail ? (railCompactOverride ?? false) : layout.railLabels;
+  const handleToggleRailLabels = () => {
+    if (autoCollapseRail) {
+      setRailCompactOverride(!effectiveRailLabels);
+      return;
+    }
+    layout.toggleRailLabels();
+  };
   const [skillsRefresh, setSkillsRefresh] = useState(0);
   // User's default agent for new chats. Distinct from the per-thread `agentId`,
   // which locks once a thread is created.
@@ -893,6 +960,7 @@ export function BrewChatWorkspace() {
     };
   }, [currentUser, adminMode, usageSpendEnabled]);
   const wsViewsOn = featureEnabled("workspace.views");
+  const browserViewOn = wsViewsOn && featureEnabled("browser");
   const smartTitlesOn = featureEnabled("chat.smart_titles");
   const teamReadOn = featureEnabled("chat.team_read");
   const orchestratorOn = featureEnabled("orchestrator");
@@ -901,8 +969,39 @@ export function BrewChatWorkspace() {
   const decisionsOn = orchestratorOn || sessionDecisionsOn;
   const wsStack = wsViewsOn && !isMobile;
   const wsLayoutStore = useWorkspaceLayoutStore(activeThreadId || "none", wsStack, "changed");
+  // Transient full-viewport overlay state for any 3rd-column panel (never persisted across reloads).
+  const wsFullscreenScope = `${activeThreadId ?? ""}|${centerView}|${layout.artifactOpen ? 1 : 0}|${contextEditTarget ? "ctx" : skillEditTarget ? "sk" : ""}`;
+  const [wsFullscreen, setWsFullscreen] = useState<{ scope: string; view: string } | null>(null);
+  const wsFullscreenView = wsFullscreen && wsFullscreen.scope === wsFullscreenScope ? wsFullscreen.view : null;
+  const setWsFullscreenView = useCallback(
+    (next: string | null | ((cur: string | null) => string | null)) => {
+      setWsFullscreen((prev) => {
+        const cur = prev && prev.scope === wsFullscreenScope ? prev.view : null;
+        const resolved = typeof next === "function" ? next(cur) : next;
+        return resolved ? { scope: wsFullscreenScope, view: resolved } : null;
+      });
+    },
+    [wsFullscreenScope],
+  );
+  const wsFullscreenBlockedRef = useRef(false);
+  const effectiveFullscreenViewRef = useRef<string | null>(null);
+  const wsLayoutRef = useRef<{ open: string[]; collapsed: string[]; maximized: string | null }>({
+    open: [],
+    collapsed: [],
+    maximized: null,
+  });
   // Switch the single-view pane, and open the same view in the stacked panel (workspace.views).
-  const showWsView = (id: "decisions" | "changed" | "artifacts" | "files") => { setWsView(id); if (wsViewsOn) wsLayoutStore.show(id); };
+  const showWsView = (id: "decisions" | "changed" | "artifacts" | "files" | "browser") => {
+    if (wsFullscreenView && wsFullscreenView !== id && wsFullscreenView !== WORKSPACE_PANE_FULLSCREEN) {
+      setWsFullscreen(null);
+    }
+    if (id === "browser") {
+      if (browserViewOn) wsLayoutStore.show("browser");
+      return;
+    }
+    setWsView(id);
+    if (wsViewsOn) wsLayoutStore.show(id);
+  };
   const openDecisionsPane = () => {
     showWsView("decisions");
     if (!isMobile && !layout.artifactOpen) layout.toggleArtifact();
@@ -1266,6 +1365,7 @@ export function BrewChatWorkspace() {
       if (ef) document.documentElement.style.setProperty("--fg-editor-font", ef);
       const es = userGet("agents-editor-font-size");
       if (es) document.documentElement.style.setProperty("--fg-editor-font-size", es + "px");
+      applyBlurOlderRecent(readBlurOlderRecent());
       const compactDashboard = userGet("agents-dashboard-compact-widgets");
       if (compactDashboard) {
         const parsed = JSON.parse(compactDashboard);
@@ -1824,12 +1924,29 @@ export function BrewChatWorkspace() {
     }
   }, [isActive, stop, setMessages, activeThreadId]);
 
-  // Esc cancels an in-progress response from anywhere, not just the composer.
+  // Esc exits workspace fullscreen first, otherwise cancels an in-progress response or active voice speech.
   useEffect(() => {
-    if (!isActive) return;
     function onKey(e: KeyboardEvent) {
       // Menus, the palette, and search claim their own Escape with preventDefault.
-      if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); handleInterrupt(); }
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (effectiveFullscreenViewRef.current) {
+        if (wsFullscreenBlockedRef.current || shouldIgnoreFullscreenEscape(e.target, document.activeElement, document)) {
+          return;
+        }
+        e.preventDefault();
+        setWsFullscreen(null);
+        return;
+      }
+      if (isActive) {
+        e.preventDefault();
+        handleInterrupt();
+        return;
+      }
+      const v = voiceRef.current;
+      if (v?.active && !v.pausedAway && (v.state === "speaking" || v.state === "thinking")) {
+        e.preventDefault();
+        v.bargeIn();
+      }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -1866,6 +1983,9 @@ export function BrewChatWorkspace() {
             const entry = data.entries[i];
             map[assistantMsgs[i].id] = {
               model: entry.model,
+              reasoningLevel: entry.reasoningLevel,
+              durationMs: entry.durationMs,
+              costUsd: entry.costUsd,
               inputTokens: entry.inputTokens,
               outputTokens: entry.outputTokens,
               cacheReadTokens: entry.cacheReadTokens,
@@ -2187,6 +2307,9 @@ export function BrewChatWorkspace() {
                 const usage = JSON.parse(m.usage);
                 usageMapFromDb[m.id] = {
                   model: usage.model,
+                  reasoningLevel: usage.reasoningLevel,
+                  durationMs: usage.durationMs,
+                  costUsd: usage.costUsd,
                   inputTokens: usage.inputTokens,
                   outputTokens: usage.outputTokens,
                   cacheReadTokens: usage.cacheReadTokens,
@@ -2918,6 +3041,7 @@ export function BrewChatWorkspace() {
     viewingThreadId: centerView === "chat" && pageVisible && activeThreadId && !inboxCoversThread ? activeThreadId : null,
     // Only the notifier tab (and installed app windows, for the badge) keep their stream open while hidden.
     listenWhileHidden: (notifyReplies && replyNotifier.isNotifier) || badgeLive,
+    onUiAction: handleWorkspaceUiAction,
     onNewReply: (row, before) => {
       if (getCachedThread(row.id)) { forgetThread(row.id); prefetchThread(row.id); }
       // A reply that comes with a new card or a block gets that notification instead; this device's pushes cover session replies.
@@ -3402,6 +3526,11 @@ export function BrewChatWorkspace() {
     if (legacy && applyLegacyChatsSearch(legacy)) pendingLegacyChatsRef.current = null;
   }, [projects, agents]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Keep Escape fullscreen exit paused while any top-level modal overlay is open.
+  useEffect(() => {
+    wsFullscreenBlockedRef.current = paletteOpen || shortcutsOpen || !!endSessionFor || !!resumePicker;
+  }, [paletteOpen, shortcutsOpen, endSessionFor, resumePicker]);
+
   // Keyboard accelerators. Every one of these also has a visible control.
   const inboxKeyRef = useRef<(e: KeyboardEvent) => void>(() => {});
   useEffect(() => {
@@ -3409,7 +3538,7 @@ export function BrewChatWorkspace() {
       // Keys a focused surface already consumed (the shared browser stage forwards and prevents every key) aren't shortcuts.
       if (e.defaultPrevented) return;
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); setPaletteOpen((o) => !o); return; }
-      if (e.metaKey || e.ctrlKey || e.altKey || paletteOpen || shortcutsOpen) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || paletteOpen || shortcutsOpen || effectiveFullscreenViewRef.current) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.closest("[data-key-capture]"))) return;
       const flat = inboxSections.flatMap((sec) => {
@@ -3522,6 +3651,7 @@ export function BrewChatWorkspace() {
       ? workspaceViewsVisible(wsLayoutStore, wsDefaultView, wsStack, ["files"])
       : wsView === "files"
   );
+  const wsVoiceDebugPaneOpen = wsPanelVisible && wsViewsOn && workspaceViewsVisible(wsLayoutStore, wsDefaultView, wsStack, ["voice-debug"]);
 
   // Open a workspace file from a chat message link via the same Files-pane path used by Changed files.
   const openWorkspaceFileActionRef = useRef<(relPath: string) => void>(() => {});
@@ -3540,6 +3670,102 @@ export function BrewChatWorkspace() {
   const handleOpenWorkspaceFile = useCallback((relPath: string) => {
     openWorkspaceFileActionRef.current(relPath);
   }, []);
+
+  // Single applier for SSE + Live Voice 3rd-column workspace UI actions (deduped by event id, non-destructive when editing/away/mobile).
+  applyWorkspaceUiTargetRef.current = (target: WorkspaceUiResolvedTarget, fromPrompt = false) => {
+    if (target.kind === "set_fullscreen" && !target.fullscreen) {
+      setWsFullscreen(null);
+      return;
+    }
+    if (
+      (target.kind === "show_view" || target.kind === "set_fullscreen") &&
+      target.view === "browser" &&
+      !browserViewOn
+    ) {
+      return;
+    }
+    if (fromPrompt) {
+      if (centerView !== "chat") setCenterView("chat");
+      setContextEditTarget(null);
+      setSkillEditTarget(null);
+    }
+    if (!layout.artifactOpen) layout.toggleArtifact();
+
+    // Compute the post-update fullscreen scope so entering full screen alongside opening the pane
+    // or closing an editor stays valid on the very next render.
+    const nextCenterView = fromPrompt ? "chat" : centerView;
+    const nextEditorTag = fromPrompt ? "" : contextEditTarget ? "ctx" : skillEditTarget ? "sk" : "";
+    const nextScope = `${activeThreadId ?? ""}|${nextCenterView}|1|${nextEditorTag}`;
+    const nextCanStack = wsHasPanel && wsViewsOn && wsStack && !nextEditorTag;
+
+    const applyOptionalFullscreen = (viewId: string, fullscreen?: boolean) => {
+      if (fullscreen === true) {
+        setWsFullscreen({ scope: nextScope, view: nextCanStack ? viewId : WORKSPACE_PANE_FULLSCREEN });
+      } else if (fullscreen === false) {
+        setWsFullscreen(null);
+      }
+    };
+
+    if (target.kind === "open_file") {
+      const nonce = Math.max(Date.now(), wsOpenPathNonceRef.current + 1);
+      wsOpenPathNonceRef.current = nonce;
+      setWsOpenPath({ path: target.path, nonce });
+      setWsFileFrom("all");
+      showWsView("files");
+      applyOptionalFullscreen("files", target.fullscreen);
+    } else if (target.kind === "open_artifact") {
+      setWsActiveArtifactId(`wsfile:${target.path}`);
+      showWsView("artifacts");
+      applyOptionalFullscreen("artifacts", target.fullscreen);
+    } else if (target.kind === "show_view") {
+      showWsView(target.view);
+      applyOptionalFullscreen(target.view, target.fullscreen);
+    } else {
+      const resolved = resolveFullscreenTargetPanel(target.view, {
+        canStackViews: nextCanStack,
+        effectiveFullscreenView: effectiveFullscreenViewRef.current,
+        openIds: wsLayoutRef.current.open,
+        collapsedIds: wsLayoutRef.current.collapsed,
+        maximizedId: wsLayoutRef.current.maximized,
+        wsCanFiles: wsCanFilesEarly,
+        wsView,
+        wsDefaultView,
+        hasOpenFile: wsOpenPath !== null,
+        hasActiveArtifact: wsActiveArtifactId !== null,
+      });
+      if (resolved.openViewId) {
+        showWsView(resolved.openViewId);
+      }
+      setWsFullscreen({ scope: nextScope, view: resolved.fullscreenId });
+    }
+  };
+  handleWorkspaceUiActionRef.current = (ev: WorkspaceUiActionEvent) => {
+    if (!ev || typeof ev.id !== "string" || !ev.id) return;
+    if (uiActionDeduperRef.current?.seenOrMark(ev.id)) return;
+    const decision = decideWorkspaceUiAction(ev, {
+      activeThreadId,
+      wsHasPanel,
+      wsCanFiles: wsCanFilesEarly,
+      decisionsViewOn,
+      browserViewOn,
+      centerView,
+      contextEditOpen: contextEditTarget !== null,
+      skillEditOpen: skillEditTarget !== null,
+      filesEditorDirty: wsFilesDirtyRef.current,
+      isMobile,
+    });
+    if (decision.kind === "ignore") return;
+    if (decision.kind === "prompt") {
+      setPendingUiAction({ event: ev, target: decision.target, reason: decision.reason });
+      return;
+    }
+    setPendingUiAction(null);
+    applyWorkspaceUiTargetRef.current(decision.target);
+  };
+  useEffect(() => {
+    setPendingUiAction(null);
+    wsFilesDirtyRef.current = false;
+  }, [activeThreadId]);
   const wsFileLinksRoot = wsHasPanel && wsCanFilesEarly && !activeWorkspace?.files_blocked && activeWorkspace?.kind !== "virtual"
     ? normalizeWorkspaceRootPath(activeWorkspace?.root_path)
     : null;
@@ -3895,6 +4121,7 @@ export function BrewChatWorkspace() {
     // Switching mid-response is fine (the server turn keeps running and is
     // rejoined on return), but queued follow-ups would fire into the new chat.
     if (isActive && queued.length > 0) return;
+    setWsFullscreen(null);
     if (tid === activeThreadId) { setCenterView("chat"); pushNav({ view: "chat", threadId: tid }); return; }
     pruneIfEmpty(activeThreadId);
     setActiveThreadId(tid);
@@ -4386,6 +4613,8 @@ export function BrewChatWorkspace() {
     saveThreads(stored.filter((t) => t.id !== tid));
     deleteArtifactsForThread(tid);
     clearDraft(tid);
+    clearDraft(sessionDraftKey(tid));
+    forgetSession(tid);
     // Remove from DB
     fetch(`/api/threads/${tid}`, { method: "DELETE" }).catch(() => {});
     // Update React state
@@ -5054,6 +5283,8 @@ export function BrewChatWorkspace() {
       }
     : undefined;
 
+  const activeThreadIsOrchestrator = activeInboxState ? activeOrchestratorMark : activeIsOrchestrator;
+
   const voice = useVoiceMode({
     enabled: voiceModeAllowed,
     activeThreadId,
@@ -5066,6 +5297,7 @@ export function BrewChatWorkspace() {
     isChatActive: activeSessionHarness ? activeSessionStatus === "working" : isActive,
     isTurnPending: voiceIsTurnPending,
     isWorkspaceSession: Boolean(activeSessionHarness || isPreSessionWorkspace),
+    isOrchestratorThread: activeThreadIsOrchestrator,
     blocked: voiceBlocked,
     pendingDecisionsCount: activeInboxState?.pendingDecisions ?? 0,
     onSubmitMessage: async (text) => {
@@ -5091,6 +5323,8 @@ export function BrewChatWorkspace() {
     },
     onSendChatMessage: sendPlainChatDecisionMessage,
     onRefreshDecisions: () => setDecisionsRefreshNonce((n) => n + 1),
+    hasWorkspaceFiles: Boolean(wsHasPanel && wsCanFilesEarly && !activeWorkspace?.files_blocked && activeWorkspace?.kind !== "virtual"),
+    onWorkspaceUiAction: handleWorkspaceUiAction,
   });
   voiceRef.current = voice;
 
@@ -5128,10 +5362,26 @@ export function BrewChatWorkspace() {
           liveConnected: false,
           liveSuspended: false,
           pendingDecision: null,
+          ambientWakePhrase: voice.ambientWakePhrase,
+          ambientStandby: false,
+          ambientFollowUpRemainingSec: 0,
+          ambientPendingUpdatesCount: 0,
+          pendingUpdatesCount: 0,
         }
       : voice),
     [voice],
   );
+
+  let latestEffectiveFullscreenView: string | null = null;
+  let latestWsLayout: { open: string[]; collapsed: string[]; maximized: string | null } = {
+    open: [],
+    collapsed: [],
+    maximized: null,
+  };
+  useEffect(() => {
+    effectiveFullscreenViewRef.current = latestEffectiveFullscreenView;
+    wsLayoutRef.current = latestWsLayout;
+  });
 
   if (!hydrated) {
     return (
@@ -5154,7 +5404,9 @@ export function BrewChatWorkspace() {
 
   const S = { panel: { background: "var(--fg-panel)", borderColor: "var(--fg-panel-border)" }, el: { background: "var(--fg-elevated)", borderColor: "var(--fg-elevated-border)" } };
   const dashboardDetailOpen = centerView === "dashboard" && !!dashboardWidgetId;
-  const rightPaneOpen = centerView === "dashboard" ? dashboardDetailOpen : layout.artifactOpen;
+  const rightPaneOpen = centerView === "dashboard"
+    ? dashboardDetailOpen
+    : (centerView === "chat" || !!contextEditTarget || !!skillEditTarget) && layout.artifactOpen;
   const rightPaneWidth = dashboardDetailOpen ? Math.max(layout.artifactWidth, 420) : layout.artifactWidth;
   const wsIsAdmin = currentUser?.role === "admin";
   const wsCanFiles = canUseWorkspaceFiles(activeThread?.workspaceId);
@@ -5189,6 +5441,11 @@ export function BrewChatWorkspace() {
     />
   );
   const chatHasDecisions = decisionsViewOn && ((activeInboxState?.pendingDecisions ?? 0) > 0 || (activeInboxState?.managedWorkers ?? 0) > 0);
+  const canStackViews = wsHasPanel && wsViewsOn && wsStack && !contextEditTarget && !skillEditTarget;
+  const toggleWorkspaceFullscreen = (viewId?: string) => {
+    const target = canStackViews && viewId ? viewId : WORKSPACE_PANE_FULLSCREEN;
+    setWsFullscreenView((cur) => (cur === target ? null : target));
+  };
   const wsViewSpecs: WorkspaceViewSpec[] = [];
   if (wsHasPanel && decisionsViewOn) {
     wsViewSpecs.push({
@@ -5249,6 +5506,7 @@ export function BrewChatWorkspace() {
           focusDirs={projectFocusOn && projectFocus.focused ? projectFocus.dirs : undefined}
           headerInCard={wsStack}
           isAdmin={wsIsAdmin}
+          isFullscreen={effectiveFullscreenView === (canStackViews ? "files" : WORKSPACE_PANE_FULLSCREEN)}
           onBreadcrumb={(dir) => {
             // The Files crumb returns to the Changed list a file came from; a folder crumb means All.
             // With stacked views Changed stays open beside Files, so crumbs just navigate.
@@ -5256,8 +5514,10 @@ export function BrewChatWorkspace() {
             setWsFileFrom("all");
             return false;
           }}
+          onDirtyChange={handleWsFilesDirtyChange}
           onRefreshingChange={setWsFilesRefreshing}
           onShowAllFiles={projectFocus.showAll}
+          onToggleFullscreen={() => toggleWorkspaceFullscreen("files")}
           onWorkspaceChange={handleSetWorkspace}
           openPath={wsOpenPath}
           readOnly
@@ -5293,6 +5553,8 @@ export function BrewChatWorkspace() {
         currentUserId={currentUser?.userId}
         agentName={activeAgent ? getAgentLabel(activeAgent.name) : null}
         canLinkPublished={featureEnabled("artifacts.published_links")}
+        isFullscreen={effectiveFullscreenView === (canStackViews ? "artifacts" : WORKSPACE_PANE_FULLSCREEN)}
+        onToggleFullscreen={() => toggleWorkspaceFullscreen("artifacts")}
         visible={wsArtifactsPaneOpen}
       />
     ) });
@@ -5300,21 +5562,56 @@ export function BrewChatWorkspace() {
       const termWorkspaceId = activeThread.workspaceId;
       wsViewSpecs.push({ id: "terminal", label: "Terminal", hint: "A shell in this workspace", render: () => <WorkspaceTerminal key={termWorkspaceId} workspaceId={termWorkspaceId} /> });
     }
-    if (wsViewsOn && featureEnabled("browser")) {
+    if (browserViewOn) {
       wsViewSpecs.push({ id: "browser", label: "Browser", hint: "A shared browser you and the agent both drive", render: () => <BrowserView agentName={activeAgent ? getAgentLabel(activeAgent.name) : undefined} profile={browserProfileFor(activeThread?.workspaceId)} /> });
     }
     if (wsViewsOn) {
+      // Plain chats without a workspace don't have the 3rd-column panel; gate Voice Debug strictly on
+      // feature flag + browser support (never voice.active or voiceModeAllowed) so normalizeLayout never drops an open panel.
+      if (featureEnabled("chat.voice") && voice.supported) {
+        wsViewSpecs.push({
+          id: "voice-debug",
+          label: "Voice Debug",
+          hint: "Live mic meter, turn verdicts, and voice diagnostics",
+          tier: "overflow",
+          render: () => (
+            <VoiceDebugPanel
+              bus={voice.debugBus}
+              inputAnalyserRef={voice.inputAnalyserRef}
+              outputAnalyserRef={voice.outputAnalyserRef}
+              visible={wsVoiceDebugPaneOpen}
+            />
+          ),
+        });
+      }
       for (const pv of applyFilters<PluginWorkspaceView[]>("workspace:views", [])) {
         if (!featureAllows(pv, featureEnabled) || (pv.adminOnly && !wsIsAdmin)) continue;
         const ViewComponent = getComponent(pv.component);
         if (!ViewComponent) continue;
-        wsViewSpecs.push({ id: `plugin:${pv.id}`, label: pv.label, hint: pv.hint, render: () => (
+        wsViewSpecs.push({ id: `plugin:${pv.id}`, label: pv.label, hint: pv.hint, tier: pv.tier ?? "overflow", render: () => (
           <ViewComponent refreshNonce={workspaceFilesNonce} threadId={activeThreadId} workspaceId={activeThread?.workspaceId ?? null} />
         ) });
       }
     }
   }
   const wsLayout = normalizeLayout(wsLayoutStore.raw, wsViewSpecs.map((v) => v.id), wsDefaultView, wsStack);
+  const effectiveFullscreenView = resolveFullscreenView(wsFullscreenView, {
+    openIds: wsLayout.open,
+    rightPaneOpen,
+    stack: canStackViews,
+    dashboardDetailOpen,
+    editorOpen: Boolean(contextEditTarget || skillEditTarget),
+  });
+  const isWorkspaceFullscreen = effectiveFullscreenView !== null;
+  const isPaneFullscreen = effectiveFullscreenView === WORKSPACE_PANE_FULLSCREEN;
+  latestEffectiveFullscreenView = effectiveFullscreenView;
+  latestWsLayout = wsLayout;
+  const handleWsLayoutChange = (next: typeof wsLayout) => {
+    if (wsFullscreenView && wsFullscreenView !== WORKSPACE_PANE_FULLSCREEN && !next.open.includes(wsFullscreenView)) {
+      setWsFullscreenView(null);
+    }
+    wsLayoutStore.update(next);
+  };
   // The single-view switcher (flag off) shows Files only to admins and listed session users; others get Artifacts.
   const wsLegacyId = wsView === "files" && !wsCanFiles ? "artifacts" : wsView === "artifacts" && wsCanFiles ? "files" : wsView;
   const wsLegacySpec = wsViewSpecs.find((v) => v.id === wsLegacyId) ?? null;
@@ -5323,6 +5620,7 @@ export function BrewChatWorkspace() {
   // --- Navigation: rail destinations (built-ins + plugin items) ---
   const isAdminUser = currentUser?.role === "admin";
   const goTo = (view: CenterView, before?: () => void) => {
+    setWsFullscreen(null);
     before?.();
     setCenterView(view);
     pushNav({ view });
@@ -5523,7 +5821,7 @@ export function BrewChatWorkspace() {
     { id: "new-chat", label: "New Chat", group: "Actions", icon: Icons.plus, run: () => startNewChat() },
     { id: "theme", label: theme === "dark" ? "Switch to light theme" : "Switch to dark theme", group: "Actions", icon: theme === "dark" ? Icons.sun : Icons.moon, run: toggleTheme },
     ...(!isMobile ? [
-      { id: "rail", label: layout.railLabels ? "Collapse menu" : "Expand menu", group: "Actions" as const, icon: layout.railLabels ? Icons.chevronLeft : Icons.chevronRight, run: layout.toggleRailLabels },
+      { id: "rail", label: effectiveRailLabels ? "Collapse menu" : "Expand menu", group: "Actions" as const, icon: effectiveRailLabels ? Icons.chevronLeft : Icons.chevronRight, run: handleToggleRailLabels },
       { id: "inbox-toggle", label: layout.sidebarOpen ? "Hide inbox" : "Show inbox", group: "Actions" as const, icon: Icons.panelLeft, hint: "[", run: layout.toggleSidebar },
       { id: "shortcuts", label: "Keyboard shortcuts", group: "Actions" as const, icon: Icons.keyboard, hint: "?", run: () => setShortcutsOpen(true) },
     ] : []),
@@ -5535,7 +5833,7 @@ export function BrewChatWorkspace() {
 
   // Grid template: rail | inbox | center | right pane. On mobile the inbox is a
   // full-screen layer with bottom tabs, and the right pane floats as an overlay.
-  const railWidth = layout.railLabels ? RAIL_WIDTH_LABELED : RAIL_WIDTH_ICONS;
+  const railWidth = effectiveRailLabels ? RAIL_WIDTH_LABELED : RAIL_WIDTH_ICONS;
   const cols = isMobile
     ? "minmax(0,1fr)"
     : [
@@ -5563,6 +5861,7 @@ export function BrewChatWorkspace() {
     ? agents.find((a) => a.id === pinnedVoiceThread.agentId)?.name
     : activeAgent?.name;
   const returnToVoiceChat = () => {
+    setWsFullscreenView(null);
     if (voice.voiceThreadId && voice.voiceThreadId !== activeThreadId) {
       handleSelectThread(voice.voiceThreadId);
     } else {
@@ -5570,8 +5869,8 @@ export function BrewChatWorkspace() {
       pushNav({ view: "chat", threadId: activeThreadId });
     }
   };
-  const showInlinePausedVoice = voice.active && voice.pausedAway && centerView === "chat" && !(isMobile && inboxShown);
-  const showFixedVoicePill = voice.active && (centerView !== "chat" || (isMobile && inboxShown));
+  const showInlinePausedVoice = voice.active && voice.pausedAway && centerView === "chat" && !(isMobile && inboxShown) && !isWorkspaceFullscreen;
+  const showFixedVoicePill = voice.active && (centerView !== "chat" || (isMobile && inboxShown) || isWorkspaceFullscreen);
   const inlinePausedVoiceBanner = showInlinePausedVoice ? (
     <FloatingVoicePill
       agentName={pinnedVoiceAgentName}
@@ -5585,6 +5884,50 @@ export function BrewChatWorkspace() {
   return (
     <main className="relative h-full min-h-0 flex-1 overflow-hidden" style={{ background: "var(--fg-page-bg)", color: "var(--fg-text)" }}>
       {appUpdate.visible && <UpdateBanner onDismiss={appUpdate.dismiss} onReload={appUpdate.reload} />}
+      {pendingUiAction && pendingUiAction.event.threadId === activeThreadId && (() => {
+        const promptMeta = formatWorkspaceUiPromptMeta(
+          pendingUiAction.target,
+          pendingUiAction.reason,
+          activeAgent?.name ?? branding.appName,
+        );
+        return (
+          <div
+            aria-live="polite"
+            className="pointer-events-auto fixed bottom-24 inset-x-3 z-[55] flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs shadow-lg sm:inset-x-auto sm:bottom-4 sm:right-4 sm:max-w-md"
+            role="status"
+            style={{ background: "var(--fg-elevated)", borderColor: "var(--fg-elevated-border)", color: "var(--fg-text)" }}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="truncate">{promptMeta.title}</div>
+              {promptMeta.warning && (
+                <div className="mt-0.5 text-[11px]" style={{ color: "var(--fg-state-attention, rgb(245, 158, 11))" }}>
+                  {promptMeta.warning}
+                </div>
+              )}
+            </div>
+            <button
+              className="shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium transition hover:opacity-90"
+              onClick={() => {
+                const pending = pendingUiAction;
+                setPendingUiAction(null);
+                applyWorkspaceUiTargetRef.current(pending.target, true);
+              }}
+              style={{ background: "var(--fg-accent)", color: "var(--fg-accent-text)" }}
+              type="button"
+            >
+              {promptMeta.openLabel}
+            </button>
+            <button
+              className="shrink-0 rounded-lg border px-2.5 py-1 text-xs font-medium transition hover:opacity-80"
+              onClick={() => setPendingUiAction(null)}
+              style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-muted)" }}
+              type="button"
+            >
+              Dismiss
+            </button>
+          </div>
+        );
+      })()}
       {/* Mobile backdrop — tap to close the right pane overlay */}
       {isMobile && rightPaneOpen && (
         <div
@@ -5635,8 +5978,8 @@ export function BrewChatWorkspace() {
             activeId={activeRailId}
             appName={branding.appName}
             items={railItems}
-            labels={layout.railLabels}
-            onToggleLabels={layout.toggleRailLabels}
+            labels={effectiveRailLabels}
+            onToggleLabels={handleToggleRailLabels}
             settings={{ active: centerView === "settings", onSelect: goSettings }}
           />
         )}
@@ -5671,7 +6014,7 @@ export function BrewChatWorkspace() {
             {centerView === "chat" && (activeAgent || activeSessionHarness) && (
               <AgentAvatar agent={activeAgent} harness={activeSessionHarness} size={isMobile ? 32 : 24} />
             )}
-            <h2 className="min-w-0 flex-1 truncate text-base font-semibold md:text-sm md:font-medium" style={{ color: "var(--fg-text)" }}>
+            <h2 className="min-w-0 flex-1 truncate text-base font-semibold md:min-w-[120px] md:text-sm md:font-medium" style={{ color: "var(--fg-text)" }}>
               {centerView === "chat" && activeThread && (activeHasHistory || messages.length > 0) ? (
                 <button className="group/title flex max-w-full items-center gap-1.5 rounded text-left hover:opacity-80" onClick={() => void copyChatLink(activeThread.id)} onContextMenu={(e) => { e.preventDefault(); void copyChatLink(activeThread.id); }} title="Copy link to this chat" type="button">
                   {activeOrchestratorMark && <OrchestratorMark />}
@@ -5711,13 +6054,14 @@ export function BrewChatWorkspace() {
                 </button>
               );
             })()}
-            {centerView === "chat" && <div className="flex min-w-0 items-center gap-1.5 md:shrink-0 md:gap-2">
-              {/* Move to project dropdown */}
+            {centerView === "chat" && <div className="flex min-w-0 shrink items-center gap-1.5 md:gap-2">
+              {/* Move to project dropdown (hidden on < md so title & model pill fit cleanly) */}
               {projects.length > 0 && !activeThreadReadOnly && (
-                <label className="flex min-h-9 min-w-0 items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs md:min-h-0 md:gap-2 md:px-3" style={S.el}>
+                <label className="hidden min-w-0 max-w-[136px] shrink items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs focus-within:ring-2 focus-within:ring-[var(--fg-accent)] md:flex" style={S.el}>
                   <span className="shrink-0" style={{ color: "var(--fg-text-muted)" }}>{Icons.folder}</span>
                   <select
-                    className="min-w-0 max-w-[5.5rem] truncate bg-transparent text-xs outline-none md:max-w-none"
+                    aria-label="Project"
+                    className="min-w-0 w-full truncate bg-transparent text-xs outline-none"
                     onChange={(e) => handleMoveToProject(activeThreadId, e.target.value || null)}
                     style={{ color: "var(--fg-text)" }}
                     value={activeThread?.projectId || ""}
@@ -5731,16 +6075,23 @@ export function BrewChatWorkspace() {
                 const info = sessionInfo?.threadId === activeThreadId ? sessionInfo.info : null;
                 const label = HARNESS_LABEL[info?.harness ?? activeSessionHarness] ?? activeSessionHarness;
                 const model = info?.model ? (sessionHarnesses?.find((h) => h.id === info.harness)?.models.find((m) => m.id === info.model)?.label ?? info.model) : null;
+                const fullLabel = model ? `${label} · ${model}` : label;
+                const mobileLabel = model ? model.replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, "") : label;
                 return (
-                  <span className="flex min-h-9 min-w-0 items-center gap-1.5 truncate rounded-full border px-2.5 py-1.5 text-xs md:min-h-0 md:px-3" style={{ ...S.el, color: "var(--fg-text)" }} title={info?.cwd ? `Runs in ${info.cwd}` : undefined}>
-                    <span className="truncate">{model ? `${label} · ${model}` : label}</span>
-                    {info?.closed_at && <span style={{ color: "var(--fg-text-dim)" }}>· ended</span>}
+                  <span
+                    className="flex min-h-9 min-w-0 max-w-[132px] shrink items-center gap-1.5 truncate rounded-full border px-2.5 py-1.5 text-xs md:min-h-0 md:max-w-[180px] md:px-2.5 md:py-1"
+                    style={{ ...S.el, color: "var(--fg-text)" }}
+                    title={info?.cwd ? `${fullLabel} — Runs in ${info.cwd}` : fullLabel}
+                  >
+                    <span className="truncate md:hidden">{mobileLabel}</span>
+                    <span className="hidden truncate md:inline">{fullLabel}</span>
+                    {info?.closed_at && <span className="shrink-0" style={{ color: "var(--fg-text-dim)" }}>· ended</span>}
                   </span>
                 );
               })()}
-              {canPickModel && !activeSessionHarness && !activeThreadReadOnly && !(runsSession && messages.length === 0) && <label className="flex min-h-9 min-w-0 items-center gap-2 rounded-full border px-2.5 py-1.5 text-xs md:min-h-0 md:px-3" style={S.el}>
-                <span className="hidden md:inline" style={{ color: "var(--fg-text-muted)" }}>Model</span>
-                <select aria-label="Model" className="min-w-0 max-w-[7rem] truncate bg-transparent text-xs outline-none md:max-w-none" onChange={(e) => handleSetThreadModel(e.target.value)} style={{ color: "var(--fg-text)" }} value={selectedModel}>
+              {canPickModel && !activeSessionHarness && !activeThreadReadOnly && !(runsSession && messages.length === 0) && <label className="flex min-h-9 min-w-0 max-w-[132px] shrink items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs focus-within:ring-2 focus-within:ring-[var(--fg-accent)] md:min-h-0 md:max-w-[180px] md:gap-2 md:px-2.5 md:py-1" style={S.el}>
+                <span className="hidden shrink-0 md:inline" style={{ color: "var(--fg-text-muted)" }}>Model</span>
+                <select aria-label="Model" className="min-w-0 w-full truncate bg-transparent text-xs outline-none" onChange={(e) => handleSetThreadModel(e.target.value)} style={{ color: "var(--fg-text)" }} value={selectedModel}>
                   {pickerModels.map((m) => <option key={m.id} value={m.id} style={{ background: "var(--fg-page-bg)", color: "var(--fg-text)" }}>{m.name}</option>)}
                   {!pickerModels.some((m) => m.id === selectedModel) && <option value={selectedModel} style={{ background: "var(--fg-page-bg)", color: "var(--fg-text)" }}>{modelName(selectedModel)} (not in picker)</option>}
                 </select>
@@ -5753,7 +6104,7 @@ export function BrewChatWorkspace() {
                 <button aria-label={label} aria-pressed={term} className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg transition hover:opacity-70 [&>svg]:h-6 [&>svg]:w-6 md:h-auto md:w-auto md:rounded md:p-1.5 md:[&>svg]:h-4 md:[&>svg]:w-4" onClick={() => setSessionTerminal((m) => ({ ...m, [activeThreadId]: !term }))} style={{ color: term ? "var(--fg-accent)" : "var(--fg-text-muted)" }} title={label} type="button">{term ? Icons.message : Icons.terminal}</button>
               );
             })()}
-            {!layout.artifactOpen && centerView !== "dashboard" && centerView !== "usage" && (
+            {!rightPaneOpen && (centerView === "chat" || !!contextEditTarget || !!skillEditTarget) && (
               <button aria-label="Show workspace pane" className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg transition hover:opacity-70 [&>svg]:h-6 [&>svg]:w-6 md:h-auto md:w-auto md:rounded md:p-1.5 md:[&>svg]:h-4 md:[&>svg]:w-4" onClick={() => layout.toggleArtifact()} style={{ color: "var(--fg-text-muted)" }} title="Show workspace pane" type="button">{Icons.panelRight}</button>
             )}
           </div>
@@ -5926,6 +6277,7 @@ export function BrewChatWorkspace() {
               notice={projectSuggestionBanner}
               onOpenThread={(tid) => { void adoptThread(tid).then((ok) => { if (ok) handleSelectThread(tid); }); }}
               readOnlyBar={activeThreadReadOnly ? readOnlyBar : undefined}
+              showCost={Boolean(isAdminUser && !activeThreadReadOnly)}
               showTerminal={!activeThreadReadOnly && !!sessionTerminal[activeThreadId]}
               status={activeSessionStatus}
               shells={activeInboxState?.shells ?? 0}
@@ -6306,6 +6658,7 @@ export function BrewChatWorkspace() {
                       }
                     }}
                     debugMeta={msgDebugMap[message.id] ?? (message.role === "assistant" && idx === messages.length - 1 ? streamDebug : undefined)}
+                    showCost={Boolean(isAdminUser && !activeThreadReadOnly)}
                     showDebug={adminMode}
                     timestamp={msgTimestampMap[message.id]}
                     agentName={activeAgent?.name || null}
@@ -6411,7 +6764,9 @@ export function BrewChatWorkspace() {
           ) : (
           <div className="shrink-0 px-2 py-2 md:px-4 md:py-3" style={{ background: "var(--fg-composer-bg)", paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }} onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}>
             {inlinePausedVoiceBanner}
-            <VoiceOrbDock agentName={activeAgent?.name ?? (isPreSessionWorkspace ? runHarness.label : undefined)} voice={composerVoice} />
+            {!isWorkspaceFullscreen && (
+              <VoiceOrbDock agentName={activeAgent?.name ?? (isPreSessionWorkspace ? runHarness.label : undefined)} voice={composerVoice} />
+            )}
             <div className="mx-auto max-w-3xl rounded-2xl border p-2 transition-colors md:p-3" style={{ borderColor: dragOver ? "var(--fg-accent)" : "var(--fg-panel-border)", background: dragOver ? "var(--fg-accent-subtle-bg)" : "var(--fg-input-bg)" }}>
               {/* Hidden file input */}
               <input ref={fileInputRef} type="file" multiple className="hidden" onChange={(e) => { if (e.target.files?.length) handleFilesSelected(e.target.files); e.target.value = ""; }} />
@@ -6473,20 +6828,31 @@ export function BrewChatWorkspace() {
         </section>
         {/* ===== RIGHT PANE (dashboard detail or artifact files) ===== */}
         <aside
-          className={`flex flex-col overflow-hidden ${isMobile ? "absolute top-0 right-0 z-40 transition-transform" : "relative transition-[width]"}`}
-          style={{
-            ...S.panel,
-            ...(isMobile
-              ? {
-                  bottom: mobileTabsShown ? `calc(${MOBILE_TABS_HEIGHT}px + env(safe-area-inset-bottom))` : 0,
-                  width: mobileRightPaneWidth,
-                  transform: rightPaneOpen ? "translateX(0)" : "translateX(100%)",
+          aria-hidden={!rightPaneOpen ? true : undefined}
+          className={
+            isPaneFullscreen
+              ? "fixed inset-0 z-[52] flex flex-col overflow-hidden"
+              : `flex flex-col overflow-hidden ${isMobile ? "absolute top-0 right-0 z-40 transition-transform" : "relative transition-[width]"}`
+          }
+          data-workspace-fullscreen={isPaneFullscreen ? WORKSPACE_PANE_FULLSCREEN : undefined}
+          inert={!rightPaneOpen ? true : undefined}
+          style={
+            isPaneFullscreen
+              ? S.panel
+              : {
+                  ...S.panel,
+                  ...(isMobile
+                    ? {
+                        bottom: mobileTabsShown ? `calc(${MOBILE_TABS_HEIGHT}px + env(safe-area-inset-bottom))` : 0,
+                        width: mobileRightPaneWidth,
+                        transform: rightPaneOpen ? "translateX(0)" : "translateX(100%)",
+                      }
+                    : { width: rightPaneOpen ? rightPaneWidth : 0, minWidth: 0, maxWidth: "100%" }),
                 }
-              : { width: rightPaneOpen ? rightPaneWidth : 0, minWidth: 0, maxWidth: "100%" }),
-          }}
+          }
         >
           {/* Drag handle on the left edge (desktop only) */}
-          {rightPaneOpen && !isMobile && (
+          {rightPaneOpen && !isMobile && !isPaneFullscreen && (
             <div
               aria-label="Resize workspace pane"
               aria-orientation="vertical"
@@ -6511,15 +6877,27 @@ export function BrewChatWorkspace() {
           ) : (<>
           {/* Top header — always visible */}
           <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b px-3 md:h-11 md:px-4" style={{ borderColor: "var(--fg-elevated-border)" }}>
-            <span className="min-w-0 truncate text-xs font-semibold uppercase tracking-[0.18em]" style={{ color: "var(--fg-brand-label)" }}>
-              Workspace{activeThread?.workspaceId && activeWorkspaceAvailable && activeWorkspace && activeWorkspace.kind !== "virtual" ? `: ${activeWorkspace.name.replace(/\s*-\s*[A-Z][a-z]{2} \d+,?\s*\d+:\d+\s*[AP]M$/, "")}` : ""}
-            </span>
+            {(() => {
+              const workspaceDisplayName =
+                activeThread?.workspaceId && activeWorkspaceAvailable && activeWorkspace && activeWorkspace.kind !== "virtual"
+                  ? activeWorkspace.name.replace(/\s*-\s*[A-Z][a-z]{2} \d+,?\s*\d+:\d+\s*[AP]M$/, "")
+                  : null;
+              return (
+                <span
+                  className="min-w-0 truncate text-xs font-semibold tracking-[0.02em]"
+                  style={{ color: "var(--fg-brand-label)" }}
+                  title={workspaceDisplayName ? `Workspace: ${workspaceDisplayName}` : "Workspace"}
+                >
+                  {workspaceDisplayName ?? "Workspace"}
+                </span>
+              );
+            })()}
             <div className="flex shrink-0 items-center gap-1">
               {wsHasPanel && wsViewsOn && !contextEditTarget && !skillEditTarget && (
                 <WorkspaceViewMenu
                   layout={wsLayout}
-                  onOpen={(id) => wsLayoutStore.update(openView(wsLayout, id, wsStack))}
-                  onClose={(id) => wsLayoutStore.update(closeView(wsLayout, id))}
+                  onOpen={(id) => handleWsLayoutChange(openView(wsLayout, id, wsStack))}
+                  onClose={(id) => handleWsLayoutChange(closeView(wsLayout, id))}
                   stack={wsStack}
                   views={wsViewSpecs}
                 />
@@ -6570,7 +6948,45 @@ export function BrewChatWorkspace() {
                   })}
                 </div>
               )}
-              <button aria-label={(contextEditTarget || skillEditTarget) ? "Close editor" : "Hide workspace pane"} className="flex h-11 w-11 items-center justify-center rounded-lg transition hover:opacity-70 [&>svg]:h-6 [&>svg]:w-6 md:h-auto md:w-auto md:rounded md:p-1.5 md:[&>svg]:h-4 md:[&>svg]:w-4" onClick={() => { if (contextEditTarget) setContextEditTarget(null); else if (skillEditTarget) setSkillEditTarget(null); else layout.toggleArtifact(); }} style={{ color: "var(--fg-text-muted)" }} title={(contextEditTarget || skillEditTarget) ? "Close editor" : "Hide workspace pane"} type="button">{(contextEditTarget || skillEditTarget) ? Icons.close : Icons.panelRight}</button>
+              {(!canStackViews || contextEditTarget || skillEditTarget) && (
+                isPaneFullscreen ? (
+                  <button
+                    aria-label="Exit full screen"
+                    aria-pressed
+                    className="flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)] md:h-7"
+                    onClick={() => setWsFullscreenView(null)}
+                    style={{
+                      background: "var(--fg-elevated)",
+                      borderColor: "var(--fg-elevated-border)",
+                      color: "var(--fg-text)",
+                    }}
+                    title="Exit full screen (Esc)"
+                    type="button"
+                  >
+                    <WorkspaceFullscreenIcon active />
+                    <span>Exit full screen</span>
+                    <kbd
+                      className="hidden rounded border px-1 py-0.5 font-mono text-[10px] leading-none sm:inline"
+                      style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text-dim)" }}
+                    >
+                      Esc
+                    </kbd>
+                  </button>
+                ) : (
+                  <button
+                    aria-label="Full screen workspace pane"
+                    aria-pressed={false}
+                    className="flex h-11 w-11 items-center justify-center rounded-lg transition hover:opacity-70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fg-accent)] md:h-auto md:w-auto md:rounded md:p-1.5"
+                    onClick={() => setWsFullscreenView(WORKSPACE_PANE_FULLSCREEN)}
+                    style={{ color: "var(--fg-text-muted)" }}
+                    title="Full screen"
+                    type="button"
+                  >
+                    <WorkspaceFullscreenIcon active={false} />
+                  </button>
+                )
+              )}
+              <button aria-label={(contextEditTarget || skillEditTarget) ? "Close editor" : "Hide workspace pane"} className="flex h-11 w-11 items-center justify-center rounded-lg transition hover:opacity-70 [&>svg]:h-6 [&>svg]:w-6 md:h-auto md:w-auto md:rounded md:p-1.5 md:[&>svg]:h-4 md:[&>svg]:w-4" onClick={() => { setWsFullscreenView(null); if (contextEditTarget) setContextEditTarget(null); else if (skillEditTarget) setSkillEditTarget(null); else layout.toggleArtifact(); }} style={{ color: "var(--fg-text-muted)" }} title={(contextEditTarget || skillEditTarget) ? "Close editor" : "Hide workspace pane"} type="button">{(contextEditTarget || skillEditTarget) ? Icons.close : Icons.panelRight}</button>
             </div>
           </div>
           {/* Context/Skill editor takes over the pane when active */}
@@ -6593,8 +7009,10 @@ export function BrewChatWorkspace() {
           ) : wsHasPanel && wsViewsOn ? (
             // Wait for the saved layout so the default view doesn't mount and fetch first.
             !wsLayoutStore.loaded ? <div className="flex-1" /> : <WorkspacePanel
+              fullscreenView={effectiveFullscreenView}
               layout={wsLayout}
-              onLayoutChange={wsLayoutStore.update}
+              onFullscreenChange={setWsFullscreenView}
+              onLayoutChange={handleWsLayoutChange}
               stack={wsStack}
               views={wsViewSpecs}
             />
@@ -6636,6 +7054,8 @@ export function BrewChatWorkspace() {
             currentUserId={currentUser?.userId}
             agentName={activeAgent ? getAgentLabel(activeAgent.name) : null}
             canLinkPublished={featureEnabled("artifacts.published_links")}
+            isFullscreen={isPaneFullscreen}
+            onToggleFullscreen={() => toggleWorkspaceFullscreen()}
             visible={layout.artifactOpen && centerView === "chat" && !contextEditTarget && !skillEditTarget}
           />
           </>)}
@@ -6647,6 +7067,7 @@ export function BrewChatWorkspace() {
           agentName={pinnedVoiceAgentName}
           bottomOffset={mobileTabsShown ? `calc(${MOBILE_TABS_HEIGHT}px + env(safe-area-inset-bottom, 0px) + 0.75rem)` : undefined}
           onReturnToChat={returnToVoiceChat}
+          overFullscreen={isWorkspaceFullscreen}
           threadTitle={pinnedVoiceTitle}
           voice={voice}
         />
@@ -6811,7 +7232,7 @@ function cleanAttachmentText(text: string): string {
   return text.replace(/\n*📎 Attached files:\n(- .+\n?)+/g, "").trim();
 }
 
-function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editText, onEditChange, onEditSubmit, onEditCancel, attachments, onArtifactClick, debugMeta, showDebug, timestamp, agentName, chatConfig, activityEvents, turnStartedAt, userLabel }: {
+function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editText, onEditChange, onEditSubmit, onEditCancel, attachments, onArtifactClick, debugMeta, showCost = false, showDebug, timestamp, agentName, chatConfig, activityEvents, turnStartedAt, userLabel }: {
   message: UIMessage;
   /** Who wrote the prompts when it isn't the viewer (someone else's chat, read-only). */
   userLabel?: string;
@@ -6820,6 +7241,7 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
   onEdit?: () => void;
   onArtifactClick?: (path: string, toolCallId: string) => void;
   debugMeta?: MessageDebugMeta | null;
+  showCost?: boolean;
   showDebug?: boolean;
   isEditing?: boolean;
   editText?: string;
@@ -6899,7 +7321,7 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
   }, [isEditing]);
 
   function handleCopy() {
-    const allText = passResult ? passResult.text : textParts.map((tp) => (tp.part as { text: string }).text).join("\n").trim();
+    const allText = textParts.map((tp) => (tp.part as { text: string }).text).join("\n").trim();
     if (!allText) return;
     navigator.clipboard.writeText(allText).then(() => {
       setCopied(true);
@@ -6921,6 +7343,23 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
   const hasCacheData = !!debugMeta && debugMeta.inputTokens != null && debugMeta.cacheReadTokens != null && debugMeta.inputTokens > 0;
   const cachePct = hasCacheData ? Math.round(((debugMeta?.cacheReadTokens || 0) / (debugMeta?.inputTokens || 1)) * 100) : null;
   const hasTokenData = !!debugMeta && (debugMeta.inputTokens != null || debugMeta.outputTokens != null);
+  const messageMetadata = (message as unknown as { metadata?: { resolvedModel?: string; suggestedMode?: string } }).metadata ?? null;
+  const assistantCopyText = !isUser
+    ? (passResult ? passResult.text : textParts.map((tp) => (tp.part as { text: string }).text).join("\n").trim())
+    : "";
+  const assistantTurnMeta: TurnMetadata | null = !isUser
+    ? {
+        model: debugMeta?.model ?? messageMetadata?.resolvedModel ?? null,
+        reasoningLevel: debugMeta?.reasoningLevel ?? null,
+        durationMs: debugMeta?.durationMs ?? null,
+        inputTokens: debugMeta?.inputTokens ?? null,
+        outputTokens: debugMeta?.outputTokens ?? null,
+        costUsd: debugMeta?.costUsd ?? null,
+      }
+    : null;
+  const debugReasoningLabel = formatTurnReasoning(debugMeta?.reasoningLevel);
+  const debugDurationLabel = formatTurnDuration(debugMeta?.durationMs);
+  const debugCostLabel = showCost ? formatTurnCost(debugMeta?.costUsd) : null;
 
   return (
     <article className={`group/msg rounded-2xl border px-4 py-3 ${isUser ? "ml-auto max-w-3xl" : "max-w-3xl"}`} style={style}>
@@ -7026,7 +7465,7 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
               style={{ borderColor: "var(--fg-elevated-border)", color: "var(--fg-text)", minHeight: "60px" }}
               value={editText}
               onChange={(e) => { onEditChange?.(e.target.value); e.target.style.height = "auto"; e.target.style.height = e.target.scrollHeight + "px"; }}
-              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onEditSubmit?.(); } if (e.key === "Escape") { onEditCancel?.(); } }}
+              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onEditSubmit?.(); } if (e.key === "Escape") { e.preventDefault(); onEditCancel?.(); } }}
             />
             <div className="flex items-center gap-2">
               <button
@@ -7065,54 +7504,77 @@ function MessageBubble({ message, isStreaming, onRetry, onEdit, isEditing, editT
           {onRetry && <button className="rounded p-1 hover:opacity-70" onClick={onRetry} style={{ color: "var(--fg-text-muted)" }} title="Retry" type="button">{Icons.retry}</button>}
         </div>
       )}
-      {!isUser && (
-        <div className={`mt-1.5 flex items-center gap-1 transition-opacity ${showDebug ? "opacity-100" : "opacity-0 group-hover/msg:opacity-100"}`}>
-          {hasText && !isStreaming && (
-            <>
-              <button className="rounded p-1 hover:opacity-70" onClick={handleCopy} style={{ color: "var(--fg-text-muted)" }} title={copied ? "Copied!" : "Copy"} type="button">{copied ? Icons.check : Icons.copy}</button>
-              {onRetry && <button className="rounded p-1 hover:opacity-70" onClick={onRetry} style={{ color: "var(--fg-text-muted)" }} title="Retry" type="button">{Icons.retry}</button>}
-            </>
-          )}
-          {showDebug ? (
-            <span className="ml-auto flex items-center gap-1.5 text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
-              {debugMeta?.model ? <span>{debugMeta.model}</span> : null}
-              {!isStreaming && hasCacheData ? <span style={{ color: "var(--fg-accent)" }}>⚡{cachePct}%</span> : null}
-              {!isStreaming && !hasCacheData && debugMeta?.model ? <span>cache n/a</span> : null}
-              {!isStreaming && hasTokenData ? (
-                <span>{debugMeta?.inputTokens?.toLocaleString() ?? "n/a"}→{debugMeta?.outputTokens?.toLocaleString() ?? "n/a"}</span>
-              ) : null}
-              {!isStreaming && debugMeta?.contextPressure != null ? (
-                <span title={`est ${debugMeta.contextEstimatedTokens?.toLocaleString() ?? "unknown"}${debugMeta.contextPostCompactionTokens != null ? ` → ${debugMeta.contextPostCompactionTokens.toLocaleString()} tokens after compaction` : " tokens"}${debugMeta.contextWindowTokens != null ? ` of a ${Math.round(debugMeta.contextWindowTokens / 1000)}k window` : ""}${debugMeta.contextCompacted ? `; compacted (${debugMeta.contextCompactionTrigger || "automatic"})` : ""}`}>
-                  ctx {debugMeta.contextPressure}%{debugMeta.contextWindowTokens != null ? ` · ${Math.round(debugMeta.contextWindowTokens / 1000)}k` : ""}{debugMeta.contextCompacted ? " compacted" : ""}
-                </span>
-              ) : null}
-              {!isStreaming && !hasTokenData && debugMeta?.model ? <span>usage n/a</span> : null}
-              {!isStreaming && finishInfo ? (
-                <span
-                  style={{ color: "#d97706" }}
-                  title={finishInfo.reason === "token-limit"
-                    ? `Output hit the ${finishInfo.maxTokens?.toLocaleString()} token limit — the reply may be truncated`
-                    : `Tool-loop cap reached (${finishInfo.stepCount}/${finishInfo.maxToolLoops} steps) — the model was told to wrap up instead of continuing to investigate`}
-                >
-                  ⚠ {finishInfo.reason === "token-limit" ? `token limit (${finishInfo.maxTokens?.toLocaleString()})` : `step cap (${finishInfo.stepCount}/${finishInfo.maxToolLoops})`}
-                </span>
-              ) : null}
-              {!isStreaming && verifyInfo ? (
-                verifyInfo.outcome === "revised" ? (
-                  <span style={{ color: "var(--fg-accent)" }} title={`Verification pass found ${verifyInfo.issues} issue${verifyInfo.issues !== 1 ? "s" : ""} (${verifyInfo.blockIssues} blocking) and revised the reply`}>✓ revised</span>
-                ) : verifyInfo.outcome === "clean" ? (
-                  <span style={{ color: "var(--fg-accent)" }} title={verifyInfo.issues ? `Reviewed — ${verifyInfo.issues} non-blocking warning${verifyInfo.issues !== 1 ? "s" : ""}, reply unchanged` : "Reviewed — no issues found"}>✓ verified</span>
-                ) : verifyInfo.outcome === "skipped" ? (
-                  <span title="Classifier found no testable claims — full verification not needed">verify: skipped</span>
-                ) : (
-                  <span style={{ color: "#d97706" }} title="Verification pass errored — original reply shipped unchanged">verify: error</span>
-                )
-              ) : null}
-              {!isStreaming && htmlFormat ? (
-                <span title="Reply was written as HTML (Agent Message Format)">html</span>
-              ) : null}
-            </span>
-          ) : null}
+      {!isUser && !isStreaming && (hasText || hasPassResult) && (
+        <TurnHoverFooter
+          actions={
+            onRetry ? (
+              <button
+                aria-label="Retry"
+                className="rounded-md p-1 transition hover:bg-[var(--fg-elevated)] hover:text-[var(--fg-text)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fg-accent)]"
+                onClick={onRetry}
+                style={{ color: "var(--fg-text-muted)" }}
+                title="Retry"
+                type="button"
+              >
+                {Icons.retry}
+              </button>
+            ) : undefined
+          }
+          alwaysVisible={Boolean(showDebug)}
+          copyText={assistantCopyText}
+          debugContent={
+            showDebug ? (
+              <span className="ml-auto flex flex-wrap items-center gap-1.5 text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
+                {debugMeta?.model ? <span>{debugMeta.model}</span> : null}
+                {debugReasoningLabel ? <span>{debugReasoningLabel}</span> : null}
+                {debugDurationLabel ? <span>{debugDurationLabel}</span> : null}
+                {hasCacheData ? <span style={{ color: "var(--fg-accent)" }}>⚡{cachePct}%</span> : null}
+                {!hasCacheData && debugMeta?.model ? <span>cache n/a</span> : null}
+                {hasTokenData ? (
+                  <span>{debugMeta?.inputTokens?.toLocaleString() ?? "n/a"}→{debugMeta?.outputTokens?.toLocaleString() ?? "n/a"}</span>
+                ) : null}
+                {debugCostLabel ? <span>{debugCostLabel}</span> : null}
+                {debugMeta?.contextPressure != null ? (
+                  <span title={`est ${debugMeta.contextEstimatedTokens?.toLocaleString() ?? "unknown"}${debugMeta.contextPostCompactionTokens != null ? ` → ${debugMeta.contextPostCompactionTokens.toLocaleString()} tokens after compaction` : " tokens"}${debugMeta.contextWindowTokens != null ? ` of a ${Math.round(debugMeta.contextWindowTokens / 1000)}k window` : ""}${debugMeta.contextCompacted ? `; compacted (${debugMeta.contextCompactionTrigger || "automatic"})` : ""}`}>
+                    ctx {debugMeta.contextPressure}%{debugMeta.contextWindowTokens != null ? ` · ${Math.round(debugMeta.contextWindowTokens / 1000)}k` : ""}{debugMeta.contextCompacted ? " compacted" : ""}
+                  </span>
+                ) : null}
+                {!hasTokenData && debugMeta?.model ? <span>usage n/a</span> : null}
+                {finishInfo ? (
+                  <span
+                    style={{ color: "#d97706" }}
+                    title={finishInfo.reason === "token-limit"
+                      ? `Output hit the ${finishInfo.maxTokens?.toLocaleString()} token limit — the reply may be truncated`
+                      : `Tool-loop cap reached (${finishInfo.stepCount}/${finishInfo.maxToolLoops} steps) — the model was told to wrap up instead of continuing to investigate`}
+                  >
+                    ⚠ {finishInfo.reason === "token-limit" ? `token limit (${finishInfo.maxTokens?.toLocaleString()})` : `step cap (${finishInfo.stepCount}/${finishInfo.maxToolLoops})`}
+                  </span>
+                ) : null}
+                {verifyInfo ? (
+                  verifyInfo.outcome === "revised" ? (
+                    <span style={{ color: "var(--fg-accent)" }} title={`Verification pass found ${verifyInfo.issues} issue${verifyInfo.issues !== 1 ? "s" : ""} (${verifyInfo.blockIssues} blocking) and revised the reply`}>✓ revised</span>
+                  ) : verifyInfo.outcome === "clean" ? (
+                    <span style={{ color: "var(--fg-accent)" }} title={verifyInfo.issues ? `Reviewed — ${verifyInfo.issues} non-blocking warning${verifyInfo.issues !== 1 ? "s" : ""}, reply unchanged` : "Reviewed — no issues found"}>✓ verified</span>
+                  ) : verifyInfo.outcome === "skipped" ? (
+                    <span title="Classifier found no testable claims — full verification not needed">verify: skipped</span>
+                  ) : (
+                    <span style={{ color: "#d97706" }} title="Verification pass errored — original reply shipped unchanged">verify: error</span>
+                  )
+                ) : null}
+                {htmlFormat ? (
+                  <span title="Reply was written as HTML (Agent Message Format)">html</span>
+                ) : null}
+              </span>
+            ) : undefined
+          }
+          messageId={message.id}
+          metadata={assistantTurnMeta}
+          showCost={showCost}
+        />
+      )}
+      {!isUser && isStreaming && showDebug && debugMeta?.model && (
+        <div className="mt-1.5 flex items-center justify-end gap-1.5 text-[10px] tabular-nums" style={{ color: "var(--fg-text-dim)" }}>
+          <span>{debugMeta.model}</span>
         </div>
       )}
     </article>

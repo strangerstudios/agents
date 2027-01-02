@@ -131,8 +131,20 @@ memory:
     #     deny: [work]
     #     allow: [investing]
     #     when_query_matches: [portfolio, holding, stock, crypto, tax]
+  # Skill runs reach AutoMem through a per-run proxy scoped like chat recall
+  # (see docs/memory.md#skill-runs). none: no AutoMem; unscoped: full key (legacy).
+  # skill_scope: proxy
 
-# Upload roots resolve relative to the gateway working directory; default: data/uploads.
+# Where `[UPLOAD:/path]` markers may attach files from, on every platform
+# (Slack, Discord, Android, Ember, X, and skill output). Roots resolve relative
+# to the gateway working directory; default: data/uploads. Setting the list
+# replaces the default. Always allowed on top: the gateway's own export files
+# (export_content, summarize_chat, snippet skills), and for skill replays the
+# skill cache's files/ dir. Always refused, even inside a root: dotfiles and
+# dot-directories, secret-looking names (.env, *.pem, credentials.*, ...),
+# databases, system paths, and symlinks that resolve outside the roots.
+# Add any directory your skills write generated files to (for example an
+# image generator's output dir), or those attachments are skipped.
 # uploads:
 #   allowed_roots:
 #     - data/uploads
@@ -187,7 +199,7 @@ language:
 # rules_files paths are relative to this config dir (@include supported).
 verification:
   mode: ${STRANGER_AGENTS_GATEWAY_VERIFICATION_MODE:-off}
-  model: ${STRANGER_AGENTS_GATEWAY_VERIFIER_MODEL:-google/gemini-3.1-flash-lite-preview}
+  model: ${STRANGER_AGENTS_GATEWAY_VERIFIER_MODEL:-google/gemini-3.5-flash-lite}
   max_regens: 1
   interim: ${STRANGER_AGENTS_GATEWAY_VERIFICATION_INTERIM:-true}
   rules_files: []
@@ -236,7 +248,7 @@ acl:
       # the other counts. Default 3; 0 turns the guard off.
       # repeat_call_limit: 3
       # Never blocked (default below); replaces the default list when set.
-      # repeat_call_exempt: [run_command, run_skill]
+      # repeat_call_exempt: [run_command]
     model:
       max_output_tokens: 900
       max_recovery_output_tokens: 250
@@ -482,7 +494,7 @@ model_policies:
     # OpenRouter Decisions model (e.g. typesafe/jev-1.14), which answers typed questions in
     # one fast call. Decisions needs an OpenRouter OPENAI_COMPATIBLE_BASE_URL (or
     # OPENROUTER_DECISIONS_URL) and falls back to the default chat classifier on errors.
-    classifier_model: ${STRANGER_AGENTS_GATEWAY_CLASSIFIER_MODEL:-google/gemini-3.1-flash-lite-preview}
+    classifier_model: ${STRANGER_AGENTS_GATEWAY_CLASSIFIER_MODEL:-google/gemini-3.5-flash-lite}
     # classifier_guidance: optional deployment rules for the tier classifier
     # (string or list). They override the lowest-tier preference.
     # classifier_guidance:
@@ -499,7 +511,7 @@ model_policies:
       top: ${STRANGER_AGENTS_GATEWAY_TOP_MODEL:-anthropic/claude-sonnet-5}
   admin-default:
     strategy: auto
-    classifier_model: ${STRANGER_AGENTS_GATEWAY_CLASSIFIER_MODEL:-google/gemini-3.1-flash-lite-preview}
+    classifier_model: ${STRANGER_AGENTS_GATEWAY_CLASSIFIER_MODEL:-google/gemini-3.5-flash-lite}
     minimum_tier: mid
     vision_model: ${STRANGER_AGENTS_GATEWAY_VISION_MODEL:-}
     # image_routing: upgrade (default) forces turns with images to the top tier,

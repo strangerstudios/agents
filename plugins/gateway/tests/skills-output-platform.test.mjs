@@ -1,11 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
-import { syncBuiltinESMExports } from "node:module";
+import { mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { postSkillOutput } from "../src/runtime/skills/output.js";
+import { writeBuiltinExport } from "../src/runtime/upload-paths.js";
 
 // Capture client matching the (messenger) surface postSkillOutput needs.
 function captureClient() {
@@ -74,33 +73,62 @@ test("Discord skill uploads honor configured roots", async (t) => {
     rawOutput: `[UPLOAD:${report}]` });
   assert.deepEqual(client.posts, []);
   assert.equal(client.uploads.length, 1);
-  assert.equal(client.uploads[0].file_uploads[0].file.path, report);
+  assert.equal(client.uploads[0].file_uploads[0].file.uploadPath, report);
   assert.equal(client.uploads[0].channel_id, "C");
   assert.equal(client.uploads[0].thread_ts, "T");
 });
 
-test("Discord skill uploads allow built-in temp files with default roots", async (t) => {
-  const { dir, paths: [, , report] } = uploadFixture(t);
-  // Keep the temporary-file fixture inside the worktree.
-  const tmpdirMock = t.mock.method(os, "tmpdir", () => dir);
-  syncBuiltinESMExports();
-  t.after(() => { tmpdirMock.mock.restore(); syncBuiltinESMExports(); });
-  const client = captureClient();
-  await postSkillOutput({ client, channelId: "C", platform: "discord", rawOutput: `[UPLOAD:${report}]` });
-  assert.deepEqual(client.posts, []);
-  assert.equal(client.uploads.length, 1);
-  assert.equal(client.uploads[0].file_uploads[0].file.path, report);
+test("skill uploads allow built-in exports with default roots on both platforms", async (t) => {
+  for (const platform of ["slack", "discord"]) {
+    const path = writeBuiltinExport("report.md", "synthetic report");
+    t.after(() => rmSync(dirname(path), { recursive: true, force: true }));
+    const client = captureClient();
+    await postSkillOutput({ client, channelId: "C", platform, rawOutput: `[UPLOAD:${path}]` });
+    assert.deepEqual(client.posts, [], platform);
+    assert.equal(client.uploads.length, 1, platform);
+    assert.equal(client.uploads[0].file_uploads[0].file.uploadPath, path);
+    assert.equal(client.uploads[0].file_uploads[0].filename, "report.md");
+  }
 });
 
-test("Slack skill uploads preserve sensitive and outside-root uploads without calling the filter", async (t) => {
-  const { paths: [secret, report] } = uploadFixture(t);
+test("Slack skill uploads skip sensitive, system, and outside-root paths like Discord", async (t) => {
+  const { dir, paths: [secret, report] } = uploadFixture(t);
+  const outside = join(dir, "..", `outside-${process.pid}.md`);
+  writeFileSync(outside, "synthetic");
+  t.after(() => rmSync(outside, { force: true }));
+  t.mock.method(console, "warn", () => {});
   const client = captureClient();
-  const allowedRoots = { map() { assert.fail("Slack must not invoke filterUploadPaths"); } };
-  await postSkillOutput({ client, channelId: "C", platform: "slack", allowedRoots,
-    rawOutput: `[UPLOAD:${secret}][UPLOAD:${report}]` });
-  assert.deepEqual(client.posts, []);
+  await postSkillOutput({ client, channelId: "C", threadTs: "T", platform: "slack", allowedRoots: [dir],
+    rawOutput: `[UPLOAD:${secret}][UPLOAD:${report}][UPLOAD:${outside}][UPLOAD:/etc/hosts]` });
+  assert.deepEqual(client.posts.map(({ text }) => text), [
+    "_Attachment skipped: `secret.env` looks like a sensitive file and was not attached._",
+    `_Attachment skipped: \`outside-${process.pid}.md\` is outside the allowed upload locations._`,
+    "_Attachment skipped: `hosts` is a system file and was not attached._",
+  ]);
   assert.equal(client.uploads.length, 1);
-  assert.deepEqual(client.uploads[0].file_uploads.map(({ file }) => file.path), [secret, report]);
+  assert.deepEqual(client.uploads[0].file_uploads.map(({ file }) => file.uploadPath), [report]);
+});
+
+test("snippet skill output is written as a private built-in export and uploaded under its plain name", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const client = captureClient();
+  await postSkillOutput({ client, channelId: "C", threadTs: "T", platform: "slack", skillName: "acme-report",
+    frontmatter: { output: "snippet" }, rawOutput: "snippet body" });
+  assert.deepEqual(client.posts, []);
+  const [{ filename, file }] = client.uploads[0].file_uploads;
+  t.after(() => rmSync(dirname(file.uploadPath), { recursive: true, force: true }));
+  assert.match(filename, /^acme-report-\d{4}-\d{2}-\d{2}\.md$/);
+  assert.equal(dirname(file.uploadPath), realpathSync(dirname(file.uploadPath)));
+  assert.equal(statSync(dirname(file.uploadPath)).mode & 0o777, 0o700);
+  assert.equal(statSync(file.uploadPath).mode & 0o777, 0o600);
+});
+
+test("cached skill replays may attach files from the skill cache's files dir via extraRoots", async (t) => {
+  const { dir, paths: [, report] } = uploadFixture(t);
+  const client = captureClient();
+  await postSkillOutput({ client, channelId: "C", platform: "slack", allowedRoots: [], extraRoots: [dir], rawOutput: `[UPLOAD:${report}]` });
+  assert.deepEqual(client.posts, []);
+  assert.equal(client.uploads[0].file_uploads[0].file.uploadPath, report);
 });
 
 test("slack platform formats with mrkdwn (default)", async () => {

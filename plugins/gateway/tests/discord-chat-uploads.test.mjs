@@ -3,9 +3,14 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { publishDiscordUploads } from "../src/platforms/discord/uploads.js";
-import { PLACEHOLDER_ONLY_NOTICE } from "../src/runtime/upload-paths.js";
+import { PLACEHOLDER_ONLY_NOTICE, writeBuiltinExport } from "../src/runtime/upload-paths.js";
+
+// Uploads arrive as fd-backed streams; compare them by the path they were opened from.
+const byPath = (payload) => (payload.files
+  ? { ...payload, files: payload.files.map((file) => ({ ...file, attachment: file.attachment?.uploadPath ?? file.attachment })) }
+  : payload);
 
 function setup(t, count = 0) {
   const dir = mkdtempSync(fileURLToPath(new URL("discord-uploads-", import.meta.url)));
@@ -18,7 +23,7 @@ function setup(t, count = 0) {
   const sent = [];
   const errors = [];
   const warnings = [];
-  const channel = { async send(payload) { sent.push(payload); } };
+  const channel = { async send(payload) { sent.push(byPath(payload)); } };
   const logger = { error(text) { errors.push(text); }, warn(text) { warnings.push(text); } };
   return { dir, paths, sent, errors, warnings, channel, logger, allowedRoots: [dir] };
 }
@@ -55,7 +60,7 @@ test("send failures are logged and later batches still send", async (t) => {
   channel.send = async (payload) => {
     attempts += 1;
     if (attempts === 1) throw new Error("attachment rejected");
-    sent.push(payload);
+    sent.push(byPath(payload));
   };
   await assert.doesNotReject(publishDiscordUploads({ channel, allowedRoots, uploadPaths: paths, logger }));
   assert.equal(attempts, 2);
@@ -83,7 +88,7 @@ test("notice send failures are logged without aborting uploads", async (t) => {
   const { dir, paths, errors, sent, channel, logger, allowedRoots } = setup(t, 1);
   channel.send = async (payload) => {
     if (payload.content) throw new Error("notice rejected");
-    sent.push(payload);
+    sent.push(byPath(payload));
   };
   await assert.doesNotReject(publishDiscordUploads({ channel, allowedRoots, uploadPaths: [join(dir, "missing.txt"), ...paths], logger }));
   assert.equal(errors.length, 1);
@@ -135,13 +140,21 @@ test("model-derived missing filenames cannot trigger mentions", async (t) => {
 });
 
 
-test("built-in export tmp files are sent with default upload roots", async (t) => {
+test("built-in exports are sent with default upload roots under their plain filename", async (t) => {
+  const { channel, logger, sent } = setup(t);
+  const path = writeBuiltinExport("example-export.md", "example export");
+  t.after(() => rmSync(dirname(path), { recursive: true, force: true }));
+  await publishDiscordUploads({ channel, logger, uploadPaths: [path] });
+  assert.deepEqual(sent, [{ files: [{ attachment: path, name: "example-export.md" }], allowedMentions: { parse: [], repliedUser: false } }]);
+});
+
+test("loose agents-gateway-* files in the shared temp dir are no longer trusted", async (t) => {
   const { channel, logger, sent } = setup(t);
   const path = join(tmpdir(), `agents-gateway-export-discord-test-${process.pid}.md`);
-  writeFileSync(path, "example export");
+  writeFileSync(path, "planted");
   t.after(() => rmSync(path, { force: true }));
   await publishDiscordUploads({ channel, logger, uploadPaths: [path] });
-  assert.deepEqual(sent, [{ files: [{ attachment: path, name: `agents-gateway-export-discord-test-${process.pid}.md` }], allowedMentions: { parse: [], repliedUser: false } }]);
+  assert.deepEqual(sent, [{ content: `_Attachment skipped: \`agents-gateway-export-discord-test-${process.pid}.md\` is outside the allowed upload locations._`, allowedMentions: { parse: [], repliedUser: false } }]);
 });
 
 test("system paths produce a system-file notice with mentions suppressed", async (t) => {

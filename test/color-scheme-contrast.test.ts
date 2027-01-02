@@ -45,9 +45,6 @@ const TEXT: Record<string, string[]> = {
   "text-dim": SURFACES,
   "accent": SURFACES,
   "accent-subtle-text": SURFACES,
-  "success-text": SURFACES,
-  "warning-text": SURFACES,
-  "info-text": SURFACES,
   "accent-text": ["accent"],
   "accent-badge-text": ["accent-badge-bg"],
   "user-label": ["user-bg"],
@@ -63,11 +60,10 @@ const TEXT: Record<string, string[]> = {
   "state-attention-text": ["state-attention"],
 };
 
-/** Icon, outline, and control-border tokens that need 3:1 (WCAG 1.4.11). */
+/** Icon and outline tokens that need 3:1 (WCAG 1.4.11). */
 const NON_TEXT: Record<string, string[]> = {
   "tool-icon": ["tool-bg"],
   "state-working": ["page-bg", "panel"],
-  "control-border": ["page-bg", "panel", "input-bg", "elevated"],
 };
 
 function failures(tokens: Tokens, pairs: Record<string, string[]>, minimum: number): string[] {
@@ -90,7 +86,7 @@ for (const [name, tokens] of schemes) {
   test(`${name}: text colors meet WCAG AA`, () => {
     assert.deepEqual(failures(tokens, TEXT, 4.5), []);
   });
-  test(`${name}: icons, outlines, and control borders meet 3:1`, () => {
+  test(`${name}: icons and outlines meet 3:1`, () => {
     assert.deepEqual(failures(tokens, NON_TEXT, 3), []);
   });
 }

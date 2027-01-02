@@ -16,9 +16,47 @@ export type ResolvedWorkspaceFileLink = {
   downloadUrl: string;
 };
 
+export type ResolvedWorkspaceImageRef = ResolvedWorkspaceFileLink & {
+  ext: string;
+  rawUrl: string;
+};
+
+export type ResolvedWorkspaceHtmlSnippetRef = ResolvedWorkspaceFileLink & {
+  ext: "html" | "htm";
+  readUrl: string;
+};
+
+export const WORKSPACE_INLINE_IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "avif",
+  "bmp",
+  "svg",
+]);
+
+export const WORKSPACE_HTML_SNIPPET_EXTENSIONS: ReadonlySet<string> = new Set([
+  "html",
+  "htm",
+]);
+
 export type WorkspaceFileTextSegment =
   | { type: "text"; text: string }
   | { type: "file"; text: string; file: ResolvedWorkspaceFileLink };
+
+/** Raw-bytes inline URL for a file inside a workspace (`?raw=1`). */
+export function workspaceFileRawUrl(workspaceId: string, relPath: string): string {
+  return `/api/workspaces/${encodeURIComponent(workspaceId)}/files?path=${encodeURIComponent(relPath)}&raw=1`;
+}
+
+/** Text-read JSON URL for a file inside a workspace (`?read=1`). */
+export function workspaceFileReadUrl(workspaceId: string, relPath: string): string {
+  return `/api/workspaces/${encodeURIComponent(workspaceId)}/files?path=${encodeURIComponent(relPath)}&read=1`;
+}
+
+export { workspaceFileDownloadUrl };
 
 const FILE_SCHEME_RE = /^file:/i;
 const FILE_URL_PATH_RE = /^file:\/\/(?:localhost)?(\/.*)$/i;
@@ -326,20 +364,80 @@ export function tokenizeWorkspaceFilePaths(
   return segments;
 }
 
+function fileExtensionLower(filename: string): string | null {
+  const dot = filename.lastIndexOf(".");
+  if (dot <= 0 || dot === filename.length - 1) return null;
+  return filename.slice(dot + 1).toLowerCase();
+}
+
+/**
+ * Resolve a markdown image `src` against a workspace root, enforcing the strict
+ * inline image extension allowlist and failing closed outside `rootPath`.
+ */
+export function resolveWorkspaceImageRef(
+  url: string | null | undefined,
+  ctx: WorkspaceFileLinkContext | null | undefined,
+): ResolvedWorkspaceImageRef | null {
+  const resolved = resolveWorkspaceFileHref(url, ctx);
+  if (!resolved || !ctx) return null;
+  const ext = fileExtensionLower(resolved.filename);
+  if (!ext || !WORKSPACE_INLINE_IMAGE_EXTENSIONS.has(ext)) return null;
+  return {
+    ...resolved,
+    ext,
+    rawUrl: workspaceFileRawUrl(ctx.workspaceId, resolved.relPath),
+  };
+}
+
+/**
+ * Resolve a markdown embed `src` to a workspace `.html`/`.htm` file inside
+ * `rootPath`, failing closed outside the workspace boundary.
+ */
+export function resolveWorkspaceHtmlSnippetRef(
+  url: string | null | undefined,
+  ctx: WorkspaceFileLinkContext | null | undefined,
+): ResolvedWorkspaceHtmlSnippetRef | null {
+  const resolved = resolveWorkspaceFileHref(url, ctx);
+  if (!resolved || !ctx) return null;
+  const ext = fileExtensionLower(resolved.filename);
+  if (ext !== "html" && ext !== "htm") return null;
+  return {
+    ...resolved,
+    ext,
+    readUrl: workspaceFileReadUrl(ctx.workspaceId, resolved.relPath),
+  };
+}
+
+export type WorkspaceMarkdownUrlTransformOptions = {
+  /** Allow workspace `.html`/`.htm` embeds on `img[src]` (fails closed by default). */
+  allowHtmlEmbeds?: boolean;
+};
+
 /**
  * Safe `urlTransform` for `ReactMarkdown`: lets resolved workspace hrefs (including
- * `file://` inside `rootPath` and `main.ts:42`) through when a workspace context is
- * active, strips non-workspace `file:` URLs, and delegates everything else to `defaultTransform`.
+ * `file://` inside `rootPath` and `main.ts:42`) and workspace-scoped image (and
+ * optionally `.html`/`.htm` when `allowHtmlEmbeds` is true) `src` values through
+ * when a workspace context is active, strips non-workspace `file:` URLs, and
+ * delegates everything else to `defaultTransform`.
  */
 export function workspaceMarkdownUrlTransform(
   url: string,
   key: string,
   ctx: WorkspaceFileLinkContext | null | undefined,
   defaultTransform: (value: string) => string,
+  options?: WorkspaceMarkdownUrlTransformOptions,
 ): string {
   const trimmed = url.trim();
   if (ctx && key === "href" && resolveWorkspaceFileHref(trimmed, ctx)) {
     return trimmed;
+  }
+  if (ctx && key === "src") {
+    if (resolveWorkspaceImageRef(trimmed, ctx)) {
+      return trimmed;
+    }
+    if (options?.allowHtmlEmbeds && resolveWorkspaceHtmlSnippetRef(trimmed, ctx)) {
+      return trimmed;
+    }
   }
   if (FILE_SCHEME_RE.test(trimmed)) {
     return "";

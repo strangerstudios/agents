@@ -28,7 +28,7 @@ export type FeatureDef = FeatureMeta & {
   inUse?: () => boolean;
 };
 
-const CORE_FEATURES: FeatureDef[] = [
+export const CORE_FEATURES: FeatureDef[] = [
   {
     id: "workspace.project_focus",
     parent: "workspace.views",
@@ -131,6 +131,12 @@ const CORE_FEATURES: FeatureDef[] = [
     inUse: () => !!getDb().prepare("SELECT 1 FROM users WHERE message_format IS NOT NULL AND message_format != 'markdown' LIMIT 1").get(),
   },
   {
+    id: "chat.inline_html",
+    label: "Inline HTML snippets",
+    description: "Renders fenced html-inline / html-snippet blocks and workspace .html embeds inline in chat inside a sandboxed no-JS iframe (sandbox=\"\" + default-src 'none' CSP). Off falls back to plain code blocks and clickable workspace file links; inline workspace images stay enabled.",
+    stage: "experimental",
+  },
+  {
     // No inUse grandfathering on purpose: existing installs start with it hidden too.
     id: "skills.ui",
     label: "Skills in the app",
@@ -152,7 +158,7 @@ const CORE_FEATURES: FeatureDef[] = [
   {
     id: "chat.voice",
     label: "Voice mode",
-    description: "An inline voice chat button in the composer opens a live talking orb right above the input box, records turns automatically, and speaks replies back through a configurable OpenAI-compatible TTS endpoint (VOICE_TTS_BASE_URL, VOICE_TTS_API_KEY or OPENAI_API_KEY, VOICE_TTS_MODEL, VOICE_TTS_VOICE). Uses /api/transcribe for speech-to-text. Browsers only offer the mic over https or localhost.",
+    description: "An inline voice chat button in the composer opens a live talking orb right above the input box, records turns automatically, and speaks replies back through Gemini TTS by default (GEMINI_API_KEY or GOOGLE_AI_API_KEY, VOICE_TTS_MODEL, VOICE_TTS_VOICE) or a configurable xAI /v1/tts or OpenAI-compatible TTS endpoint (VOICE_TTS_BASE_URL, VOICE_TTS_API_KEY). Uses /api/transcribe for speech-to-text. Browsers only offer the mic over https or localhost.",
     stage: "beta",
   },
   {

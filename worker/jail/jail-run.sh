@@ -105,7 +105,13 @@ ASOCK="$RUN_DIR/anthropic.sock"
 
 cleanup() {
   [[ -n "${JAIL_PID:-}" ]] && kill -KILL "$JAIL_PID" 2>/dev/null || true
-  [[ -n "${WATCH_PID:-}" ]] && kill "$WATCH_PID" 2>/dev/null || true
+  if [[ -n "${WATCH_PID:-}" ]]; then
+    [[ -d "${RUN_DIR:-}" ]] && : > "$RUN_DIR/stop-watch" 2>/dev/null || true
+    pkill -P "$WATCH_PID" 2>/dev/null || true
+    kill "$WATCH_PID" 2>/dev/null || true
+    pkill -P "$WATCH_PID" 2>/dev/null || true
+    wait "$WATCH_PID" 2>/dev/null || true
+  fi
   [[ -n "${PROXY_PID:-}" ]] && kill "$PROXY_PID" 2>/dev/null || true
   [[ -n "${APROXY_PID:-}" ]] && kill "$APROXY_PID" 2>/dev/null || true
   rm -rf "$RUN_DIR"
@@ -184,11 +190,12 @@ JAIL_SH='node /opt/jail/bridge.mjs '"$BRIDGES"' & sleep 0.2; "$@"; rc=$?; kill %
 # Disk: bytes used by everything the job can write on the host (du, allocated blocks) and the host's free space.
 DISK_PATHS=("$WS" "$JHOME")
 [[ -n "$IO" ]] && DISK_PATHS+=("$IO")
-disk_used() { nice -n 19 ionice -c 3 du -sx -B1 "${DISK_PATHS[@]}" 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'; }
-disk_free() { df -B1 --output=avail "${DISK_PATHS[@]}" 2>/dev/null | awk 'NR > 1 && (m == "" || $1 < m) { m = $1 } END { print m + 0 }'; }
+disk_used() { nice -n 19 ionice -c 3 du -sx -B1 "${DISK_PATHS[@]}" 2>/dev/null | awk '{ s += $1 } END { print s + 0 }' 2>/dev/null; }
+disk_free() { df -B1 --output=avail "${DISK_PATHS[@]}" 2>/dev/null | awk 'NR > 1 && (m == "" || $1 < m) { m = $1 } END { print m + 0 }' 2>/dev/null; }
 if (( DISK_BYTES > 0 )); then
   (( $(disk_free) >= MIN_FREE_BYTES )) || die "host disk has less than ${JOBS_DISK_MIN_FREE:-5G} free; not starting the job"
-  DISK_BASE="$(disk_used)"
+  DISK_BASE="$(disk_used)" || true
+  [[ "$DISK_BASE" =~ ^[0-9]+$ ]] || DISK_BASE=0
   ulimit -f $(( DISK_BYTES / 1024 ))
 fi
 
@@ -205,21 +212,31 @@ JAIL_PID=$!
 exec 3<&-
 if (( DISK_BYTES > 0 )); then
   (
+    trap 'exit 0' TERM INT
     while sleep "$DISK_EVERY"; do
-      kill -0 "$JAIL_PID" 2>/dev/null || exit 0
-      grown=$(( $(disk_used) - DISK_BASE )) free="$(disk_free)"
+      [[ ! -e "$RUN_DIR/stop-watch" ]] && kill -0 "$JAIL_PID" 2>/dev/null || exit 0
+      used="$(disk_used)" || true
+      free="$(disk_free)" || true
+      [[ ! -e "$RUN_DIR/stop-watch" ]] && kill -0 "$JAIL_PID" 2>/dev/null || exit 0
+      [[ "$used" =~ ^[0-9]+$ && "$free" =~ ^[0-9]+$ ]] || continue
+      grown=$(( used - DISK_BASE ))
       if (( grown > DISK_BYTES || free < MIN_FREE_BYTES )); then
-        echo "jail-run: disk cap hit (job wrote $grown bytes, cap $DISK_BYTES; host free $free, floor $MIN_FREE_BYTES); job killed" >&2
-        : > "$RUN_DIR/disk-cap"
-        kill -KILL "$JAIL_PID" 2>/dev/null
+        printf 'jail-run: disk cap hit (job wrote %s bytes, cap %s; host free %s, floor %s); job killed\n' \
+          "$grown" "$DISK_BYTES" "$free" "$MIN_FREE_BYTES" > "$RUN_DIR/disk-cap.tmp"
+        mv "$RUN_DIR/disk-cap.tmp" "$RUN_DIR/disk-cap"
+        kill -KILL "$JAIL_PID" 2>/dev/null || true
         exit 0
       fi
     done
-  ) &
+  ) </dev/null >/dev/null 2>&1 &
   WATCH_PID=$!
 fi
 rc=0
 wait "$JAIL_PID" || rc=$?
 JAIL_PID=""
-[[ -e "$RUN_DIR/disk-cap" ]] && rc=75
+: > "$RUN_DIR/stop-watch" 2>/dev/null || true
+if [[ -e "$RUN_DIR/disk-cap" ]]; then
+  cat "$RUN_DIR/disk-cap" >&2
+  rc=75
+fi
 exit "$rc"

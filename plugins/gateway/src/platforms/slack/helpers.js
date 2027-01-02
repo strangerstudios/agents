@@ -1,5 +1,4 @@
-import { createReadStream } from "fs";
-import { classifyUploadPaths, PLACEHOLDER_ONLY_NOTICE } from "../../runtime/upload-paths.js";
+import { buildUploadSkippedNotice, closeUploadStreams, openUploadStreams, PLACEHOLDER_ONLY_NOTICE, screenUploadPaths } from "../../runtime/upload-paths.js";
 import { sqliteTimestamp, storeMessage } from "../../history/store.js";
 import { downscaleImage } from "../../runtime/image-utils.js";
 import {
@@ -636,9 +635,20 @@ export function extractUploads(output) {
   return { cleanOutput, uploadPaths };
 }
 
-export async function uploadFilesToThread(client, channelId, threadTs, uploadPaths, { rememberOwnPost = null } = {}) {
-  const { valid, missing, placeholders } = classifyUploadPaths(uploadPaths);
+// `allowedRoots` is the deployment's uploads.allowed_roots; leaving it out
+// falls back to the filter's default roots, never to "any readable file".
+export async function uploadFilesToThread(client, channelId, threadTs, uploadPaths, { rememberOwnPost = null, allowedRoots } = {}) {
+  const { valid, missing, placeholders, denied } = screenUploadPaths(uploadPaths, { allowedRoots });
   const remember = (posted) => { if (typeof rememberOwnPost === "function") rememberOwnPost(posted?.ts); };
+
+  for (const { path, reason } of denied) {
+    console.warn(`[agents-gateway] slack upload skipped: ${path} (${reason})`);
+    remember(await client.chat.postMessage({
+      channel: channelId,
+      thread_ts: threadTs,
+      text: buildUploadSkippedNotice(path, reason),
+    }).catch(() => null));
+  }
 
   for (const filePath of missing) {
     remember(await client.chat.postMessage({
@@ -651,7 +661,7 @@ export async function uploadFilesToThread(client, channelId, threadTs, uploadPat
   if (placeholders.length) {
     console.warn(`[agents-gateway] dropped placeholder upload path(s): ${placeholders.join(", ")}`);
     // A placeholder-only reply would otherwise fail silently — surface one notice.
-    if (!valid.length && !missing.length) {
+    if (!valid.length && !missing.length && !denied.length) {
       remember(await client.chat.postMessage({
         channel: channelId,
         thread_ts: threadTs,
@@ -662,14 +672,25 @@ export async function uploadFilesToThread(client, channelId, threadTs, uploadPat
 
   if (!valid.length) return;
 
-  await client.files.uploadV2({
-    channel_id: channelId,
-    thread_ts: threadTs,
-    file_uploads: valid.map((filePath) => ({
-      filename: filePath.split("/").pop(),
-      file: createReadStream(filePath),
-    })),
-  });
+  const { opened, changed } = openUploadStreams(valid);
+  for (const { path, reason } of changed) {
+    console.warn(`[agents-gateway] slack upload skipped: ${path} (${reason})`);
+    remember(await client.chat.postMessage({
+      channel: channelId,
+      thread_ts: threadTs,
+      text: buildUploadSkippedNotice(path, reason),
+    }).catch(() => null));
+  }
+  if (!opened.length) return;
+  try {
+    await client.files.uploadV2({
+      channel_id: channelId,
+      thread_ts: threadTs,
+      file_uploads: opened.map(({ name, stream }) => ({ filename: name, file: stream })),
+    });
+  } finally {
+    closeUploadStreams(opened);
+  }
 }
 
 /** Marks a fetched history as incomplete: the thread, or its starter, couldn't be read. */

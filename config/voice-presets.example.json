@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "presets": [
+    {
+      "id": "flint-basalt",
+      "label": "Flint — Basalt",
+      "agent": "flint",
+      "tts": {
+        "provider": "gemini",
+        "model": "gemini-3.8-flash-lite-tts",
+        "voice": "Charon",
+        "style": "Speak crisply and naturally with warm, dry wit."
+      },
+      "dsp": {
+        "preservePitch": true,
+        "pitchSemitones": -1,
+        "eq": {
+          "highpassHz": 320,
+          "lowShelf": { "frequencyHz": 150, "gainDb": -0.5 },
+          "presencePeak": { "frequencyHz": 2800, "q": 1.1, "gainDb": -4 },
+          "lowpassHz": 12000
+        },
+        "combFilter": {
+          "mix": 0.35,
+          "delayMs": 8,
+          "feedback": 0,
+          "wetLowpassHz": 6500
+        },
+        "compressor": {
+          "mode": "gentle",
+          "thresholdDb": -20,
+          "kneeDb": 16,
+          "ratio": 2.2,
+          "attackMs": 10,
+          "releaseMs": 180,
+          "makeupDb": 1.8
+        }
+      }
+    }
+  ]
+}

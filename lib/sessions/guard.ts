@@ -1,13 +1,13 @@
 import { appConfig } from "@/config/app";
 import { getApiSession } from "@/lib/api-auth";
 import { isFeatureEnabled } from "@/lib/features";
-import type { ScopeRequirement } from "@/lib/api-scopes";
+import { isSessionsStartKey, type ScopeRequirement } from "@/lib/api-scopes";
 import { SessionError } from "@/lib/sessions/service";
 import { getThread } from "@/lib/db";
 import { orchestratorEnabled } from "@/lib/orchestrator/enabled";
 import { parentOrchestratorOf, topOrchestratorOf } from "@/lib/orchestrator/links";
 import { CHAT_HARNESS, canUseWorkspaceSessions, readSessionsConfig, workspaceIsOrchestrator } from "@/lib/sessions/workspace-config";
-import { runAsServerKeys } from "@/lib/sessions/herdr.js";
+import { harnessCatalog, runAsServerKeys } from "@/lib/sessions/herdr.js";
 import { getWorkspace, listWorkspaces, type DbWorkspace } from "@/lib/workspaces";
 
 export type SessionsCaller = {
@@ -15,6 +15,8 @@ export type SessionsCaller = {
   isAdmin: boolean;
   /** Signed in through the browser (cookie or session token), not an API key. */
   interactive?: boolean;
+  /** An API key carrying `sessions:start`: no shell harnesses, the chat's own workspace only, no worker fields. */
+  startKey?: boolean;
 };
 
 /**
@@ -30,7 +32,7 @@ export async function requireSessionsUser(request: Request, scope: ScopeRequirem
   }
   const session = await getApiSession(request, scope);
   if (!session) return Response.json({ error: "Not authenticated" }, { status: 401 });
-  return { userId: session.userId, isAdmin: session.role === "admin", interactive: session.authMethod === "cookie" };
+  return { userId: session.userId, isAdmin: session.role === "admin", interactive: session.authMethod === "cookie", ...(isSessionsStartKey(session.scopes) ? { startKey: true } : {}) };
 }
 
 /** Admin-only sessions routes (adopting panes): the sessions checks plus the admin role. */
@@ -39,6 +41,19 @@ export async function requireSessionsAdmin(request: Request, scope: ScopeRequire
   if (caller instanceof Response) return caller;
   if (!caller.isAdmin) return Response.json({ error: "Admins only" }, { status: 403 });
   return { userId: caller.userId };
+}
+
+/** A plain shell (no agent), as the launcher decides it: any falsy catalog kind. Unknown ids count only when named "shell". */
+export function isShellLikeHarness(harness: string | null | undefined, catalog: Array<{ id: string; kind?: string | null }> = harnessCatalog()): boolean {
+  const h = catalog.find((c) => c.id === harness);
+  if (!h) return harness === "shell";
+  return !h.kind;
+}
+
+/** 403 for a `sessions:start` key reaching a shell harness: the scope drives agents, never a raw shell. */
+export function startKeyShellRefusal(caller: SessionsCaller, ...harnesses: Array<string | null | undefined>): Response | null {
+  if (!caller.startKey || !harnesses.some((h) => isShellLikeHarness(h))) return null;
+  return Response.json({ error: "A sessions:start key can't run or prompt a shell harness", code: "shell_not_allowed" }, { status: 403 });
 }
 
 /** canUseWorkspaceSessions with this install's runAs servers. */
@@ -127,8 +142,8 @@ export function sessionThreadAllowed(
 }
 
 /** Sessions checks + the chat belongs to the caller (+ workspace access for non-admins). Returns the thread id and caller. */
-export async function requireOwnedSessionThreadCaller(request: Request, params: Promise<{ threadId: string }>): Promise<{ threadId: string; caller: SessionsCaller } | Response> {
-  const caller = await requireSessionsUser(request);
+export async function requireOwnedSessionThreadCaller(request: Request, params: Promise<{ threadId: string }>, scope: ScopeRequirement = {}): Promise<{ threadId: string; caller: SessionsCaller } | Response> {
+  const caller = await requireSessionsUser(request, scope);
   if (caller instanceof Response) return caller;
   const { threadId } = await params;
   const { getThread } = await import("@/lib/db");

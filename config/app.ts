@@ -30,15 +30,18 @@ export const appConfig = {
   auth: {
     // "email-only" — enter email, instant session (no verification)
     // "magic-link" — enter email, click link in inbox
-    // "google" — Google OAuth (restrict to specific workspace domains)
+    // "google" — Google OAuth (restrict to specific domains and/or emails)
     // "cloudflare-access" — verify the Cloudflare Access JWT and use its email claim
     mode: (process.env.AUTH_MODE || "email-only") as AuthMode,
 
     // Google OAuth settings (required when AUTH_MODE=google)
     googleClientId: process.env.GOOGLE_CLIENT_ID || "",
     googleClientSecret: process.env.GOOGLE_CLIENT_SECRET || "",
-    // Comma-separated list of allowed Google Workspace domains (empty = any Google account)
+    // Comma-separated list of allowed Google Workspace domains (empty = any domain)
     googleAllowedDomains: process.env.GOOGLE_ALLOWED_DOMAINS || "",
+    // Comma-separated list of allowed Google emails (empty = no exact-email filter;
+    // when combined with GOOGLE_ALLOWED_DOMAINS, both must match)
+    googleAllowedEmails: process.env.GOOGLE_ALLOWED_EMAILS || "",
 
     // Cloudflare Access settings (required when AUTH_MODE=cloudflare-access)
     cloudflareAccessTeamDomain: process.env.CF_ACCESS_TEAM_DOMAIN || "",
@@ -73,7 +76,10 @@ export const appConfig = {
     openaiRealtimeLiveVoice: process.env.OPENAI_REALTIME_LIVE_VOICE || "",
     openaiRealtimeLiveTranscribeModel: process.env.OPENAI_REALTIME_LIVE_TRANSCRIBE_MODEL || "",
     openaiRealtimeLiveDailyMinutes: Number(process.env.OPENAI_REALTIME_LIVE_DAILY_MINUTES || 120),
-    // Inline Voice Mode TTS (feature chat.voice); OpenAI-compatible /v1/audio/speech
+    // Opt-in GPT-Live 1.2 speech+video engine (/api/voice/live/session); allowlisted in lib/voice-live-engine.ts
+    openaiLiveModel: process.env.OPENAI_LIVE_MODEL || "",
+    openaiLiveVoice: process.env.OPENAI_LIVE_VOICE || "",
+    // Inline Voice Mode TTS (feature chat.voice); defaults to Gemini TTS, or OpenAI-compatible /v1/audio/speech & xAI /v1/tts
     voiceTtsBaseUrl: process.env.VOICE_TTS_BASE_URL || "",
     voiceTtsApiKey: process.env.VOICE_TTS_API_KEY || "",
     voiceTtsModel: process.env.VOICE_TTS_MODEL || "",
@@ -81,8 +87,11 @@ export const appConfig = {
     voiceTtsFormat: process.env.VOICE_TTS_FORMAT || "",
     voiceTtsLanguage: process.env.VOICE_TTS_LANGUAGE || "",
     voiceTtsAgentVoices: process.env.VOICE_TTS_AGENT_VOICES || "",
+    // Optional path override for declarative custom DSP voice presets (defaults to config/voice-presets.json)
+    voicePresetsPath: process.env.VOICE_PRESETS_PATH || "",
     // Google AI (Gemini models)
     googleAiApiKey: process.env.GOOGLE_AI_API_KEY || "",
+    geminiApiKey: process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY || "",
     // Optional OpenAI-compatible provider (custom endpoints)
     openaiCompatibleBaseUrl: process.env.OPENAI_COMPATIBLE_BASE_URL || "",
     openaiCompatibleApiKey: process.env.OPENAI_COMPATIBLE_API_KEY || "",

@@ -16,6 +16,7 @@ process.env.AGY_SESSIONS_DIR = join(tmp, "agy");
 process.env.HERDR_BIN = fileURLToPath(new URL("./fixtures/fake-herdr.mjs", import.meta.url));
 // These tests rewrite the fake herdr's state between calls and expect the next snapshot to see it.
 process.env.HERDR_SNAPSHOT_CACHE_MS = "0";
+process.env.HERDR_START_SETTLE_MS = "0";
 process.env.FAKE_HERDR_BY_SOCKET = "1";
 process.env.STRANGER_AGENTS_SESSIONS_ALLOW_EMAIL_ONLY = "1";
 process.env.STRANGER_AGENTS_JWT_SECRET = "test-secret-for-orchestrator-effort-0123456789";
@@ -133,7 +134,7 @@ test("Antigravity effort lives in the model id: inferred, matched, swapped to a 
   assert.equal((resolveSessionEffort("agy", "gemini-helium-medium", "high", HELIUM) as { code: string }).code, "effort_mismatch");
   assert.deepEqual(resolveSessionEffort("agy", "gemini-helium", "medium", HELIUM), { ok: true, model: "gemini-helium-medium", effort: "medium" });
   assert.deepEqual(resolveSessionEffort("agy", "gemini-helium", "xhigh", HELIUM), { ok: true, model: "gemini-helium-xhigh", effort: "xhigh" });
-  assert.equal((resolveSessionEffort("codex", "gpt-x", "max") as { code: string }).code, "effort_unsupported");
+  assert.deepEqual(resolveSessionEffort("codex", "gpt-6.3-astra", "max"), { ok: true, model: "gpt-6.3-astra", effort: "max" });
   assert.deepEqual(resolveSessionEffort(null, null, "high"), { ok: true, model: null, effort: null }, "shell takes no effort");
 });
 
@@ -148,6 +149,7 @@ test("plain sessions keep workspace defaults; an explicit effort launches and is
   for (const [harness, model, effort, args] of [
     ["claude", "claude-opus-x", "high", ["--model", "claude-opus-x", "--effort", "high"]],
     ["codex", "gpt-x", "medium", ["-m", "gpt-x", "-c", "model_reasoning_effort=medium"]],
+    ["codex", "gpt-6.3-astra", "max", ["-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=max"]],
     ["pi", "acme-coder", "low", ["--model", "acme-coder", "--thinking", "low"]],
     ["agy", "gemini-4-neon", "medium", ["--model", "gemini-4-neon-medium"]],
   ] as const) {
@@ -244,8 +246,8 @@ test("workers API items carry effort plus the ledger task's taskId/attempt/spent
   const { items } = (await res.json()) as { items: Array<Record<string, unknown>> };
   assert.equal(items.length, 1);
   assert.deepEqual(Object.keys(items[0]).sort(), [
-    "archived", "attempt", "effort", "harness", "linkedAt", "model", "orchestratorThreadId", "pendingArchive", "pendingDecisions",
-    "preview", "roleLabel", "sessionOpen", "spentUsd", "status", "subWorkers", "taskId", "title", "updatedAt", "workerThreadId",
+    "archived", "attempt", "effort", "expectedMinutes", "harness", "linkedAt", "model", "orchestratorThreadId", "pendingArchive", "pendingDecisions",
+    "preview", "roleLabel", "sessionOpen", "spentUsd", "status", "statusSince", "subWorkers", "taskId", "title", "updatedAt", "workerThreadId",
   ]);
   assert.deepEqual([items[0].model, items[0].effort, items[0].taskId, items[0].attempt, items[0].spentUsd], ["claude-opus-x", "medium", null, null, null]);
 
@@ -268,6 +270,10 @@ test("workers API items carry effort plus the ledger task's taskId/attempt/spent
   assert.equal(modelEffortBadge("gemini-helium-medium", null), "helium·med");
   assert.equal(modelEffortBadge("gemini-helium-low", null), "helium·low");
   assert.equal(modelEffortBadge("gemini-helium-preview-high", null), "helium·high");
+  assert.equal(modelEffortBadge("gpt-6.3-astra", "high"), "astra·high");
+  assert.equal(modelEffortBadge("gpt-6.3-astra-healthcare", "medium"), "astra·med");
+  assert.equal(modelEffortBadge("gpt-6.2-sol", "max"), "sol·max");
+  assert.equal(modelEffortBadge("gpt-6.1-terra", "low"), "terra·low");
   assert.equal(modelEffortBadge("gpt-6.1-sol", "xhigh"), "sol·xhigh");
   assert.equal(modelEffortBadge("claude-sonnet-5-5", null), "sonnet");
   assert.equal(modelEffortBadge(null, "high"), null);

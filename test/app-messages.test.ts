@@ -153,3 +153,14 @@ test("only a one-line dismissal is foldable: no question, no structure, no ask, 
     `Rhetorical. ${"x".repeat(300)}`,
   ]) assert.equal(isDismissalReply(t), false, JSON.stringify(t));
 });
+
+test("a lone ```decision-none answer folds under its reminder", () => {
+  const stop = `Stop hook feedback: ${formatStopReason(["Neither of those?"])}`;
+  const fence = "```decision-none\nBoth were rhetorical.\n```";
+  const done = { finished: true };
+  assert.equal(isDismissalReply(fence), true);
+  assert.equal(isDismissalReply("```decision-none\n```"), true);
+  assert.equal(isDismissalReply(`Neither of those needs a card.\n${fence}`), false);
+  assert.deepEqual([...foldedReminderReplies([{ role: "user", text: nudge }, { role: "assistant", text: fence }], done)], [[0, 1]]);
+  assert.deepEqual([...foldedReminderReplies([{ role: "system", text: stop }, { role: "assistant", text: fence }], done)], [[0, 1]]);
+});

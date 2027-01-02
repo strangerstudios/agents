@@ -65,6 +65,12 @@ test("turn-policy helpers (shouldIgnoreTurn, hasAffirmative, hasNegativeCancel, 
   assert.equal(live.shouldIgnoreTurn("mm-hmm got it", { lastAssistantText: "All tests pass." }), true);
   assert.equal(live.shouldIgnoreTurn("thanks Aria", { lastAssistantText: "All set.", agentName: "Aria" }), true);
 
+  // Ambient mode must NOT discard bare wake words ("Okay Flint.", "Hey Flint?") as filler, while still filtering plain backchannels
+  assert.equal(live.shouldIgnoreTurn("Okay Flint.", { lastAssistantText: "All set.", agentName: "Flint", ambientMode: true }), false);
+  assert.equal(live.shouldIgnoreTurn("Hey Flint?", { lastAssistantText: "All set.", agentName: "Flint", ambientMode: true }), false);
+  assert.equal(live.shouldIgnoreTurn("Flint", { lastAssistantText: "All set.", agentName: "Flint", ambientMode: true }), false);
+  assert.equal(live.shouldIgnoreTurn("cool thanks", { lastAssistantText: "All set.", agentName: "Flint", ambientMode: true }), true);
+
   // Affirmative filler NOT ignored when assistant asked a question or offered an action
   assert.equal(live.shouldIgnoreTurn("yeah sure", { lastAssistantText: "Should I push the branch now?" }), false);
   assert.equal(live.shouldIgnoreTurn("okay", { lastAssistantText: "Confirm choosing option 2." }), false);
@@ -390,4 +396,94 @@ test("Minor #7: LiveResponseQueue watchdog and onErrorReset unwedge stalled disp
   assert.equal(sent.length, 3);
   assert.equal((sent[2] as { tag: string }).tag, "after_error");
   queue.clear();
+});
+
+test("junkVerdict and turnIgnoreVerdict return structured codes with 100% parity with junkReason and shouldIgnoreTurn", () => {
+  const junkCases: Array<[string, Parameters<typeof live.junkVerdict>[1], Parameters<typeof live.junkVerdict>[2], string, number | null]> = [
+    ["", null, {}, "short", null],
+    ["a", null, {}, "short", null],
+    ["context:", null, {}, "echo", null],
+    ["uhh hmm", null, {}, "filler", null],
+    ["谢谢大家", null, {}, "non_english", null],
+    ["check the build", [{ logprob: -0.9 }, { logprob: -0.6 }], {}, "low_confidence", -0.75],
+    ["yeah", -0.1, { assistantSpeaking: true }, "lone_word_over_speech", -0.1],
+    ["stop", -0.15, { assistantSpeaking: true }, "ok", -0.15],
+    ["check the build", -0.25, {}, "ok", -0.25],
+  ];
+
+  for (const [text, lp, opts, expectedCode, expectedAvg] of junkCases) {
+    const verdict = live.junkVerdict(text, lp, opts);
+    assert.equal(verdict.code, expectedCode, `code mismatch for ${JSON.stringify(text)}`);
+    assert.equal(verdict.reason, live.junkReason(text, lp, opts), `reason parity mismatch for ${JSON.stringify(text)}`);
+    if (expectedAvg === null) {
+      assert.equal(verdict.avgLogprob, null);
+    } else {
+      assert.ok(verdict.avgLogprob !== null && Math.abs(verdict.avgLogprob - expectedAvg) < 1e-6);
+    }
+  }
+
+  const ignoreCases: Array<[string, Parameters<typeof live.turnIgnoreVerdict>[1], boolean, "ok" | "filler_ignored"]> = [
+    ["cool thanks", { lastAssistantText: "All done." }, true, "filler_ignored"],
+    ["yeah sure", { lastAssistantText: "Should I push?" }, false, "ok"],
+    ["Hey Flint", { lastAssistantText: "All done.", agentName: "Flint", ambientMode: true, wakeMatched: true }, false, "ok"],
+    ["run the build", { lastAssistantText: "All done." }, false, "ok"],
+  ];
+
+  for (const [text, opts, expectedIgnore, expectedCode] of ignoreCases) {
+    const v = live.turnIgnoreVerdict(text, opts);
+    assert.equal(v.ignore, expectedIgnore);
+    assert.equal(v.code, expectedCode);
+    assert.equal(v.ignore, live.shouldIgnoreTurn(text, opts));
+  }
+});
+
+test("dropPromptEcho catches bare and prefixed Domain terms ASR prompt echoes while passing normal speech", () => {
+  const vocab = new Set(["flint", "stranger agents", "agents.example.com", "automem"]);
+
+  // Bare and prefixed echoes must be dropped
+  assert.equal(live.dropPromptEcho("Domain terms.", vocab), "");
+  assert.equal(live.dropPromptEcho("Domain terms:", vocab), "");
+  assert.equal(live.dropPromptEcho("Domain terms: Flint.", vocab), "");
+  assert.equal(live.dropPromptEcho("Domain terms: Flint, Stranger Agents.", vocab), "");
+  assert.equal(
+    live.dropPromptEcho("Domain terms: Flint, Stranger Agents, agents.example.com, AutoMem.", vocab),
+    "",
+  );
+  assert.equal(live.junkVerdict("Domain terms: Flint.", -0.1, { vocabTerms: vocab }).code, "echo");
+  assert.equal(live.junkVerdict("Domain terms.", -0.1, { vocabTerms: vocab }).code, "echo");
+
+  // Normal user speech mentioning Flint or domain terms passes cleanly
+  assert.equal(live.dropPromptEcho("Flint, check the staging deploy.", vocab), "Flint, check the staging deploy.");
+  assert.equal(
+    live.dropPromptEcho("Hey Flint what are the domain terms for this repo?", vocab),
+    "Hey Flint what are the domain terms for this repo?",
+  );
+  assert.equal(live.junkVerdict("Flint, check the staging deploy.", -0.1, { vocabTerms: vocab }).code, "ok");
+});
+
+test("junkVerdict allows lone 'hush' over speech and LiveResponseQueue.dropQueuedSpeech drops non-tool queued speech", () => {
+  assert.equal(live.junkVerdict("hush", -0.1, { assistantSpeaking: true }).code, "ok");
+  assert.equal(live.junkReason("hush", -0.1, { assistantSpeaking: true }), "");
+
+  const sent: Array<Record<string, unknown>> = [];
+  const queue = new live.LiveResponseQueue((ev) => {
+    sent.push(ev);
+    return true;
+  }, { watchdogMs: 0 });
+
+  queue.enqueue({ kind: "user_turn", events: [{ type: "response.create", id: "active" }] });
+  queue.onResponseCreated();
+  queue.enqueue({ kind: "progress_aside", events: [{ type: "response.create", id: "aside" }] });
+  queue.enqueue({ kind: "background_update", events: [{ type: "response.create", id: "bg" }] });
+  queue.enqueue({ kind: "tool_output", events: [{ type: "response.create", id: "tool" }] });
+  assert.equal(queue.pendingCount, 3);
+
+  queue.dropQueuedSpeech();
+  assert.equal(queue.pendingCount, 1);
+
+  queue.onResponseDone();
+  assert.deepEqual(
+    sent.map((e) => e.id),
+    ["active", "tool"],
+  );
 });

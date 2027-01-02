@@ -6,7 +6,7 @@
 import { appConfig } from "@/config/app";
 import { getApiSession } from "@/lib/api-auth";
 import { isFeatureEnabled } from "@/lib/features";
-import { handleVoiceSpeakPost, readAgentMetaVoice } from "@/lib/voice-tts";
+import { handleVoiceSpeakPost, readAgentVoiceMeta } from "@/lib/voice-tts";
 
 export async function POST(request: Request) {
   return handleVoiceSpeakPost(request, {
@@ -15,13 +15,15 @@ export async function POST(request: Request) {
     config: {
       baseUrl: appConfig.llm.voiceTtsBaseUrl,
       voiceTtsApiKey: appConfig.llm.voiceTtsApiKey,
+      geminiApiKey: appConfig.llm.geminiApiKey,
       openaiApiKey: appConfig.llm.openaiApiKey,
       model: appConfig.llm.voiceTtsModel,
       defaultVoice: appConfig.llm.voiceTtsVoice,
       responseFormat: appConfig.llm.voiceTtsFormat,
       language: appConfig.llm.voiceTtsLanguage,
       agentVoicesRaw: appConfig.llm.voiceTtsAgentVoices,
+      voicePresetsPath: appConfig.llm.voicePresetsPath,
     },
-    readAgentVoice: (agentId) => readAgentMetaVoice(agentId, appConfig.paths.dataDir),
+    readAgentVoiceMeta: (agentId) => readAgentVoiceMeta(agentId, appConfig.paths.dataDir),
   });
 }

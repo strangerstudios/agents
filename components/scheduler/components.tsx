@@ -691,7 +691,7 @@ function SchedulerDetail({ job, onChanged, onArchived }: { job: SchedulerJob; on
 
   return (
     <main className="flex-1 overflow-y-auto">
-      <div className="sticky top-0 z-10 flex items-center gap-3 border-b px-5 py-3" style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-bg, var(--bg))" }}>
+      <div className="sticky top-0 z-10 flex items-center gap-3 border-b px-5 py-3" style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-page-bg)" }}>
         <input aria-label="Job name" value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} className="min-w-0 flex-1 bg-transparent text-lg font-semibold outline-none" />
         <span className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--fg-elevated)" }}>{job.job_type}</span>
         <Toggle checked={draft.enabled} onChange={(enabled) => setDraft({ ...draft, enabled })} label={`${draft.enabled ? "Disable" : "Enable"} ${job.name}`} />
@@ -753,7 +753,7 @@ function SchedulerDetail({ job, onChanged, onArchived }: { job: SchedulerJob; on
           <ConfigEditor jobType={job.job_type} draft={draft} setDraft={setDraft} />
         </section>
         <div className="flex items-center gap-3">
-          <button type="button" onClick={save} disabled={saving || Boolean(previewError)} className={buttonClass} style={{ borderColor: "var(--fg-accent, #22d3ee)", background: "var(--fg-accent, #22d3ee)", color: "white" }}>{saving ? "Saving…" : "Save changes"}</button>
+          <button type="button" onClick={save} disabled={saving || Boolean(previewError)} className={buttonClass} style={{ borderColor: "var(--fg-accent, #22d3ee)", background: "var(--fg-accent, #22d3ee)", color: "var(--fg-accent-text)" }}>{saving ? "Saving…" : "Save changes"}</button>
           {message && <span className={`text-xs ${message === "Saved." ? "text-green-500" : "text-red-500"}`}>{message}</span>}
         </div>
         <RunHistory runs={runs} />

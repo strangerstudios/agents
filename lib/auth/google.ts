@@ -6,12 +6,13 @@
  * 2. Google redirects back to /api/auth/callback?code=...
  * 3. Exchange code for tokens, verify email, create session
  *
- * Optionally restricts to specific Google Workspace domains via GOOGLE_ALLOWED_DOMAINS.
+ * Optionally restricts sign-in to specific domains (GOOGLE_ALLOWED_DOMAINS)
+ * and/or exact emails (GOOGLE_ALLOWED_EMAILS).
  */
 import { OAuth2Client } from "google-auth-library";
 import { appConfig } from "@/config/app";
 import { getUserByEmail } from "@/lib/auth";
-import { isOutsideAllowedDomains, parseAllowedDomains } from "@/lib/access-policy";
+import { isOutsideGoogleAllowlist } from "@/lib/access-policy";
 
 let _client: OAuth2Client | null = null;
 
@@ -40,15 +41,43 @@ export function getGoogleAuthUrl(state?: string): string {
 }
 
 /**
+ * Check whether a verified Google email is allowed to sign in under the active
+ * GOOGLE_ALLOWED_DOMAINS / GOOGLE_ALLOWED_EMAILS policy or an explicit invite.
+ */
+export function canSignInWithGoogle(
+  email: string,
+  opts: {
+    rawAllowedDomains?: string;
+    rawAllowedEmails?: string;
+    lookupUser?: (email: string) => { invited?: number } | undefined;
+  } = {},
+): boolean {
+  const normalizedEmail = (email || "").trim().toLowerCase();
+  if (!normalizedEmail) return false;
+
+  const rawAllowedDomains = opts.rawAllowedDomains ?? appConfig.auth.googleAllowedDomains;
+  const rawAllowedEmails = opts.rawAllowedEmails ?? appConfig.auth.googleAllowedEmails;
+
+  if (!isOutsideGoogleAllowlist(normalizedEmail, { rawAllowedDomains, rawAllowedEmails })) {
+    return true;
+  }
+
+  // Users an admin invited (Manage → Users) may sign in despite allowlist restrictions.
+  const lookupUser = opts.lookupUser ?? getUserByEmail;
+  return lookupUser(normalizedEmail)?.invited === 1;
+}
+
+/**
  * Exchange authorization code for user info.
  * Returns email and name, or null if verification fails.
  */
-export async function verifyGoogleCode(code: string): Promise<{
+export async function verifyGoogleCode(
+  code: string,
+  client: Pick<OAuth2Client, "getToken" | "verifyIdToken"> = getClient(),
+): Promise<{
   email: string;
   name: string;
 } | null> {
-  const client = getClient();
-
   try {
     const { tokens } = await client.getToken(code);
     const ticket = await client.verifyIdToken({
@@ -62,21 +91,15 @@ export async function verifyGoogleCode(code: string): Promise<{
       return null;
     }
 
-    // Domain restriction
-    const allowedDomains = parseAllowedDomains(appConfig.auth.googleAllowedDomains);
-
-    if (isOutsideAllowedDomains(payload.email, allowedDomains)) {
-      const emailDomain = payload.email.split("@")[1]?.toLowerCase();
-      // Users an admin invited (Manage → Users) may sign in from any domain.
-      if (getUserByEmail(payload.email)?.invited !== 1) {
-        console.error(`[google-auth] Domain '${emailDomain}' not in allowed list`);
-        return null;
-      }
+    const normalizedEmail = payload.email.trim().toLowerCase();
+    if (!canSignInWithGoogle(normalizedEmail)) {
+      console.error(`[google-auth] Account '${normalizedEmail}' not in allowed list`);
+      return null;
     }
 
     return {
-      email: payload.email.toLowerCase(),
-      name: payload.name || payload.email.split("@")[0],
+      email: normalizedEmail,
+      name: payload.name || normalizedEmail.split("@")[0],
     };
   } catch (e) {
     console.error("[google-auth] Token verification failed:", e);

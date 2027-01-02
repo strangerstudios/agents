@@ -174,7 +174,7 @@ for (const options of [{ admin: false }, { admin: true }, { admin: false, canUpl
     const permitted = options.admin || options.canUpload;
     const uploads = calls.sent.filter((payload) => payload.files);
     assert.equal(uploads.length, permitted ? 1 : 0);
-    if (permitted) assert.equal(uploads[0].files[0].attachment, path);
+    if (permitted) assert.equal(uploads[0].files[0].attachment.uploadPath, path);
     assert.doesNotMatch(calls.sent[1].content, /UPLOAD/);
     assert.equal(calls.logs.filter((line) => line === "[agents-gateway] discord upload skipped for non-elevated requester: 1 path(s)").length, permitted ? 0 : 1);
   });

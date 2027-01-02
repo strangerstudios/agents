@@ -1,6 +1,6 @@
 // Identical call N+1 and later are blocked; 0 disables the guard.
 export const DEFAULT_REPEAT_CALL_LIMIT = 3;
-export const DEFAULT_REPEAT_CALL_EXEMPT = ["run_command", "run_skill"];
+export const DEFAULT_REPEAT_CALL_EXEMPT = ["run_command"];
 
 // Tools whose names say they only read. Any other tool may change state, so
 // running one resets the counts of every other call.

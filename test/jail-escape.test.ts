@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import net from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LineTail } from "../worker/lib/run-job.mjs";
@@ -212,6 +212,29 @@ test("disk cap: one oversized file fails, and total growth past the cap kills th
     assert.notEqual(bad.code, 0);
     assert.match(bad.err, /--disk lots/);
   } finally {
+    t.cleanup();
+  }
+});
+
+test("disk cap: watchdog survives chmod 000 directories and still kills the jail with exit 75", { skip: skip ?? false }, () => {
+  const t = setup();
+  try {
+    const base = ["--workspace", t.ws, "--state", join(t.state, "ws"), "--disk", "1M"];
+    const started = Date.now();
+    const res = jail(
+      base,
+      "mkdir locked && chmod 000 locked && for i in 1 2 3 4 5 6; do head -c 500000 /dev/zero > f$i.bin; done; sleep 20; echo survived",
+      { JOBS_DISK_CHECK_S: "1" },
+    );
+    assert.equal(res.code, 75, res.err);
+    assert.match(res.err, /disk cap hit/);
+    assert.doesNotMatch(res.out, /survived/);
+    assert.ok(Date.now() - started < 15_000, "killed by the watchdog despite unreadable subdir");
+    // A subsequent run against the same workspace with the chmod 000 dir still initializes DISK_BASE cleanly.
+    const next = jail(base, "true");
+    assert.equal(next.code, 0, next.err);
+  } finally {
+    try { chmodSync(join(t.ws, "locked"), 0o700); } catch { /* ignore */ }
     t.cleanup();
   }
 });

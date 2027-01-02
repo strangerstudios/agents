@@ -24,8 +24,14 @@ import {
 } from "@/lib/workspaces";
 import { writeWorkspaceDiskFile, patchWorkspaceDiskFile } from "./artifact";
 import { workspaceLocalDiskBlock } from "@/lib/workspace-locality";
+import { executeWorkspaceUiAction } from "@/lib/workspace-ui-actions";
+import { WORKSPACE_UI_VIEWS } from "@/lib/workspace-ui-events";
 
-type FileToolsOpts = { workspace?: DbWorkspace | null; threadId?: string | null };
+type FileToolsOpts = {
+  workspace?: DbWorkspace | null;
+  threadId?: string | null;
+  user?: { userId?: number; email: string; role: string; capabilities?: string[] } | null;
+};
 
 /** Resolve a read path. Returns the absolute path to read, or null if denied. */
 function resolveReadPath(path: string, ws: DbWorkspace | null): string | null {
@@ -184,6 +190,54 @@ export function createFileTools(opts: FileToolsOpts = {}) {
         }),
         execute: async ({ path, operations }, options) =>
           patchWorkspaceDiskFile(ws, path, operations, { threadId: opts.threadId, toolCallId: options?.toolCallId }),
+      }),
+      show_in_workspace: tool({
+        description:
+          "Open a workspace file, switch the 3rd-column workspace panel view (files, artifacts, changed, decisions, browser), or enter/exit full-screen mode in the user's browser for this chat.",
+        inputSchema: z.object({
+          action: z
+            .enum(["open_file", "show_view", "set_fullscreen"])
+            .describe("Whether to open a file, switch to a workspace panel view, or enter/exit full-screen mode"),
+          path: z
+            .string()
+            .max(512)
+            .optional()
+            .describe("Workspace-relative (or in-workspace absolute) file path when action is 'open_file'"),
+          view: z
+            .enum(WORKSPACE_UI_VIEWS)
+            .optional()
+            .describe("Panel view to show when action is 'show_view' (required) or 'set_fullscreen' (optional target panel)"),
+          fullscreen: z
+            .boolean()
+            .optional()
+            .describe("Set true to enter full-screen mode or false to exit full-screen mode (required for 'set_fullscreen'; optional with 'open_file' or 'show_view')"),
+        }),
+        execute: async ({ action, path, view, fullscreen }) => {
+          if (!opts.threadId) {
+            return { ok: false, error: "No active chat thread for workspace UI action." };
+          }
+          if (typeof opts.user?.userId !== "number") {
+            return { ok: false, error: "User authentication context is required." };
+          }
+          const result = await executeWorkspaceUiAction({
+            threadId: opts.threadId,
+            caller: { userId: opts.user.userId, isAdmin: opts.user.role === "admin" },
+            input: { action, path, view, ...(fullscreen !== undefined ? { fullscreen } : {}) },
+            source: "chat",
+          });
+          if (!result.ok) {
+            return { ok: false, error: result.error };
+          }
+          return {
+            ok: true,
+            id: result.event.id,
+            action: result.event.action,
+            ...(result.event.path ? { path: result.event.path } : {}),
+            ...(result.event.view ? { view: result.event.view } : {}),
+            ...(typeof result.event.fullscreen === "boolean" ? { fullscreen: result.event.fullscreen } : {}),
+            delivered: result.delivered,
+          };
+        },
       }),
     } : {}),
 

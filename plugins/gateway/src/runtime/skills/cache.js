@@ -1,8 +1,21 @@
-import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync } from "fs";
-import { readdir, stat, unlink } from "fs/promises";
-import { join } from "path";
+import { readFileSync, writeFileSync, mkdirSync, rmSync } from "fs";
+import { readdir, rmdir, stat, unlink } from "fs/promises";
+import { basename, join } from "path";
+import { copyVerifiedUpload, filterUploadPaths, uploadDisplayName } from "../upload-paths.js";
 
 const DEFAULT_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+
+// Bump when the rules for what writeCache may copy into files/ change. Older
+// entries that carry [UPLOAD:] markers are cache misses: their copies were
+// made without the upload filter, under prefixed names that hide a sensitive
+// basename from it.
+export const CACHE_FILES_POLICY = 2;
+const UPLOAD_MARKER = /\[UPLOAD:[^\]]+\]/;
+
+/** Per-entry dir for copied [UPLOAD:] files; replay may attach from this dir only. */
+export function cacheFilesDir(cachePath, cacheDir) {
+  return join(cacheDir, "files", basename(cachePath, ".txt"));
+}
 
 function frontmatterFlagIsTrue(value) {
   return value === true || /^(1|true|yes|on)$/i.test(String(value || "").trim());
@@ -37,21 +50,26 @@ export function getCachePath(skillName, params, cacheDir) {
 
 /**
  * Read a cache entry. Returns { rawOutput } or null on miss.
- * Handles current JSON format and legacy plain-text entries.
+ * Handles current JSON format and legacy plain-text entries; a legacy entry
+ * with upload markers is a miss (see CACHE_FILES_POLICY).
  */
 export function readCache(cachePath) {
   if (!cachePath) return null;
   try {
     const raw = readFileSync(cachePath, "utf-8");
     if (!raw.trim()) return null;
+    let rawOutput = raw;
+    let policy = 0;
     try {
       const parsed = JSON.parse(raw);
-      if (parsed?.rawOutput) return { rawOutput: parsed.rawOutput };
-      if (parsed?.text) return { rawOutput: parsed.text };
+      rawOutput = parsed?.rawOutput || parsed?.text;
+      policy = Number(parsed?.filesPolicy) || 0;
     } catch {
-      return { rawOutput: raw };
+      // Legacy plain-text entry.
     }
-    return null;
+    if (!rawOutput || typeof rawOutput !== "string") return null;
+    if (policy < CACHE_FILES_POLICY && UPLOAD_MARKER.test(rawOutput)) return null;
+    return { rawOutput };
   } catch {
     return null;
   }
@@ -59,30 +77,33 @@ export function readCache(cachePath) {
 
 /**
  * Write rawOutput (markers preserved) and copy any [UPLOAD:] files into a
- * persistent files/ subdir so cache replay survives /tmp cleanup.
+ * persistent per-entry files dir so cache replay survives /tmp cleanup.
+ * Only files that pass the upload filter are copied, read from a verified fd:
+ * replay trusts the entry's dir, so copying anything else would launder an
+ * outside path into an allowed root.
  */
-export function writeCache(cachePath, rawOutput, cacheDir) {
+export function writeCache(cachePath, rawOutput, cacheDir, { allowedRoots } = {}) {
   if (!cachePath || !cacheDir) return;
   try {
     mkdirSync(cacheDir, { recursive: true });
-    const filesDir = join(cacheDir, "files");
-    const cacheKey = cachePath.split("/").pop().replace(".txt", "");
+    const filesDir = cacheFilesDir(cachePath, cacheDir);
+    // A refresh replaces the entry, including its copied files.
+    rmSync(filesDir, { recursive: true, force: true });
 
     const persistedOutput = String(rawOutput || "").replace(/\[UPLOAD:([^\]]+)\]/g, (marker, filePath) => {
-      const src = filePath.trim();
-      if (!existsSync(src)) return marker;
-      mkdirSync(filesDir, { recursive: true });
-      const filename = src.split("/").pop();
-      const dest = join(filesDir, `${cacheKey}-${filename}`);
+      const [source] = filterUploadPaths([filePath.trim()], { allowedRoots }).allowed;
+      if (!source) return marker;
       try {
-        copyFileSync(src, dest);
+        mkdirSync(filesDir, { recursive: true, mode: 0o700 });
+        const dest = join(filesDir, uploadDisplayName(source));
+        copyVerifiedUpload(source, dest);
         return `[UPLOAD:${dest}]`;
       } catch {
         return marker;
       }
     });
 
-    writeFileSync(cachePath, JSON.stringify({ rawOutput: persistedOutput }), "utf-8");
+    writeFileSync(cachePath, JSON.stringify({ filesPolicy: CACHE_FILES_POLICY, rawOutput: persistedOutput }), "utf-8");
   } catch {
     // Cache write failures are not user-visible.
   }
@@ -95,21 +116,30 @@ export async function cleanupCache(cacheDir, { maxAgeMs = DEFAULT_MAX_AGE_MS } =
   if (!cacheDir) return 0;
   const now = Date.now();
   let removed = 0;
-  for (const dir of [cacheDir, join(cacheDir, "files")]) {
+  const filesRoot = join(cacheDir, "files");
+  const sweep = async (dir) => {
     let files;
-    try { files = await readdir(dir); } catch { continue; }
+    try { files = await readdir(dir); } catch { return; }
     for (const file of files) {
-      if (file === "files") continue;
       const filePath = join(dir, file);
+      if (filePath === filesRoot) continue;
       try {
         const info = await stat(filePath);
-        if (info.isFile() && now - info.mtimeMs > maxAgeMs) {
+        // Flat files directly in files/ are pre-policy copies: always drop them.
+        const legacyCopy = dir === filesRoot && info.isFile();
+        if (info.isFile() && (legacyCopy || now - info.mtimeMs > maxAgeMs)) {
           await unlink(filePath);
           removed += 1;
+        } else if (info.isDirectory() && dir === filesRoot) {
+          // Per-entry files dirs.
+          await sweep(filePath);
+          await rmdir(filePath).catch(() => {});
         }
       } catch { /* skip */ }
     }
-  }
+  };
+  await sweep(cacheDir);
+  await sweep(filesRoot);
   if (removed > 0) console.log(`[skills] cache cleanup: removed ${removed} stale file(s)`);
   return removed;
 }

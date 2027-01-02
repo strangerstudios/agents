@@ -16,8 +16,17 @@
       "id": "codex",
       "label": "Codex",
       "kind": "codex",
-      "models": [],
-      "args": ["-m", "{model}"],
+      "default": "gpt-6.3-astra",
+      "models": [
+        { "id": "gpt-6.3-astra", "label": "GPT-6.3 Astra", "context_window": 272000 },
+        { "id": "gpt-6.2-sol", "label": "GPT-6.2 Sol", "context_window": 500000 },
+        { "id": "gpt-6.2-astra", "label": "GPT-6.2 Astra", "context_window": 272000 },
+        { "id": "gpt-6.1-sol", "label": "GPT-6.1 Sol", "context_window": 500000 },
+        { "id": "gpt-6.1-terra", "label": "GPT-6.1 Terra", "context_window": 500000 },
+        { "id": "gpt-6-astra", "label": "GPT-6 Astra", "context_window": 272000 },
+        { "id": "gpt-6-luna", "label": "GPT-6 Luna", "context_window": 272000 }
+      ],
+      "args": ["-m", "{model}", "--no-daemon"],
       "skipPermissionsArgs": ["--dangerously-bypass-approvals-and-sandbox"]
     },
     {

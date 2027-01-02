@@ -6,13 +6,14 @@ import { createWorkerOfKind, resolveWorkerKind } from "./workers/index.js";
 import { resolveCommand } from "./workers/exec.js";
 import { loadSkill } from "./discover.js";
 import { getJobs } from "./registry.js";
-import { isSkillCacheEnabled, getCachePath, readCache, writeCache } from "./cache.js";
-import { postSkillOutput } from "./output.js";
+import { isSkillCacheEnabled, getCachePath, readCache, writeCache, cacheFilesDir } from "./cache.js";
+import { postSkillOutput, X_SKILL_FAILURE_REPLY } from "./output.js";
 import { claudeConfigDir, collectProgress, createProgressState, formatProgressLines, formatProgressNote, progressSettings, trackTranscript } from "./progress.js";
 import { createWatchdog, wantsWatchdog, watchdogSettings } from "./watchdog.js";
 import { checkClaudeAuth, detectAuthFailure, noteAuthFailure, shouldAlertThread, signedOutText } from "./claude-auth.js";
 import { applyWorkspaceEnv, provisionWorkspace, teardownWorkspace, workspaceConfig, workspaceName } from "./workspace.js";
 import { storeMemory } from "../../memory/automem.js";
+import { prepareSkillMemory } from "../../memory/skill-memory.js";
 import { buildTemporalContextBlock, getTemporalContext } from "../time-context.js";
 import { usesStandardMarkdown } from "../platform-format.js";
 
@@ -20,6 +21,47 @@ const PROGRESS_INTERVAL_MS = 60_000;
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 const THREAD_CONTEXT_LIMIT = 20;
 const THREAD_CONTEXT_CHAR_LIMIT = 16_000;
+
+export { X_SKILL_FAILURE_REPLY };
+
+const X_SELF_REPORTED_FAILURE_RE = /\b[A-Z0-9_]+_FAILED\b/;
+
+/**
+ * Detect skill runs that exited 0 while reporting failure in stdout (e.g.
+ * `VIDEOGEN_FAILED: ...` matching `output_must_match: "UPLOAD:/|VIDEOGEN_FAILED"`)
+ * or omitting a required `[UPLOAD:/...]` marker. Never post those publicly on X.
+ */
+function detectXReportedFailure(trimmed, frontmatter = {}) {
+  if (X_SELF_REPORTED_FAILURE_RE.test(trimmed)) {
+    return "skill reported failure in output";
+  }
+  const mustMatch = String(frontmatter?.output_must_match || "");
+  if (/UPLOAD:\//i.test(mustMatch) && !/\[UPLOAD:\/[^\]]+\]/.test(trimmed)) {
+    return "skill output omitted expected [UPLOAD:/...] attachment";
+  }
+  return null;
+}
+
+async function postXFailure({ client, channelId, threadTs, skillName, reason }) {
+  console.error(`[skills][x] ${skillName} failed: ${reason}`);
+  try {
+    if (typeof client.postFailure === "function") {
+      await client.postFailure({
+        channel: channelId,
+        thread_ts: threadTs,
+        publicText: X_SKILL_FAILURE_REPLY,
+        internalReason: `${skillName}: ${reason}`,
+        skillName,
+      });
+    } else {
+      await client.chat.postMessage({
+        channel: channelId,
+        thread_ts: threadTs,
+        text: X_SKILL_FAILURE_REPLY,
+      });
+    }
+  } catch { /* best effort */ }
+}
 
 // An exhausted quota (metered API cap, or a claude.ai rate-limit window) kills
 // every worker the same way, so the first one to hit it parks the rest instead
@@ -164,9 +206,43 @@ function formatThreadContext(history = []) {
  * GitHub PR review API, file, etc. Keeping this in the runner means we don't
  * need a sibling overlay file per skill.
  */
-function buildOutputContext({ platform, frontmatter }) {
+export function buildOutputContext({ platform, frontmatter }) {
   // Skills can opt out with `output_format: raw` in their frontmatter.
   if (frontmatter?.output_format === "raw") return "";
+
+  if (platform === "x") {
+    const allowUrls = frontmatter?.x_allow_urls === true
+      || String(frontmatter?.x_allow_urls || "").trim().toLowerCase() === "true";
+    const explicitMax = Number(frontmatter?.x_max_chars);
+    const maxChars = Number.isFinite(explicitMax) && explicitMax > 0
+      ? Math.round(explicitMax)
+      : (allowUrls ? 1400 : 240);
+    const lengthLine = maxChars > 280
+      ? `   - Follow the skill's structure up to ${maxChars} characters: open with a tight ~220-character hook before X's "Show more" fold and use short plain-text paragraphs.`
+      : `   - Write 1-2 tight sentences under ${maxChars} characters.`;
+    const urlLine = allowUrls
+      ? "   - Including the published article URL is permitted; NEVER include local filesystem paths, command output, or technical logs in the visible text."
+      : "   - No URLs or bare domains, and NEVER include local filesystem paths, command output, or technical logs in the visible text.";
+    return [
+      "Output destination: X (Twitter) reply (public mention or DM).",
+      "",
+      "FORMATTING RULES (adapt the output to X plain text):",
+      "",
+      "1. Plain text only:",
+      lengthLine,
+      "   - No Markdown (`**bold**`, `#` headings, code fences, bullet lists, or pipe tables).",
+      urlLine,
+      "",
+      "2. Attach generated media with `[UPLOAD:/absolute/path]`:",
+      "   - Put each `[UPLOAD:/absolute/path]` marker on its own line for the finished image(s) (PNG/JPEG/WebP/GIF; up to 4 static images per post) or video (MP4/MOV).",
+      "   - Do not repeat the file path in the prose caption; the runner strips the marker and attaches the file(s) together with your caption in a single X reply.",
+      "",
+      "3. Don't post anywhere yourself. Don't call any X API. Just emit the caption and `[UPLOAD:...]` marker(s) — the runner posts it.",
+      "",
+      "---",
+      "",
+    ].join("\n");
+  }
 
   if (platform === "slack") {
     return [
@@ -376,8 +452,13 @@ export async function start(args) {
   const { REFRESH: _r, ...workflowParams } = params;
 
   const cacheDir = join(deployment?.skills?.cache_dir || "data/skill-cache");
+  const uploadRoots = deployment?.uploads?.allowed_roots;
   const cacheEnabled = isSkillCacheEnabled(frontmatter);
   const cachePath = cacheEnabled ? getCachePath(skillName, workflowParams, cacheDir) : null;
+  // Cached replays attach the copies writeCache made for this entry, which
+  // already passed the upload filter; allow only that entry's dir on top of
+  // the deployment's roots (never all of files/, which may hold legacy copies).
+  const cacheUploadRoots = cachePath ? [cacheFilesDir(cachePath, cacheDir)] : [];
 
   if (cacheEnabled && !refresh && cachePath) {
     const cached = readCache(cachePath);
@@ -386,11 +467,13 @@ export async function start(args) {
       const notice = `_I ran \`${skillName}\` earlier today — here's the cached result. Run \`${refreshCmd}\` for a fresh run._`;
       setImmediate(async () => {
         try {
-          await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: notice });
+          if (platform !== "x") {
+            await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: notice });
+          }
           await postSkillOutput({
             client, channelId, threadTs,
             rawOutput: cached.rawOutput, frontmatter, skillName, params: workflowParams, platform,
-            allowedRoots: deployment?.uploads?.allowed_roots,
+            allowedRoots: uploadRoots, extraRoots: cacheUploadRoots,
           });
         } catch (err) {
           console.error(`[skills] cache replay failed: ${err.message}`);
@@ -404,7 +487,14 @@ export async function start(args) {
   // skill, params, worker type) without ever spawning a worker.
   if (process.env.STRANGER_AGENTS_GATEWAY_SKILLS_DRY_RUN === "1") {
     const summary = `DRY RUN: skill \`${skillName}\` would run with params ${JSON.stringify(workflowParams)} (worker: ${resolveWorkerKind({ deployment, frontmatter })}, timeout: ${frontmatter.timeout || "default"}${frontmatter.workspace ? `, workspace: ${frontmatter.workspace}` : ""})`;
-    await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: summary });
+    if (platform === "x") {
+      console.log(`[skills][x] ${summary}`);
+      if (typeof client.relayPrivate === "function") {
+        await client.relayPrivate(summary);
+      }
+    } else {
+      await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: summary });
+    }
     return { dryRun: true, skillName, params: workflowParams };
   }
 
@@ -415,10 +505,14 @@ export async function start(args) {
       resolveCommand(frontmatter.command);
     } catch (err) {
       console.error(`[skills] ${skillName}: ${err.message}`);
-      await client.chat.postMessage({
-        channel: channelId, thread_ts: threadTs,
-        text: `_\`${skillName}\` is misconfigured (${err.message}). Nothing ran._`,
-      });
+      if (platform === "x") {
+        await postXFailure({ client, channelId, threadTs, skillName, reason: `misconfigured: ${err.message}` });
+      } else {
+        await client.chat.postMessage({
+          channel: channelId, thread_ts: threadTs,
+          text: `_\`${skillName}\` is misconfigured (${err.message}). Nothing ran._`,
+        });
+      }
       return { misconfigured: true, skillName };
     }
   }
@@ -439,38 +533,60 @@ export async function start(args) {
     if (auth.ok === false) {
       console.warn(`[skills] ${skillName}: skipped, claude signed out (${auth.reason})`);
       if (shouldAlertThread(channelId, threadTs)) {
-        await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: signedOutText(skillName) });
+        if (platform === "x") {
+          await postXFailure({ client, channelId, threadTs, skillName, reason: `claude signed out (${auth.reason})` });
+        } else {
+          await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: signedOutText(skillName) });
+        }
       }
       return { authBlocked: true, skillName };
     }
   }
   if (blocked && !startOnFallback) {
     const when = new Date(blocked.until).toISOString().replace("T", " ").slice(0, 16);
-    await client.chat.postMessage({
-      channel: channelId,
-      thread_ts: threadTs,
-      text: `_Skipped \`${skillName}\`: Claude quota is exhausted, so the run would fail partway. Not retrying before ${when} UTC. Reason:_\n\`\`\`\n${blocked.reason}\n\`\`\``,
-    });
+    if (platform === "x") {
+      await postXFailure({
+        client, channelId, threadTs, skillName,
+        reason: `quota exhausted until ${when} UTC (${blocked.reason})`,
+      });
+    } else {
+      await client.chat.postMessage({
+        channel: channelId,
+        thread_ts: threadTs,
+        text: `_Skipped \`${skillName}\`: Claude quota is exhausted, so the run would fail partway. Not retrying before ${when} UTC. Reason:_\n\`\`\`\n${blocked.reason}\n\`\`\``,
+      });
+    }
     return { blocked: true, skillName, until: blocked.until };
   }
   const wsConfig = frontmatter.workspace ? workspaceConfig(deployment) : null;
   if (wsConfig && !wsConfig.provision) {
     console.error(`[skills] ${skillName}: workspace "${frontmatter.workspace}" requested but skills.workspaces.provision is not configured`);
-    await client.chat.postMessage({
-      channel: channelId, thread_ts: threadTs,
-      text: `_\`${skillName}\` needs a \`${frontmatter.workspace}\` workspace, but this deployment has no workspace provisioner configured (\`skills.workspaces.provision\`). Nothing ran._`,
-    });
+    if (platform === "x") {
+      await postXFailure({
+        client, channelId, threadTs, skillName,
+        reason: `workspace "${frontmatter.workspace}" requested without skills.workspaces.provision`,
+      });
+    } else {
+      await client.chat.postMessage({
+        channel: channelId, thread_ts: threadTs,
+        text: `_\`${skillName}\` needs a \`${frontmatter.workspace}\` workspace, but this deployment has no workspace provisioner configured (\`skills.workspaces.provision\`). Nothing ran._`,
+      });
+    }
     return { misconfigured: true, skillName };
   }
 
   if (startOnFallback) {
-    try {
-      await client.chat.postMessage({
-        channel: channelId,
-        thread_ts: threadTs,
-        text: `_\`${skillName}\`: the default worker is out of quota; running on the fallback worker (\`${fallback.worker}\`${fallback.model ? `, ${fallback.model}` : ""})._`,
-      });
-    } catch { /* best effort */ }
+    if (platform === "x") {
+      console.log(`[skills][x] ${skillName}: default worker out of quota; running on fallback worker (${fallback.worker}${fallback.model ? `, ${fallback.model}` : ""})`);
+    } else {
+      try {
+        await client.chat.postMessage({
+          channel: channelId,
+          thread_ts: threadTs,
+          text: `_\`${skillName}\`: the default worker is out of quota; running on the fallback worker (\`${fallback.worker}\`${fallback.model ? `, ${fallback.model}` : ""})._`,
+        });
+      } catch { /* best effort */ }
+    }
   }
 
   const templateParams = workspace ? { ...workflowParams, WORKSPACE: workspace } : workflowParams;
@@ -481,8 +597,11 @@ export async function start(args) {
     resolveTemplate(body, templateParams, { timeZone, deployment }),
   ].join("");
   // A watchdog skill's hard cap is its max_timeout; `timeout` applies when the watchdog is off.
-  const watchdog = watchdogSettings({ deployment, frontmatter, workerKind: startOnFallback ? fallback.worker : primaryKind });
-  if (!watchdog && wantsWatchdog(frontmatter)) {
+  // On X, disable watchdog (never post interactive nag tweets) and keep the skill's own timeout cap.
+  const watchdog = platform === "x"
+    ? null
+    : watchdogSettings({ deployment, frontmatter, workerKind: startOnFallback ? fallback.worker : primaryKind });
+  if (!watchdog && platform !== "x" && wantsWatchdog(frontmatter)) {
     console.log(`[skills] ${skillName}: watchdog requested but disabled for this deployment or worker; using timeout`);
   }
   const timeoutMs = watchdog?.maxTimeoutMs
@@ -525,6 +644,19 @@ export async function start(args) {
   // shell can override it, so scripts treat it as a guardrail hint, not an auth boundary.
   skillEnv.SKILL_USER_ID = userId || "";
   skillEnv.SKILL_USER_NAME = userName || "";
+  // AutoMem for the child: a per-run proxy scoped to this deployment (or no
+  // access), never the gateway's own key. Closed when the job ends, however it ends.
+  const skillMemory = await prepareSkillMemory({
+    deployment, workspace, skillName, cwd,
+    scanMcp: primaryKind === "local-claude" || fallback?.worker === "local-claude",
+  });
+  Object.assign(skillEnv, skillMemory.env);
+  let skillMemoryClosed = false;
+  const closeSkillMemory = () => {
+    if (skillMemoryClosed) return;
+    skillMemoryClosed = true;
+    skillMemory.close().catch((err) => console.error(`[skills] memory proxy close failed: ${err.message}`));
+  };
   const worker = startOnFallback
     ? createWorkerOfKind(fallback.worker, { deployment, skillName, frontmatter })
     : createWorkerOfKind(primaryKind, { deployment, skillName, frontmatter });
@@ -564,6 +696,7 @@ export async function start(args) {
   getJobs().set(id, job);
 
   let timedOut = false;
+  let timeoutNoticePromise = null;
   const keepWorkspace = (code) => Boolean(job.workspace && wsConfig.keepOnFailure && (timedOut || job.watchdogStop || code !== 0));
   const keptLine = () => (job.workspace && wsConfig.keepOnFailure
     ? `\nWorkspace kept for inspection: \`${job.workspace.dir}\``
@@ -582,6 +715,7 @@ export async function start(args) {
   const finishWithoutWorker = (status, code) => {
     job.status = status;
     job.finishedAt = Date.now();
+    closeSkillMemory();
     try { unlinkSync(progressFile); } catch { /* never written */ }
     for (const l of job.closeListeners) {
       try { l(code); } catch { /* ignore */ }
@@ -597,15 +731,24 @@ export async function start(args) {
       // warnings (e.g. auth-source notices) never leak into successful output.
       stderrBuffer.push(text);
     });
-    w.on("timeout", async () => {
+    w.on("timeout", () => {
       timedOut = true;
-      try {
-        await client.chat.postMessage({
-          channel: channelId,
-          thread_ts: threadTs,
-          text: `_\`${skillName}\` timed out after ${Math.round(timeoutMs / 60_000)} minutes. Try running it again with \`REFRESH=1\`._${keptLine()}`,
-        });
-      } catch { /* best effort */ }
+      timeoutNoticePromise = (async () => {
+        if (platform === "x") {
+          await postXFailure({
+            client, channelId, threadTs, skillName,
+            reason: `timed out after ${Math.round(timeoutMs / 60_000)}m${keptLine() ? ` (${keptLine().trim()})` : ""}`,
+          });
+          return;
+        }
+        try {
+          await client.chat.postMessage({
+            channel: channelId,
+            thread_ts: threadTs,
+            text: `_\`${skillName}\` timed out after ${Math.round(timeoutMs / 60_000)} minutes. Try running it again with \`REFRESH=1\`._${keptLine()}`,
+          });
+        } catch { /* best effort */ }
+      })();
     });
     w.on("close", onWorkerClose);
   };
@@ -645,13 +788,15 @@ export async function start(args) {
       buffer.length = 0;
       stderrBuffer.length = 0;
       console.log(`[skills] quota fallback id=${id} worker=${fallback.worker} model=${fallback.model || frontmatter.model || "(skill default)"}`);
-      try {
-        await client.chat.postMessage({
-          channel: channelId,
-          thread_ts: threadTs,
-          text: `_\`${skillName}\`: the default worker is out of quota; retrying on the fallback worker (\`${fallback.worker}\`${fallback.model ? `, ${fallback.model}` : ""})._`,
-        });
-      } catch { /* best effort */ }
+      if (platform !== "x") {
+        try {
+          await client.chat.postMessage({
+            channel: channelId,
+            thread_ts: threadTs,
+            text: `_\`${skillName}\`: the default worker is out of quota; retrying on the fallback worker (\`${fallback.worker}\`${fallback.model ? `, ${fallback.model}` : ""})._`,
+          });
+        } catch { /* best effort */ }
+      }
       try {
         const fallbackWorker = createWorkerOfKind(fallback.worker, { deployment, skillName, frontmatter });
         job.workerHandle = fallbackWorker;
@@ -682,12 +827,20 @@ export async function start(args) {
 
     try {
       if (timedOut) {
-        // Timeout handler already posted the user-facing message; don't double up.
+        // Timeout handler already posted (or is posting) the user-facing message; await it and don't double up.
         job.status = "timed_out";
+        if (timeoutNoticePromise) await timeoutNoticePromise;
       } else if (job.watchdogStop) {
         // Whatever the exit code, a watchdog stop is never a success: no cache, no output post.
         job.status = "stopped";
-        await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: watchdogStopText(code) });
+        if (platform === "x") {
+          await postXFailure({
+            client, channelId, threadTs, skillName,
+            reason: `stopped by watchdog after ${duration} (${job.watchdogStop.reason || "stuck"})`,
+          });
+        } else {
+          await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: watchdogStopText(code) });
+        }
       } else if (code !== 0) {
         job.status = "failed";
         const failText = [trimmed, errOutput].filter(Boolean).join("\n");
@@ -715,9 +868,19 @@ export async function start(args) {
           text = `_\`${skillName}\` exited with code ${code} after ${duration} with no output. Check logs._`;
         }
         if (keepWorkspace(code)) text += keptLine();
-        await client.chat.postMessage({
-          channel: channelId, thread_ts: threadTs, text,
-        });
+        if (platform === "x") {
+          const reasonParts = [
+            `exit code ${code} after ${duration}`,
+            authFailure ? "claude signed out" : quota ? `quota (${quota.message || "exhausted"})` : overloaded ? "API overloaded" : null,
+            tail ? `tail: ${tail}` : null,
+            keepWorkspace(code) ? keptLine().trim() : null,
+          ].filter(Boolean);
+          await postXFailure({ client, channelId, threadTs, skillName, reason: reasonParts.join(" | ") });
+        } else {
+          await client.chat.postMessage({
+            channel: channelId, thread_ts: threadTs, text,
+          });
+        }
       } else if (!outputMatchesContract(trimmed, frontmatter)) {
         // Exit 0 but the output doesn't look like this skill's deliverable
         // (e.g. a worker narrating "Still waiting..." after its Bash call
@@ -725,9 +888,24 @@ export async function start(args) {
         job.status = "failed";
         const tail = trimmed ? trimmed.slice(-400) : "(no output)";
         console.warn(`[skills] ${skillName} output failed contract /${frontmatter.output_must_match}/ — not cached`);
-        await client.chat.postMessage({
-          channel: channelId, thread_ts: threadTs,
-          text: `_\`${skillName}\` finished after ${duration} but produced no usable output — the run likely failed partway. No cache was written. Last output:_\n\`\`\`\n${tail}\n\`\`\``,
+        if (platform === "x") {
+          await postXFailure({
+            client, channelId, threadTs, skillName,
+            reason: `output failed contract /${frontmatter.output_must_match}/ after ${duration} | tail: ${tail}`,
+          });
+        } else {
+          await client.chat.postMessage({
+            channel: channelId, thread_ts: threadTs,
+            text: `_\`${skillName}\` finished after ${duration} but produced no usable output — the run likely failed partway. No cache was written. Last output:_\n\`\`\`\n${tail}\n\`\`\``,
+          });
+        }
+      } else if (platform === "x" && detectXReportedFailure(trimmed, frontmatter)) {
+        job.status = "failed";
+        const failReason = detectXReportedFailure(trimmed, frontmatter);
+        const tail = trimmed ? trimmed.slice(-400) : "(no output)";
+        await postXFailure({
+          client, channelId, threadTs, skillName,
+          reason: `${failReason} after ${duration} | tail: ${tail}`,
         });
       } else {
         job.status = "completed";
@@ -735,13 +913,16 @@ export async function start(args) {
         if (warnings.length > 0) {
           console.warn(`[skills] ${skillName} validation: ${warnings.join("; ")}`);
         }
-        if (cacheEnabled && cachePath) {
-          writeCache(cachePath, rawOutput, cacheDir);
+        const expectsParams = (Array.isArray(frontmatter.required_params) && frontmatter.required_params.length > 0)
+          || (Array.isArray(frontmatter.params) && frontmatter.params.some((p) => typeof p === "string" || p?.required === true || p?.required === "true"));
+        const hasWorkflowParams = Object.keys(workflowParams).length > 0;
+        if (cacheEnabled && cachePath && (!expectsParams || hasWorkflowParams)) {
+          writeCache(cachePath, rawOutput, cacheDir, { allowedRoots: uploadRoots });
         }
         await postSkillOutput({
           client, channelId, threadTs,
           rawOutput, frontmatter, skillName, params: workflowParams, platform,
-          allowedRoots: deployment?.uploads?.allowed_roots,
+          allowedRoots: uploadRoots,
         });
         if (deployment?.memory?.enabled !== false) {
           storeMemory({
@@ -755,6 +936,7 @@ export async function start(args) {
     } catch (err) {
       console.error(`[skills] post-close error for ${id}:`, err.message);
     } finally {
+      closeSkillMemory();
       await closeWorkspace(code);
       for (const l of job.closeListeners) {
         try { l(code); } catch { /* ignore */ }
@@ -800,7 +982,8 @@ export async function start(args) {
     }
     // A worker can fail during start() and close before we get here (e.g. an
     // unknown model); only track progress for a job that is still running.
-    if (job.status === "running" && !job.finishedAt) {
+    // On X, never post periodic "_Still working on ..._" progress tweets.
+    if (platform !== "x" && job.status === "running" && !job.finishedAt) {
       // Post the progress note immediately so the user knows the worker spawned;
       // subsequent ticks update it in place every PROGRESS_INTERVAL_MS.
       setImmediate(() => {
@@ -825,7 +1008,13 @@ export async function start(args) {
     };
     provisionAndLaunch().catch((err) => console.error(`[skills] workspace launch error for ${id}: ${err.message}`));
   } else {
-    await launchWorker();
+    try {
+      await launchWorker();
+    } catch (err) {
+      // A worker that failed to start never emits close; don't leave its proxy open.
+      closeSkillMemory();
+      throw err;
+    }
   }
 
   async function provisionAndLaunch() {
@@ -833,13 +1022,20 @@ export async function start(args) {
     const provisioned = await provisionWorkspace({ config: wsConfig, template: frontmatter.workspace, name, cwd: agentHome });
     if (!provisioned.ok) {
       console.error(`[skills] workspace provision failed job=${id} template=${frontmatter.workspace}: ${provisioned.error}${provisioned.stderr ? ` stderr=${provisioned.stderr}` : ""}`);
-      const detail = provisioned.stderr ? `\n\`\`\`\n${provisioned.stderr}\n\`\`\`` : "";
-      try {
-        await client.chat.postMessage({
-          channel: channelId, thread_ts: threadTs,
-          text: `_\`${skillName}\` couldn't start: the \`${frontmatter.workspace}\` workspace failed to provision (${provisioned.error}). Nothing ran._${detail}`,
+      if (platform === "x") {
+        await postXFailure({
+          client, channelId, threadTs, skillName,
+          reason: `workspace provision failed (${frontmatter.workspace}): ${provisioned.error}${provisioned.stderr ? ` | ${provisioned.stderr}` : ""}`,
         });
-      } catch { /* best effort */ }
+      } else {
+        const detail = provisioned.stderr ? `\n\`\`\`\n${provisioned.stderr}\n\`\`\`` : "";
+        try {
+          await client.chat.postMessage({
+            channel: channelId, thread_ts: threadTs,
+            text: `_\`${skillName}\` couldn't start: the \`${frontmatter.workspace}\` workspace failed to provision (${provisioned.error}). Nothing ran._${detail}`,
+          });
+        } catch { /* best effort */ }
+      }
       finishWithoutWorker("failed", 1);
       return;
     }
@@ -852,6 +1048,8 @@ export async function start(args) {
     }
     cwd = job.workspace.cwd;
     skillEnv = applyWorkspaceEnv(skillEnv, job.workspace);
+    // Workspace env can't swap in other AutoMem credentials either.
+    Object.assign(skillEnv, skillMemory.env);
     // Workspace env can't override who started the job.
     skillEnv.SKILL_USER_ID = userId || "";
     skillEnv.SKILL_USER_NAME = userName || "";
@@ -859,12 +1057,16 @@ export async function start(args) {
       await launchWorker();
     } catch (err) {
       console.error(`[skills] worker start failed job=${id}: ${err.message}`);
-      try {
-        await client.chat.postMessage({
-          channel: channelId, thread_ts: threadTs,
-          text: `_\`${skillName}\` couldn't start its worker (${err.message}). Nothing ran._`,
-        });
-      } catch { /* best effort */ }
+      if (platform === "x") {
+        await postXFailure({ client, channelId, threadTs, skillName, reason: `worker start failed: ${err.message}` });
+      } else {
+        try {
+          await client.chat.postMessage({
+            channel: channelId, thread_ts: threadTs,
+            text: `_\`${skillName}\` couldn't start its worker (${err.message}). Nothing ran._`,
+          });
+        } catch { /* best effort */ }
+      }
       await closeWorkspace(1, { keep: false });
       finishWithoutWorker("failed", 1);
     }

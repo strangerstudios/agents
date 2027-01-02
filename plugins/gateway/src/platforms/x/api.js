@@ -8,17 +8,33 @@ const EXPANSIONS = "author_id,referenced_tweets.id,referenced_tweets.id.author_i
 const USER_FIELDS = "id,name,username";
 const DEFAULT_MEDIA_CHUNK_BYTES = 4 * 1024 * 1024;
 
+// X API v2 media_category values: tweet_video is the standard category for
+// tweet/reply video attachments (up to 512 MB); dm_video is used for DMs.
+// (amplify_video is reserved for Amplify / publisher monetization videos.)
 export const X_IMAGE_MIME_BY_EXT = {
-  ".png": { mediaType: "image/png", mediaCategory: "tweet_image", maxBytes: 5 * 1024 * 1024 },
-  ".jpg": { mediaType: "image/jpeg", mediaCategory: "tweet_image", maxBytes: 5 * 1024 * 1024 },
-  ".jpeg": { mediaType: "image/jpeg", mediaCategory: "tweet_image", maxBytes: 5 * 1024 * 1024 },
-  ".webp": { mediaType: "image/webp", mediaCategory: "tweet_image", maxBytes: 5 * 1024 * 1024 },
-  ".gif": { mediaType: "image/gif", mediaCategory: "tweet_gif", maxBytes: 15 * 1024 * 1024 },
+  ".png": { mediaType: "image/png", mediaCategory: "tweet_image", dmCategory: "dm_image", maxBytes: 5 * 1024 * 1024, kind: "image" },
+  ".jpg": { mediaType: "image/jpeg", mediaCategory: "tweet_image", dmCategory: "dm_image", maxBytes: 5 * 1024 * 1024, kind: "image" },
+  ".jpeg": { mediaType: "image/jpeg", mediaCategory: "tweet_image", dmCategory: "dm_image", maxBytes: 5 * 1024 * 1024, kind: "image" },
+  ".webp": { mediaType: "image/webp", mediaCategory: "tweet_image", dmCategory: "dm_image", maxBytes: 5 * 1024 * 1024, kind: "image" },
+  ".gif": { mediaType: "image/gif", mediaCategory: "tweet_gif", dmCategory: "dm_gif", maxBytes: 15 * 1024 * 1024, kind: "gif" },
 };
 
-export function resolveXMediaInfo(filePath) {
+export const X_MEDIA_MIME_BY_EXT = {
+  ...X_IMAGE_MIME_BY_EXT,
+  ".mp4": { mediaType: "video/mp4", mediaCategory: "tweet_video", dmCategory: "dm_video", maxBytes: 512 * 1024 * 1024, kind: "video" },
+  ".mov": { mediaType: "video/quicktime", mediaCategory: "tweet_video", dmCategory: "dm_video", maxBytes: 512 * 1024 * 1024, kind: "video" },
+};
+
+export function resolveXMediaInfo(filePath, { dm = false } = {}) {
   const ext = extname(String(filePath || "")).toLowerCase();
-  return X_IMAGE_MIME_BY_EXT[ext] || null;
+  const entry = X_MEDIA_MIME_BY_EXT[ext];
+  if (!entry) return null;
+  return {
+    mediaType: entry.mediaType,
+    mediaCategory: dm ? entry.dmCategory : entry.mediaCategory,
+    maxBytes: entry.maxBytes,
+    kind: entry.kind,
+  };
 }
 
 export class XApiError extends Error {
@@ -88,7 +104,7 @@ export class XApiClient {
     );
   }
 
-  async request(method, path, { query = null, body = null, _retried401 = false } = {}) {
+  async request(method, path, { query = null, body = null, timeoutMs = this.timeoutMs, _retried401 = false } = {}) {
     const urlObj = new URL(`${this.apiBase}${path}`);
     if (query) {
       for (const [k, v] of Object.entries(query)) {
@@ -108,7 +124,7 @@ export class XApiClient {
     const init = {
       method,
       headers,
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: AbortSignal.timeout(timeoutMs),
     };
     if (body instanceof FormData) {
       init.body = body;
@@ -120,7 +136,7 @@ export class XApiClient {
     const res = await this.fetchImpl(url, init);
     if (res.status === 401 && this.tokenManager && !_retried401) {
       await this.tokenManager.getAccessToken({ forceRefresh: true });
-      return this.request(method, path, { query, body, _retried401: true });
+      return this.request(method, path, { query, body, timeoutMs, _retried401: true });
     }
     const raw = await res.text();
     let parsed = null;
@@ -199,32 +215,42 @@ export class XApiClient {
 
   async uploadMedia({
     filePath,
+    data = null,
     mediaType = null,
     mediaCategory = null,
+    dm = false,
     chunkSize = DEFAULT_MEDIA_CHUNK_BYTES,
-    maxStatusPolls = 5,
+    maxStatusPolls = null,
     sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   }) {
-    const info = resolveXMediaInfo(filePath);
+    const info = resolveXMediaInfo(filePath, { dm });
     if (!info && !mediaType) {
       throw new XApiError(`Unsupported X media file type: ${basename(String(filePath || ""))}`);
     }
     const resolvedType = mediaType || info.mediaType;
-    const resolvedCategory = mediaCategory || info?.mediaCategory || "tweet_image";
-    const maxBytes = info?.maxBytes || 5 * 1024 * 1024;
+    const resolvedCategory = mediaCategory || info?.mediaCategory || (dm ? "dm_image" : "tweet_image");
+    const isVideo = info?.kind === "video" || /(^|_)video$/i.test(resolvedCategory);
+    const maxBytes = info?.maxBytes || (isVideo ? 512 * 1024 * 1024 : 5 * 1024 * 1024);
+    const pollLimit = maxStatusPolls ?? (isVideo ? 60 : 5);
+    const uploadTimeoutMs = Math.max(this.timeoutMs, 60_000);
 
-    const stat = statSync(filePath);
-    if (!stat.isFile()) {
-      throw new XApiError(`X media path is not a regular file: ${filePath}`);
+    // `data`: bytes the caller already read from a verified fd (see openVerifiedUpload).
+    let size = data?.length;
+    if (data === null) {
+      const stat = statSync(filePath);
+      if (!stat.isFile()) {
+        throw new XApiError(`X media path is not a regular file: ${filePath}`);
+      }
+      size = stat.size;
     }
-    if (stat.size <= 0) {
+    if (size <= 0) {
       throw new XApiError(`X media file is empty: ${basename(filePath)}`);
     }
-    if (stat.size > maxBytes) {
+    if (size > maxBytes) {
       throw new XApiError(`X media file exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit: ${basename(filePath)}`);
     }
 
-    const bytes = readFileSync(filePath);
+    const bytes = data ?? readFileSync(filePath);
     const initRes = await this.request("POST", "/2/media/upload/initialize", {
       body: {
         media_type: resolvedType,
@@ -247,14 +273,19 @@ export class XApiClient {
         new Blob([bytes.subarray(offset, Math.min(offset + step, bytes.length))], { type: resolvedType }),
         basename(filePath),
       );
-      await this.request("POST", `/2/media/upload/${encodeURIComponent(mediaId)}/append`, { body: form });
+      await this.request("POST", `/2/media/upload/${encodeURIComponent(mediaId)}/append`, {
+        body: form,
+        timeoutMs: uploadTimeoutMs,
+      });
       segmentIndex += 1;
     }
 
-    const finalRes = await this.request("POST", `/2/media/upload/${encodeURIComponent(mediaId)}/finalize`);
+    const finalRes = await this.request("POST", `/2/media/upload/${encodeURIComponent(mediaId)}/finalize`, {
+      timeoutMs: uploadTimeoutMs,
+    });
     let processing = finalRes?.data?.processing_info || null;
-    for (let poll = 0; poll < maxStatusPolls && processing && (processing.state === "pending" || processing.state === "in_progress"); poll += 1) {
-      const waitSecs = Math.min(10, Math.max(1, Number(processing.check_after_secs) || 1));
+    for (let poll = 0; poll < pollLimit && processing && (processing.state === "pending" || processing.state === "in_progress"); poll += 1) {
+      const waitSecs = Math.min(15, Math.max(1, Number(processing.check_after_secs) || (isVideo ? 5 : 1)));
       await sleepImpl(waitSecs * 1000);
       const statusRes = await this.request("GET", "/2/media/upload", {
         query: { command: "STATUS", media_id: mediaId },
@@ -264,6 +295,12 @@ export class XApiClient {
     if (processing?.state === "failed") {
       const detail = processing?.error?.message || processing?.error?.name || "media processing failed";
       throw new XApiError(`X media processing failed (${mediaId}): ${detail}`);
+    }
+    if (processing && (processing.state === "pending" || processing.state === "in_progress")) {
+      throw new XApiError(`X media processing timed out (${mediaId}) after ${pollLimit} poll(s) (state: ${processing.state})`);
+    }
+    if (processing?.state && processing.state !== "succeeded") {
+      throw new XApiError(`X media processing ended in unexpected state (${mediaId}): ${processing.state}`);
     }
 
     return {
@@ -364,11 +401,19 @@ export class XApiClient {
     };
   }
 
-  async sendDm({ conversationId, text }) {
+  async sendDm({ conversationId, text = "", mediaId = null }) {
+    const body = {};
+    const bodyText = String(text ?? "");
+    if (bodyText.length > 0 || !mediaId) {
+      body.text = bodyText;
+    }
+    if (mediaId) {
+      body.attachments = [{ media_id: String(mediaId) }];
+    }
     const res = await this.request(
       "POST",
       `/2/dm_conversations/${encodeURIComponent(conversationId)}/messages`,
-      { body: { text: String(text) } },
+      { body },
     );
     const data = res?.data || {};
     return {

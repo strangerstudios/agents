@@ -2,6 +2,7 @@
 
 import { useState, useEffect, type ReactNode } from "react";
 import { userGet, userSet } from "@/lib/user-storage";
+import { applyBlurOlderRecent, readBlurOlderRecent, writeBlurOlderRecent } from "@/lib/display-settings";
 import "@/lib/plugins/client";
 import { ACTIVITY_LEVELS, DEFAULT_ACTIVITY_LEVEL, type ActivityLevel } from "@/lib/stream/config";
 import { setFeatures, useFeatures, type ClientFeature } from "@/lib/features-client";
@@ -830,6 +831,7 @@ function DisplayTab({ scheme, onSchemeChange, activityLevel, onActivityLevelChan
   const colorSchemes = getAllColorSchemes(branding);
   const defaultScheme = resolveDefaultScheme(branding);
   const [showDiffs, setShowDiffs] = useState(false);
+  const [blurOlderRecent, setBlurOlderRecent] = useState(() => readBlurOlderRecent());
 
   useEffect(() => {
     loadGoogleFonts();
@@ -837,10 +839,20 @@ function DisplayTab({ scheme, onSchemeChange, activityLevel, onActivityLevelChan
     if (stored === "true") setShowDiffs(true);
   }, []);
 
+  useEffect(() => {
+    applyBlurOlderRecent(blurOlderRecent);
+  }, [blurOlderRecent]);
+
   function handleDiffToggle() {
     const next = !showDiffs;
     setShowDiffs(next);
     userSet("agents-show-diffs", String(next));
+  }
+
+  function handleBlurOlderRecentToggle() {
+    const next = !blurOlderRecent;
+    setBlurOlderRecent(next);
+    writeBlurOlderRecent(next);
   }
 
   return (
@@ -850,7 +862,7 @@ function DisplayTab({ scheme, onSchemeChange, activityLevel, onActivityLevelChan
         className="rounded-xl border p-4"
         style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-elevated)" }}
       >
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-4">
           <div>
             <div className="text-sm font-medium" style={{ color: "var(--fg-text)" }}>Show diffs on artifact updates</div>
             <div className="mt-1 text-xs leading-5" style={{ color: "var(--fg-text-muted)" }}>
@@ -858,6 +870,26 @@ function DisplayTab({ scheme, onSchemeChange, activityLevel, onActivityLevelChan
             </div>
           </div>
           <Toggle enabled={showDiffs} onToggle={handleDiffToggle} />
+        </div>
+      </div>
+
+      {/* Dim older recent chats toggle */}
+      <div
+        className="rounded-xl border p-4"
+        style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-elevated)" }}
+      >
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <div className="text-sm font-medium" style={{ color: "var(--fg-text)" }}>Dim older recent chats</div>
+            <div className="mt-1 text-xs leading-5" style={{ color: "var(--fg-text-muted)" }}>
+              Fade recent chats untouched for over 2 hours with grayscale avatars; hover or focus restores full contrast.
+            </div>
+          </div>
+          <Toggle
+            ariaLabel="Dim older recent chats"
+            enabled={blurOlderRecent}
+            onToggle={handleBlurOlderRecentToggle}
+          />
         </div>
       </div>
 

@@ -188,7 +188,7 @@ export function AppsBrowser({ initialAppId = null, onSelectApp }: Props) {
               style={{
                 borderColor: "var(--fg-elevated-border)",
                 color: "var(--fg-text-dim)",
-                fontFamily: "var(--fg-mono-font, monospace)",
+                fontFamily: "var(--font-geist-mono), ui-monospace, monospace",
               }}
             >
               {displayHost(activeApp.url)}
@@ -368,7 +368,7 @@ export function AppsBrowser({ initialAppId = null, onSelectApp }: Props) {
 
                     <p
                       className="mb-4 flex-1 truncate text-xs"
-                      style={{ color: "var(--fg-text-dim)", fontFamily: "var(--fg-mono-font, monospace)" }}
+                      style={{ color: "var(--fg-text-dim)", fontFamily: "var(--font-geist-mono), ui-monospace, monospace" }}
                       title={app.url}
                     >
                       {displayHost(app.url)}

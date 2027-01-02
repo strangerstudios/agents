@@ -570,6 +570,67 @@ test("SessionView readOnly: denied 404 shows access notice without fake empty tr
   }
 });
 
+test("SessionView: 404s while our own first message is starting the session don't show the access notice", async () => {
+  sessionCache.clearSessionCache();
+  sessionCache.setSessionCacheUser("owner|admin");
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const savedFetch = globalThis.fetch;
+
+  // Chat not saved yet (guard 404), then saved but no session row yet (no_session).
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    return calls === 1
+      ? new Response(JSON.stringify({ error: "Not found" }), { status: 404 })
+      : new Response(JSON.stringify({ error: "This chat has no session", code: "no_session" }), { status: 404 });
+  }) as typeof fetch;
+
+  const props = {
+    key: "t-starting",
+    threadId: "t-starting",
+    harnessId: "claude",
+    status: "idle" as const,
+    liveTick: "1",
+    showTerminal: false,
+    cacheScopeKey: "owner|admin",
+  };
+  try {
+    await act(async () => {
+      root.render(React.createElement(SessionView, { ...props, pendingStart: { text: "hello there", starting: true } }));
+    });
+    await flushMicrotasks();
+
+    let text = container.textContent ?? "";
+    assert.ok(calls >= 2, `expected info + transcript fetches, got ${calls}`);
+    assert.equal(text.includes("You can\u2019t view this session\u2019s transcript"), false, text);
+    assert.ok(text.includes("hello there"), text);
+
+    // Without a start in flight, a 404 is a real denial.
+    await act(async () => {
+      root.render(React.createElement(SessionView, { ...props, key: "t-starting-2", threadId: "t-starting-2", pendingStart: null }));
+    });
+    await flushMicrotasks();
+    text = container.textContent ?? "";
+    assert.ok(text.includes("You can\u2019t view this session\u2019s transcript"), text);
+
+    // A 403 during a start (e.g. sign-in expired) is still shown, not hidden behind the pending message.
+    globalThis.fetch = (async () => new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 })) as typeof fetch;
+    await act(async () => {
+      root.render(React.createElement(SessionView, { ...props, key: "t-starting-3", threadId: "t-starting-3", pendingStart: { text: "hello again", starting: false } }));
+    });
+    await flushMicrotasks();
+    text = container.textContent ?? "";
+    assert.ok(text.includes("You can\u2019t view this session\u2019s transcript"), text);
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+    globalThis.fetch = savedFetch;
+    sessionCache.clearSessionCache();
+  }
+});
+
 test("SessionView readOnly: no_transcript shows plain empty notice for claude and shell without terminal prompt", async () => {
   sessionCache.clearSessionCache();
   sessionCache.setSessionCacheUser("viewer|admin");

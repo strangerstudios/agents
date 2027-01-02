@@ -1052,7 +1052,7 @@ export function DecisionsPanel({
 
   return (
     <div
-      className="flex h-full min-h-0 flex-col outline-none"
+      className="flex h-full min-h-0 flex-col focus-visible:outline-2 focus-visible:outline-[var(--fg-accent)] focus-visible:-outline-offset-2"
       onKeyDown={onPanelKeyDown}
       tabIndex={0}
     >
@@ -1060,7 +1060,7 @@ export function DecisionsPanel({
       <div className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-2" style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-page-bg)" }}>
         <div className="inline-flex rounded-lg border p-0.5" style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-elevated)" }}>
           <button
-            className="rounded-md px-2 py-1 text-[11px] font-semibold transition"
+            className="min-h-9 rounded-md px-2.5 text-[11px] font-semibold transition md:min-h-0 md:px-2 md:py-1"
             onClick={() => setTab("open")}
             style={tab === "open" ? { background: "var(--fg-panel)", color: "var(--fg-text)" } : { color: "var(--fg-text-muted)" }}
             type="button"
@@ -1068,7 +1068,7 @@ export function DecisionsPanel({
             Open ({openList.length})
           </button>
           <button
-            className="rounded-md px-2 py-1 text-[11px] font-semibold transition"
+            className="min-h-9 rounded-md px-2.5 text-[11px] font-semibold transition md:min-h-0 md:px-2 md:py-1"
             onClick={() => setTab("resolved")}
             style={tab === "resolved" ? { background: "var(--fg-panel)", color: "var(--fg-text)" } : { color: "var(--fg-text-muted)" }}
             type="button"
@@ -1080,7 +1080,7 @@ export function DecisionsPanel({
         {tab === "open" && (
           <div className="inline-flex rounded-lg border p-0.5" style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-elevated)" }}>
             <button
-              className="rounded-md px-2 py-1 text-[11px] font-semibold transition"
+              className="min-h-9 rounded-md px-2.5 text-[11px] font-semibold transition md:min-h-0 md:px-2 md:py-1"
               onClick={() => setAndSaveMode("focus")}
               style={mode === "focus" ? { background: "var(--fg-panel)", color: "var(--fg-text)" } : { color: "var(--fg-text-muted)" }}
               type="button"
@@ -1088,7 +1088,7 @@ export function DecisionsPanel({
               Focus
             </button>
             <button
-              className="rounded-md px-2 py-1 text-[11px] font-semibold transition"
+              className="min-h-9 rounded-md px-2.5 text-[11px] font-semibold transition md:min-h-0 md:px-2 md:py-1"
               onClick={() => setAndSaveMode("list")}
               style={mode === "list" ? { background: "var(--fg-panel)", color: "var(--fg-text)" } : { color: "var(--fg-text-muted)" }}
               type="button"
@@ -1181,10 +1181,10 @@ export function DecisionsPanel({
                         </span>
                       </button>
                       {!busy && !w.pendingArchive && (
-                        <span className="flex shrink-0 items-center gap-1">
+                        <span className="flex shrink-0 items-center gap-1.5 md:gap-1">
                           {w.sessionOpen && (
                             <button
-                              className="rounded border px-1.5 py-0.5 text-[11px] font-medium transition hover:border-[var(--fg-accent)] disabled:opacity-50"
+                              className="min-h-9 rounded border px-2.5 text-[11px] font-medium transition hover:border-[var(--fg-accent)] disabled:opacity-50 md:min-h-0 md:px-1.5 md:py-0.5"
                               disabled={!!wrapUpBusy}
                               onClick={() => void runWrapUp("done", [w.workerThreadId])}
                               style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-panel)", color: "var(--fg-text-secondary)" }}
@@ -1195,7 +1195,7 @@ export function DecisionsPanel({
                             </button>
                           )}
                           <button
-                            className="rounded border px-1.5 py-0.5 text-[11px] font-medium transition hover:border-[var(--fg-accent)] disabled:opacity-50"
+                            className="min-h-9 rounded border px-2.5 text-[11px] font-medium transition hover:border-[var(--fg-accent)] disabled:opacity-50 md:min-h-0 md:px-1.5 md:py-0.5"
                             disabled={!!wrapUpBusy}
                             onClick={() => void runWrapUp("archive", [w.workerThreadId])}
                             style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-panel)", color: "var(--fg-text-secondary)" }}
@@ -1213,7 +1213,7 @@ export function DecisionsPanel({
               {idleArchivable.length >= 2 && (
                 <div className="flex justify-end border-t px-3 py-1" style={{ borderColor: "var(--fg-elevated-border)" }}>
                   <button
-                    className="text-[11px] font-medium underline-offset-2 transition hover:underline disabled:opacity-50"
+                    className="min-h-9 px-2 text-[11px] font-medium underline-offset-2 transition hover:underline disabled:opacity-50 md:min-h-0 md:px-0"
                     disabled={!!wrapUpBusy}
                     onClick={() => void runWrapUp("archive", idleArchivable.map((w) => w.workerThreadId))}
                     style={{ color: "var(--fg-text-secondary)" }}
@@ -1387,7 +1387,7 @@ export function DecisionsPanel({
           <div className="rounded-xl border border-dashed px-4 py-8 text-center" style={{ borderColor: "var(--fg-elevated-border)", background: "var(--fg-tool-bg)" }}>
             <div className="text-sm font-semibold" style={{ color: "var(--fg-text)" }}>No open decisions</div>
             <p className="mt-1 text-xs leading-relaxed" style={{ color: "var(--fg-text-muted)" }}>
-              Decisions proposed via <code className="rounded px-1 py-0.5 font-mono text-[11px]" style={{ background: "var(--fg-elevated)" }}>POST /api/orchestrator/decisions</code> or <code className="rounded px-1 py-0.5 font-mono text-[11px]" style={{ background: "var(--fg-elevated)" }}>```decision</code> blocks show up here as 1-3-1 cards.
+              When workers or your orchestrator need a call, 1-3-1 decision cards will appear here.
             </p>
           </div>
         ) : mode === "focus" && currentCard ? (

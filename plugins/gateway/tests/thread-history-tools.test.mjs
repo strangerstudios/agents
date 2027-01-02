@@ -52,16 +52,19 @@ function seedThreadMessages(dbPath, messages) {
         user_id, user_name, role, content, timestamp
       ) VALUES ('slack', 'test', 'C_TEST_001', 'test-channel', ?, ?, ?, ?, ?, ?)
     `);
-    for (const message of messages) {
-      insert.run(
-        message.threadId,
-        message.userId,
-        message.userName,
-        message.role,
-        message.content,
-        message.timestamp,
-      );
-    }
+    const insertMany = db.transaction((rows) => {
+      for (const message of rows) {
+        insert.run(
+          message.threadId,
+          message.userId,
+          message.userName,
+          message.role,
+          message.content,
+          message.timestamp,
+        );
+      }
+    });
+    insertMany(messages);
   } finally {
     db.close();
   }

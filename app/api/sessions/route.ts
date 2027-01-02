@@ -3,7 +3,8 @@ import { getThread, updateThread } from "@/lib/db";
 import { continuedThreadId } from "@/lib/orchestrator/rollover";
 import { sessionTitleChange } from "@/lib/session-titles";
 import { runSmartTitlesPass } from "@/lib/smart-titles-pass";
-import { callerPicksRun, requireSessionsUser, sessionErrorResponse, workspaceAccessError } from "@/lib/sessions/guard";
+import { callerPicksRun, requireSessionsUser, sessionErrorResponse, startKeyShellRefusal, workspaceAccessError } from "@/lib/sessions/guard";
+import { sessionsStartRefusedField } from "@/lib/api-scopes";
 import { readSessionsConfig, sessionSkipPermissions } from "@/lib/sessions/workspace-config";
 import { setInboxMark } from "@/lib/inbox";
 import { startSession } from "@/lib/sessions/service";
@@ -14,11 +15,12 @@ import { isWorkerOf, linkWorker, unlinkWorker, workerLinkRefusal } from "@/lib/o
 import { orchestratorEnabled } from "@/lib/orchestrator/enabled";
 import { orchestratorRole, parentOrchestratorOf, topOrchestratorOf } from "@/lib/orchestrator/links";
 import { attachWorkerToTask, taskAttachRefusal } from "@/lib/orchestrator/tasks";
+import { parseExpectedMinutes, setWorkerExpectedMinutes } from "@/lib/orchestrator/heartbeat";
 import { managedWorkerPinRefusal } from "@/lib/orchestrator/pinning";
 
-/** Start a harness session for a chat the caller owns, in a workspace they may run sessions in. */
+/** Start a harness session for a chat the caller owns, in a workspace they may run sessions in. A `sessions:start` key may call this. */
 export async function POST(request: Request) {
-  const guard = await requireSessionsUser(request);
+  const guard = await requireSessionsUser(request, { scope: "sessions:start" });
   if (guard instanceof Response) return guard;
   let body: Record<string, unknown>;
   try { body = await request.json(); } catch { return Response.json({ error: "Invalid JSON" }, { status: 400 }); }
@@ -29,6 +31,13 @@ export async function POST(request: Request) {
   if (!isValidThreadId(threadId)) return Response.json({ error: "Invalid thread id" }, { status: 400 });
   const thread = getThread(threadId);
   if (!thread || thread.user_id !== guard.userId) return Response.json({ error: "Not found" }, { status: 404 });
+  if (guard.startKey) {
+    const refused = sessionsStartRefusedField(body);
+    if (refused) return Response.json({ error: `A sessions:start key can't send ${refused}`, code: "field_not_allowed" }, { status: 400 });
+    // The chat's own workspace only: a start key can't move a chat or start one that has none.
+    if (!thread.workspace_id) return Response.json({ error: "Create the chat in a workspace first", code: "workspace_required" }, { status: 400 });
+    if (str("workspaceId") && str("workspaceId") !== thread.workspace_id) return Response.json({ error: "That chat belongs to another workspace", code: "workspace_mismatch" }, { status: 400 });
+  }
   const workspaceId = str("workspaceId") ?? thread.workspace_id ?? null;
   const workspace = workspaceId ? getWorkspace(workspaceId) : null;
   if (!guard.isAdmin) {
@@ -58,10 +67,15 @@ export async function POST(request: Request) {
     const refused = taskAttachRefusal(taskId, taskTrees, threadId, guard.userId);
     if (refused) return Response.json({ error: refused.message, code: refused.code }, { status: refused.status });
   }
+  // How long the orchestrator expects this run to take; its heartbeat flags the worker past it.
+  const expectedMinutes = orchestratorThreadId && body.expectedMinutes !== undefined ? parseExpectedMinutes(body.expectedMinutes) : null;
+  if (expectedMinutes === undefined) return Response.json({ error: "expectedMinutes must be a number of minutes (1 to 10080) or null", code: "invalid_expected_minutes" }, { status: 400 });
   // Members don't pick a harness, model or effort: the workspace's defaults apply. A managed worker
   // under the member's own real orchestrator keeps its pinned run (see callerPicksRun).
   const pickOk = callerPicksRun(threadId, orchestratorThreadId, guard);
   const runHarness = pickOk || !workspace ? harness : readSessionsConfig(workspace).default;
+  const shellRefused = startKeyShellRefusal(guard, harness, runHarness);
+  if (shellRefused) return shellRefused;
   let newLink = false;
   if (orchestratorThreadId && !isWorkerOf(orchestratorThreadId, threadId)) {
     // A worker that can't be linked would start unmanaged (as an orchestrator, in an orchestrator workspace): refuse it.
@@ -72,13 +86,18 @@ export async function POST(request: Request) {
   ensureSessionWatcher();
   try {
     const ids = parseAttachmentIds(body.attachmentIds);
+    const parentAgentId = orchestratorThreadId ? (getThread(orchestratorThreadId)?.agent_id ?? null) : null;
+    const resolvedAgentSlug = str("agentId") ?? thread.agent_id ?? workspace?.agent_id ?? parentAgentId ?? null;
+    if (!thread.agent_id && resolvedAgentSlug) {
+      updateThread(threadId, { agentId: resolvedAgentSlug });
+    }
     const session = await startSession({
       threadId,
       harness: runHarness,
       model: pickOk ? str("model") : null,
       effort: pickOk ? str("effort") : null,
       workspace,
-      agentSlug: str("agentId") ?? thread.agent_id ?? null,
+      agentSlug: resolvedAgentSlug,
       prompt,
       attachmentIds: ids,
       skipPermissions: sessionSkipPermissions(body.skipPermissions, guard.isAdmin),
@@ -89,13 +108,14 @@ export async function POST(request: Request) {
     let taskAttach: { ok: true } | { ok: false; code: string; error: string } | null = null;
     if (taskId) {
       try {
-        const attached = attachWorkerToTask(taskId, taskTrees, threadId, guard.userId);
+        const attached = attachWorkerToTask(taskId, taskTrees, threadId, guard.userId, { model: pickOk ? str("model") : null, effort: pickOk ? str("effort") : null });
         taskAttach = attached.ok ? { ok: true } : { ok: false, code: attached.code, error: attached.message };
       } catch (err) {
         taskAttach = { ok: false, code: "task_attach_failed", error: err instanceof Error ? err.message : String(err) };
       }
       if (!taskAttach.ok) console.error(`[sessions] ${threadId} started but task ${taskId} was not attached: ${taskAttach.code}`);
     }
+    if (orchestratorThreadId && body.expectedMinutes !== undefined) setWorkerExpectedMinutes(orchestratorThreadId, threadId, expectedMinutes);
     // Only a top orchestrator auto-pins; its managed workers never do.
     if (orchestratorRole(threadId, workspace)?.kind === "orchestrator") {
       try { setInboxMark(guard.userId, threadId, "pin"); } catch { /* best effort */ }

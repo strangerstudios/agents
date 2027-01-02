@@ -82,6 +82,8 @@ export type PluginWorkspaceView = {
   feature?: string;
   /** Hide from non-admin users. */
   adminOnly?: boolean;
+  /** Toolbar placement in the workspace panel; plugin views default to `"overflow"`. */
+  tier?: "primary" | "overflow";
 };
 
 /**

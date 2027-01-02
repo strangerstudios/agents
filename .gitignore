@@ -47,6 +47,7 @@ config/compaction.json
 config/models.json
 config/plugins.json
 config/sessions.json
+config/voice-presets.json
 config/wordpress.json
 
 # operator-local scripts (*.local.sh — site-specific, never committed)

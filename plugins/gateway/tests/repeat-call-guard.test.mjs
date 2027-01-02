@@ -55,7 +55,7 @@ test("config resolution defaults to 3 and accepts a deployment value or 0 for of
   assert.equal(resolveRepeatCallLimit({ loop: { repeat_call_limit: 2 } }), 2);
   assert.equal(resolveRepeatCallLimit({ loop: { repeat_call_limit: 0 } }), 0);
   assert.equal(resolveRepeatCallLimit({ loop: { repeat_call_limit: -1 } }), 3);
-  assert.deepEqual(resolveRepeatCallExempt({}), ["run_command", "run_skill"]);
+  assert.deepEqual(resolveRepeatCallExempt({}), ["run_command"]);
   assert.deepEqual(resolveRepeatCallExempt({ loop: { repeat_call_exempt: [] } }), []);
 });
 

@@ -119,6 +119,10 @@ export type ManagedWorker = {
   subWorkers: number;
   updatedAt: string;
   linkedAt: string;
+  /** How long the orchestrator expected this run to take (minutes), or null. */
+  expectedMinutes: number | null;
+  /** When the session's status last changed (e.g. started working), or null. */
+  statusSince: string | null;
 };
 
 type DecisionRow = {
@@ -1065,15 +1069,18 @@ type WorkerRow = {
   s_closed: string | null;
   s_pane: string | null;
   s_status: string | null;
+  s_status_since: string | null;
+  s_created: string | null;
+  expected_minutes: number | null;
   pending_decisions: number;
 };
 
 export function listManagedWorkers(orchestratorThreadId: string, userId: number): ManagedWorker[] {
   const rows = getDb().prepare(`
-    SELECT ow.orchestrator_thread_id, ow.worker_thread_id, ow.role_label, ow.pending_archive_after_done, ow.created_at AS linked_at,
+    SELECT ow.orchestrator_thread_id, ow.worker_thread_id, ow.role_label, ow.pending_archive_after_done, ow.created_at AS linked_at, ow.expected_minutes,
            t.title, t.last_preview, t.last_reply_at, t.updated_at,
            m.archived_at,
-           s.harness AS s_harness, s.model AS s_model, s.effort AS s_effort, s.closed_at AS s_closed, s.pane_id AS s_pane, s.last_status AS s_status,
+           s.harness AS s_harness, s.model AS s_model, s.effort AS s_effort, s.closed_at AS s_closed, s.pane_id AS s_pane, s.last_status AS s_status, s.status_since AS s_status_since, s.created_at AS s_created,
            tk.id AS task_id, tk.attempt AS task_attempt, tk.spent_usd AS task_spent_usd,
            (SELECT COUNT(*) FROM orchestrator_decisions d
              WHERE d.thread_id = ow.orchestrator_thread_id
@@ -1124,8 +1131,21 @@ export function listManagedWorkers(orchestratorThreadId: string, userId: number)
       subWorkers: subs.get(r.worker_thread_id) ?? 0,
       updatedAt: r.last_reply_at ?? r.updated_at,
       linkedAt: r.linked_at,
+      expectedMinutes: r.expected_minutes ?? null,
+      statusSince: r.s_status_since ?? r.s_created ?? null,
     };
   });
+}
+
+/** Cards still waiting on the user, per ledger task on this thread (answered-in-chat cards wait on the orchestrator, so they don't count). */
+export function openCardsByTask(threadId: string, userId: number): Map<string, number> {
+  const rows = getDb().prepare(`
+    SELECT task_id, COUNT(*) AS cnt FROM orchestrator_decisions
+     WHERE thread_id = ? AND user_id = ? AND task_id IS NOT NULL AND status IN ('pending', 'resolving')
+       AND NOT (status = 'pending' AND ${awaitingSql("chat_answered_at")})
+     GROUP BY task_id
+  `).all(threadId, userId) as Array<{ task_id: string; cnt: number }>;
+  return new Map(rows.map((r) => [r.task_id, r.cnt]));
 }
 
 // ─── Inbox Aggregations ───

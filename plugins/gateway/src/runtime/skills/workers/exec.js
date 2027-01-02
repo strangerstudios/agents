@@ -4,6 +4,7 @@ import { existsSync } from "fs";
 import { homedir } from "os";
 import { isAbsolute, join, resolve } from "path";
 import { PROVIDER_SECRET_ENV } from "./secret-env.js";
+import { AUTOMEM_ENV } from "../../../memory/skill-memory.js";
 
 const KILL_GRACE_MS = 5000;
 
@@ -33,7 +34,7 @@ function buildExecEnv(extraEnv = {}) {
   ].filter((p) => existsSync(p));
   const basePath = process.env.PATH || "/usr/bin:/bin";
   const env = { ...process.env, PATH: [...candidates, basePath].join(":") };
-  for (const name of PROVIDER_SECRET_ENV) delete env[name];
+  for (const name of [...PROVIDER_SECRET_ENV, ...AUTOMEM_ENV]) delete env[name];
   delete env.CLAUDECODE;
   delete env.BASH_ENV;
   delete env.ENV;
