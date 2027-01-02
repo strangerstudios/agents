@@ -29,6 +29,7 @@ import {
   clearStickyModelTier,
   updateConversationSessionMetadata,
   STICKY_TIER_TTL_MS,
+  storeSilentTurnUsage,
 } from "../history/store.js";
 import { buildToolTrace, mergeToolTraces, resolveToolTraceConfig } from "../history/tool-trace.js";
 import { toolResultFailed } from "../history/tool-result-status.js";
@@ -2316,6 +2317,20 @@ export async function handleTurn({ deployment, context, text, userText = text, i
         await archiveTurn({ deployment, text, responseText, context });
       }
     }
+  }
+
+  // No assistant message will carry this turn's usage: the callers drop a skipped reply.
+  if (gate?.action === "skip") {
+    storeSilentTurnUsage({
+      dbPath: deployment.history?.db_path,
+      platform: context?.platform,
+      workspace: context?.workspace,
+      channelId: context?.channelId,
+      threadId: context?.threadId,
+      reason: gate.reason || "relevance",
+      model: resolvedModel.modelId,
+      usage,
+    });
   }
 
   return {

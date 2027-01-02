@@ -133,6 +133,20 @@ function initDb(dbPath) {
       value TEXT NOT NULL,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
+
+    CREATE TABLE IF NOT EXISTS silent_turn_usage (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      platform TEXT,
+      workspace TEXT,
+      channel_id TEXT,
+      thread_id TEXT,
+      reason TEXT,
+      model TEXT,
+      usage TEXT NOT NULL,
+      timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_silent_turn_usage_recent
+      ON silent_turn_usage(timestamp);
   `);
 
   // Databases made before the quiet and last_ts columns existed get them here.
@@ -350,6 +364,25 @@ export function sqliteTimestamp(value) {
   const ms = value instanceof Date ? value.getTime() : typeof value === "number" ? value : Date.parse(String(value));
   // ±8.64e15 ms is the Date range; beyond it toISOString throws.
   return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString().replace("T", " ").slice(0, 19) : null;
+}
+
+/**
+ * Keep the usage of a turn that ran the model and then posted nothing. Such a turn stores no assistant
+ * message, so its cost would be lost. Numbers only: no message text and no user. It has a table of its
+ * own so conversation history never shows a reply nobody saw. Never throws: accounting must not fail a turn.
+ */
+export function storeSilentTurnUsage({ dbPath, platform, workspace, channelId, threadId, reason, model, usage }) {
+  if (!dbPath || !usage) return false;
+  try {
+    getDb(dbPath).prepare(`
+      INSERT INTO silent_turn_usage (platform, workspace, channel_id, thread_id, reason, model, usage)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(platform || null, workspace || null, channelId || null, threadId || null, reason || null, model || null, JSON.stringify(usage));
+    return true;
+  } catch (error) {
+    console.error(`[history] could not store the usage of a silent turn: ${String(error?.message || "").slice(0, 200)}`);
+    return false;
+  }
 }
 
 // `refresh`: a re-read of a message already stored (a chat server's thread fetch) updates its text, author
