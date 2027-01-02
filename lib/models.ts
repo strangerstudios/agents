@@ -2,7 +2,7 @@ import type { JSONValue } from "@ai-sdk/provider";
 import { decisionsReachable, isDecisionsModel } from "./decisions";
 export type ModelProvider = "anthropic" | "anthropic-compatible" | "openai" | "google" | "openai-compatible" | "autohub" | "auto";
 export type AutoTier = "base" | "mid" | "top";
-export const AUTO_CLASSIFIER_MODEL_ID = "google/gemini-3.1-flash-lite-preview";
+export const AUTO_CLASSIFIER_MODEL_ID = "google/gemini-3.5-flash-lite";
 
 export type ReasoningLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max";
 
@@ -113,12 +113,13 @@ export const defaultModels: ChatModel[] = [
   },
   {
     id: AUTO_CLASSIFIER_MODEL_ID,
-    name: "Gemini 3.1 Flash-Lite ↗",
+    name: "Gemini 3.5 Flash-Lite ↗",
     provider: "openai-compatible",
-    supportsTools: false,
-    note: "Via OpenRouter — auto-router classifier only",
+    supportsTools: true,
+    supportsStructuredOutputs: true,
+    note: "Via OpenRouter — fast base tier and classifier",
     hiddenInPicker: true,
-    contextWindow: 128_000,
+    contextWindow: 1_048_576,
   },
   {
     id: "google/gemini-3.1-pro-preview",

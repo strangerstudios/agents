@@ -1324,7 +1324,18 @@ export async function sessionTranscript(threadId: string, query: { limit?: numbe
   if (!s.closed_at && s.pane_id) {
     await rememberSessionFile(s);
     try {
-      return await herdr.paneTranscript(s.pane_id, query, s.herdr_server);
+      const live = await herdr.paneTranscript(s.pane_id, query, s.herdr_server);
+      if (!(live as { pending?: boolean }).pending) return live;
+      // Live pane has no agent_session yet (e.g. hooks missing or not fired); serve the saved file if we have one.
+      s = getSession(threadId)!;
+      if (s?.transcript_source && s.transcript_path) {
+        try {
+          return await viaHerdr(() => herdr.readSessionFile({ source: s!.transcript_source, path: s!.transcript_path }, query, s!.herdr_server));
+        } catch {
+          return live;
+        }
+      }
+      return live;
     } catch (err) {
       const code = (err as { code?: string }).code;
       if (code !== "pane_not_found" && code !== "no_transcript") throw new SessionError((err as Error).message || "herdr failed", (err as { status?: number }).status || 502, code || "herdr_failed");

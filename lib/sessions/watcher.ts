@@ -49,6 +49,7 @@ export function sessionPollDue(now: number, last: number): boolean {
 const g = globalThis as typeof globalThis & {
   __agentsSessionLive?: Map<string, PaneLive>;
   __agentsSessionWatcher?: ReturnType<typeof setInterval> | null;
+  __agentsHerdrIntegrationChecked?: boolean;
 };
 const live = (g.__agentsSessionLive ??= new Map<string, PaneLive>());
 // Consecutive polls a session's pane was missing; one miss can be herdr still restoring.
@@ -318,4 +319,13 @@ export function ensureSessionWatcher(): void {
   if (g.__agentsSessionWatcher) return;
   g.__agentsSessionWatcher = setInterval(() => { void poll(); }, WATCHED_MS);
   g.__agentsSessionWatcher.unref?.();
+  if (!g.__agentsHerdrIntegrationChecked && process.env.NODE_ENV !== "test") {
+    g.__agentsHerdrIntegrationChecked = true;
+    void herdr.checkHerdrIntegrations().then((issues) => {
+      if (!issues.length) return;
+      const summary = issues.map((i) => `${i.integration} (${i.status})`).join(", ");
+      const cmds = issues.map((i) => `herdr integration install ${i.integration}`).join(" && ");
+      console.warn(`[herdr] integration hooks missing or outdated: ${summary}. Run: ${cmds}`);
+    }).catch(() => {});
+  }
 }
