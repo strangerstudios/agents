@@ -218,15 +218,40 @@ function extractText(children: ReactNode): string {
   return "";
 }
 
-function hasImgDescendant(node: unknown): boolean {
+function isBlockMediaImageSrc(
+  src: unknown,
+  wsFileLinks: WorkspaceFileLinksContextValue | null,
+  inlineHtmlOn: boolean,
+): boolean {
+  const rawSrc = typeof src === "string" ? src.trim() : "";
+  if (!rawSrc) return false;
+  if (wsFileLinks) {
+    if (inlineHtmlOn && resolveWorkspaceHtmlSnippetRef(rawSrc, wsFileLinks)) return true;
+    if (resolveWorkspaceImageRef(rawSrc, wsFileLinks)) return true;
+  }
+  return /^https?:\/\//i.test(rawSrc);
+}
+
+function hasBlockMediaDescendant(
+  node: unknown,
+  wsFileLinks: WorkspaceFileLinksContextValue | null,
+  inlineHtmlOn: boolean,
+): boolean {
   if (!node || typeof node !== "object") return false;
   const children = (node as { children?: unknown[] }).children;
   if (!Array.isArray(children)) return false;
   for (const child of children) {
     if (child && typeof child === "object") {
-      const el = child as { type?: string; tagName?: string };
-      if (el.type === "element" && el.tagName === "img") return true;
-      if (hasImgDescendant(child)) return true;
+      const el = child as { type?: string; tagName?: string; properties?: Record<string, unknown> };
+      if (el.type === "element") {
+        // Images inside links render inline <img> or fallback <span>, never block figures.
+        if (el.tagName === "a") continue;
+        if (el.tagName === "img") {
+          if (isBlockMediaImageSrc(el.properties?.src, wsFileLinks, inlineHtmlOn)) return true;
+          continue;
+        }
+      }
+      if (hasBlockMediaDescendant(child, wsFileLinks, inlineHtmlOn)) return true;
     }
   }
   return false;
@@ -243,9 +268,11 @@ function getFenceMeta(node: unknown): string | undefined {
 function MarkdownImage({
   src,
   alt,
+  inlineHtmlOn,
 }: {
   src?: string | Blob;
   alt?: string;
+  inlineHtmlOn: boolean;
 }) {
   const wsFileLinks = useContext(WorkspaceFileLinksContext);
   const insideLink = useContext(InsideLinkContext);
@@ -290,6 +317,13 @@ function MarkdownImage({
   if (wsFileLinks && rawSrc) {
     const htmlRef = resolveWorkspaceHtmlSnippetRef(rawSrc, wsFileLinks);
     if (htmlRef) {
+      if (!inlineHtmlOn) {
+        return (
+          <WorkspaceFileInlineLink file={htmlRef} onOpenFile={wsFileLinks.onOpenFile}>
+            {alt?.trim() || htmlRef.filename}
+          </WorkspaceFileInlineLink>
+        );
+      }
       return (
         <InlineHtmlSnippetFile
           caption={alt}
@@ -334,9 +368,10 @@ function MarkdownCode({
   className,
   children,
   orchestratorOn,
+  inlineHtmlOn,
   node,
   ...rest
-}: ComponentProps<"code"> & ExtraProps & { orchestratorOn: boolean }) {
+}: ComponentProps<"code"> & ExtraProps & { orchestratorOn: boolean; inlineHtmlOn: boolean }) {
   const insidePre = useContext(InsidePreContext);
   const insideLink = useContext(InsideLinkContext);
   const wsFileLinks = useContext(WorkspaceFileLinksContext);
@@ -397,7 +432,7 @@ function MarkdownCode({
 
   const language = className?.replace("language-", "") || "";
   const codeText = extractText(children).replace(/\n$/, "");
-  if (isInlineHtmlFenceLanguage(language) && isWithinInlineHtmlSizeCap(codeText)) {
+  if (inlineHtmlOn && isInlineHtmlFenceLanguage(language) && isWithinInlineHtmlSizeCap(codeText)) {
     const meta = parseInlineHtmlMeta(getFenceMeta(node));
     return (
       <InlineHtmlSnippet
@@ -449,19 +484,24 @@ function MarkdownContentImpl({ content }: MarkdownContentProps) {
   const wsFileLinks = useContext(WorkspaceFileLinksContext);
   // Decision fences render as chips everywhere under the orchestrator flag, and in decision-card chats under the session flag.
   const orchestratorOn = features.isEnabled("orchestrator") || (cardsChat && features.isEnabled(SESSION_DECISIONS_FEATURE));
+  const inlineHtmlOn = features.isEnabled("chat.inline_html");
   const cleanContent = stripSpokenCommentMarkers(content);
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
-      urlTransform={(url, key) => workspaceMarkdownUrlTransform(url, key, wsFileLinks, defaultUrlTransform)}
+      urlTransform={(url, key) =>
+        workspaceMarkdownUrlTransform(url, key, wsFileLinks, defaultUrlTransform, {
+          allowHtmlEmbeds: inlineHtmlOn,
+        })
+      }
       components={{
         p: ({ node, children }: ComponentProps<"p"> & ExtraProps) =>
-          hasImgDescendant(node) ? (
+          hasBlockMediaDescendant(node, wsFileLinks, inlineHtmlOn) ? (
             <div className="mb-3 last:mb-0 leading-7 [overflow-wrap:anywhere]"><LinkifiedInline>{children}</LinkifiedInline></div>
           ) : (
             <p className="mb-3 last:mb-0 leading-7 [overflow-wrap:anywhere]"><LinkifiedInline>{children}</LinkifiedInline></p>
           ),
-        img: ({ src, alt }) => <MarkdownImage alt={alt} src={src} />,
+        img: ({ src, alt }) => <MarkdownImage alt={alt} inlineHtmlOn={inlineHtmlOn} src={src} />,
         h1: ({ children }) => (
           <h1 className="mb-3 mt-5 text-xl font-semibold" style={{ color: "var(--fg-text)" }}><LinkifiedInline>{children}</LinkifiedInline></h1>
         ),
@@ -493,7 +533,7 @@ function MarkdownContentImpl({ content }: MarkdownContentProps) {
             <LinkifiedInline>{children}</LinkifiedInline>
           </blockquote>
         ),
-        code: (props: ComponentProps<"code">) => <MarkdownCode {...props} orchestratorOn={orchestratorOn} />,
+        code: (props: ComponentProps<"code">) => <MarkdownCode {...props} inlineHtmlOn={inlineHtmlOn} orchestratorOn={orchestratorOn} />,
         pre: ({ children }) => <InsidePreContext.Provider value={true}>{children}</InsidePreContext.Provider>,
         table: ({ children }) => (
           <div className="mb-3 overflow-x-auto rounded-xl border" style={{ borderColor: "var(--fg-elevated-border)" }}>

@@ -408,24 +408,34 @@ export function resolveWorkspaceHtmlSnippetRef(
   };
 }
 
+export type WorkspaceMarkdownUrlTransformOptions = {
+  /** Allow workspace `.html`/`.htm` embeds on `img[src]` (fails closed by default). */
+  allowHtmlEmbeds?: boolean;
+};
+
 /**
  * Safe `urlTransform` for `ReactMarkdown`: lets resolved workspace hrefs (including
- * `file://` inside `rootPath` and `main.ts:42`) and workspace-scoped image / `.html`
- * `src` values through when a workspace context is active, strips non-workspace `file:`
- * URLs, and delegates everything else to `defaultTransform`.
+ * `file://` inside `rootPath` and `main.ts:42`) and workspace-scoped image (and
+ * optionally `.html`/`.htm` when `allowHtmlEmbeds` is true) `src` values through
+ * when a workspace context is active, strips non-workspace `file:` URLs, and
+ * delegates everything else to `defaultTransform`.
  */
 export function workspaceMarkdownUrlTransform(
   url: string,
   key: string,
   ctx: WorkspaceFileLinkContext | null | undefined,
   defaultTransform: (value: string) => string,
+  options?: WorkspaceMarkdownUrlTransformOptions,
 ): string {
   const trimmed = url.trim();
   if (ctx && key === "href" && resolveWorkspaceFileHref(trimmed, ctx)) {
     return trimmed;
   }
   if (ctx && key === "src") {
-    if (resolveWorkspaceImageRef(trimmed, ctx) || resolveWorkspaceHtmlSnippetRef(trimmed, ctx)) {
+    if (resolveWorkspaceImageRef(trimmed, ctx)) {
+      return trimmed;
+    }
+    if (options?.allowHtmlEmbeds && resolveWorkspaceHtmlSnippetRef(trimmed, ctx)) {
       return trimmed;
     }
   }

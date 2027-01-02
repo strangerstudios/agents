@@ -62,8 +62,7 @@ export function InlineHtmlSnippet({
   const [copied, setCopied] = useState(false);
 
   const sanitized = useMemo(() => sanitizeInlineHtmlSnippet(html), [html]);
-  const label = title?.trim() || workspaceFile?.filename || "HTML · no JS";
-  const showBadge = Boolean(title?.trim() || workspaceFile?.filename);
+  const label = title?.trim() || workspaceFile?.filename || "HTML";
   const srcDoc = useMemo(
     () => buildSandboxedInlineHtmlDoc(sanitized, { dark, title: label }),
     [sanitized, dark, label],
@@ -102,18 +101,6 @@ export function InlineHtmlSnippet({
           >
             {label}
           </span>
-          {showBadge && (
-            <span
-              className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider"
-              style={{
-                background: "var(--fg-panel)",
-                color: "var(--fg-text-dim)",
-                border: "1px solid var(--fg-elevated-border)",
-              }}
-            >
-              HTML · no JS
-            </span>
-          )}
         </div>
 
         <div className="flex items-center gap-1">

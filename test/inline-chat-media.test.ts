@@ -1,13 +1,38 @@
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { JSDOM } from "jsdom";
 import { defaultUrlTransform } from "react-markdown";
 import type * as FileLinksModule from "../lib/workspace-file-links";
 import type * as InlineHtmlModule from "../lib/inline-html-snippet";
 import type * as VoiceModule from "../lib/voice";
+import type * as FeaturesModule from "../lib/features";
+import type * as FeatureResolveModule from "../lib/feature-resolve";
+import type * as FeaturesClientModule from "../lib/features-client";
+import type * as MarkdownContentModule from "../components/markdown-content";
 
-register("../scripts/test-ts-loader.mjs", import.meta.url);
+const testDataDir = mkdtempSync(join(tmpdir(), "inline-chat-media-"));
+process.env.DATA_DIR = testDataDir;
+register("./fixtures/tsx-loader.mjs", import.meta.url);
+
+const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+  url: "http://127.0.0.1:3018/",
+});
+const win = dom.window;
+Object.defineProperty(globalThis, "window", { value: win, configurable: true });
+Object.defineProperty(globalThis, "document", { value: win.document, configurable: true });
+Object.defineProperty(globalThis, "HTMLElement", { value: win.HTMLElement, configurable: true });
+Object.defineProperty(globalThis, "SVGElement", { value: win.SVGElement, configurable: true });
+Object.defineProperty(globalThis, "MutationObserver", { value: win.MutationObserver, configurable: true });
+Object.defineProperty(globalThis, "navigator", { value: win.navigator, configurable: true });
+(globalThis as unknown as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+const React = await import("react");
+const { act } = React;
+const { createRoot } = await import("react-dom/client");
 
 const {
   WORKSPACE_INLINE_IMAGE_EXTENSIONS,
@@ -33,6 +58,18 @@ const {
 }: typeof InlineHtmlModule = await import("../lib/inline-html-snippet" + ".ts");
 
 const { stripMarkdownForSpeech }: typeof VoiceModule = await import("../lib/voice" + ".ts");
+const { CORE_FEATURES, getFeatureStates, isFeatureEnabled, setFeatureOverride }: typeof FeaturesModule =
+  await import("../lib/features" + ".ts");
+const { parseFeatureEnv, resolveFeatureStates }: typeof FeatureResolveModule =
+  await import("../lib/feature-resolve" + ".ts");
+const { setFeatures }: typeof FeaturesClientModule = await import("../lib/features-client" + ".ts");
+const { MarkdownContent, WorkspaceFileLinksContext }: typeof MarkdownContentModule =
+  await import("../components/markdown-content");
+
+after(() => {
+  dom.window.close();
+  rmSync(testDataDir, { recursive: true, force: true });
+});
 
 const CTX = { workspaceId: "ws_media_01", rootPath: "/srv/acme/work" };
 
@@ -164,23 +201,64 @@ describe("resolveWorkspaceHtmlSnippetRef", () => {
 });
 
 describe("workspaceMarkdownUrlTransform for img src", () => {
-  it("preserves workspace image and html src when active, and strips unsafe/non-workspace file: URLs", () => {
+  it("preserves workspace image src always, gates workspace html file:// src behind allowHtmlEmbeds (fail closed), and strips unsafe/non-workspace file: URLs", () => {
     assert.equal(
       workspaceMarkdownUrlTransform("file:///srv/acme/work/charts/rev.png", "src", CTX, defaultUrlTransform),
       "file:///srv/acme/work/charts/rev.png",
-    );
-    assert.equal(
-      workspaceMarkdownUrlTransform("file:///srv/acme/work/diagrams/arch.html", "src", CTX, defaultUrlTransform),
-      "file:///srv/acme/work/diagrams/arch.html",
     );
     assert.equal(
       workspaceMarkdownUrlTransform("charts/rev.webp", "src", CTX, defaultUrlTransform),
       "charts/rev.webp",
     );
 
-    // Non-image/non-html workspace file:// src remains stripped
+    // Fail closed by default and when allowHtmlEmbeds is false
     assert.equal(
-      workspaceMarkdownUrlTransform("file:///srv/acme/work/notes/report.pdf", "src", CTX, defaultUrlTransform),
+      workspaceMarkdownUrlTransform("file:///srv/acme/work/diagrams/arch.html", "src", CTX, defaultUrlTransform),
+      "",
+    );
+    assert.equal(
+      workspaceMarkdownUrlTransform("file:///srv/acme/work/diagrams/arch.htm", "src", CTX, defaultUrlTransform, {
+        allowHtmlEmbeds: false,
+      }),
+      "",
+    );
+    // Regular href workspace links to .html files remain allowed even when allowHtmlEmbeds is false
+    assert.equal(
+      workspaceMarkdownUrlTransform("file:///srv/acme/work/diagrams/arch.html", "href", CTX, defaultUrlTransform),
+      "file:///srv/acme/work/diagrams/arch.html",
+    );
+    // Opting in via allowHtmlEmbeds allows workspace-jailed .html/.htm on src
+    assert.equal(
+      workspaceMarkdownUrlTransform("file:///srv/acme/work/diagrams/arch.html", "src", CTX, defaultUrlTransform, {
+        allowHtmlEmbeds: true,
+      }),
+      "file:///srv/acme/work/diagrams/arch.html",
+    );
+    assert.equal(
+      workspaceMarkdownUrlTransform("file:///srv/acme/work/diagrams/arch.htm", "src", CTX, defaultUrlTransform, {
+        allowHtmlEmbeds: true,
+      }),
+      "file:///srv/acme/work/diagrams/arch.htm",
+    );
+    // Out-of-root and traversal .html embeds stay stripped even when allowHtmlEmbeds is true
+    assert.equal(
+      workspaceMarkdownUrlTransform("file:///etc/card.html", "src", CTX, defaultUrlTransform, {
+        allowHtmlEmbeds: true,
+      }),
+      "",
+    );
+    assert.equal(
+      workspaceMarkdownUrlTransform("file:///srv/acme/work/../escape.html", "src", CTX, defaultUrlTransform, {
+        allowHtmlEmbeds: true,
+      }),
+      "",
+    );
+
+    // Non-image/non-html workspace file:// src remains stripped even with allowHtmlEmbeds: true
+    assert.equal(
+      workspaceMarkdownUrlTransform("file:///srv/acme/work/notes/report.pdf", "src", CTX, defaultUrlTransform, {
+        allowHtmlEmbeds: true,
+      }),
       "",
     );
     // Out-of-root / traversal / no-context file:// src remains stripped
@@ -488,7 +566,7 @@ describe("buildSandboxedInlineHtmlDoc, fence parsing, and iframe sandbox contrac
     assert.equal(isWithinInlineHtmlSizeCap(exactEmoji + "🔥"), false);
 
     const mdSrc = readFileSync(new URL("../components/markdown-content.tsx", import.meta.url), "utf-8");
-    assert.match(mdSrc, /isInlineHtmlFenceLanguage\(language\)\s*&&\s*isWithinInlineHtmlSizeCap\(codeText\)/);
+    assert.match(mdSrc, /inlineHtmlOn\s*&&\s*isInlineHtmlFenceLanguage\(language\)\s*&&\s*isWithinInlineHtmlSizeCap\(codeText\)/);
   });
 
   it("enforces empty sandbox=\"\" and referrerPolicy=\"no-referrer\" in components/inline-html-snippet.tsx", () => {
@@ -550,5 +628,243 @@ describe("Voice / TTS safety (stripMarkdownForSpeech)", () => {
     const streaming = "Checking the layout.\n\n```html-inline\n<div class='card'><svg><circle r='5'/>";
     const spokenStreaming = stripMarkdownForSpeech(streaming);
     assert.equal(spokenStreaming, "Checking the layout.");
+  });
+});
+
+describe("chat.inline_html feature flag & MarkdownContent gating", () => {
+  it("declares chat.inline_html in CORE_FEATURES as experimental, default disabled, with no inUse grandfathering", () => {
+    const def = CORE_FEATURES.find((f) => f.id === "chat.inline_html");
+    assert.ok(def, "expected chat.inline_html in CORE_FEATURES");
+    assert.equal(def.label, "Inline HTML snippets");
+    assert.equal(def.stage, "experimental");
+    assert.equal(def.inUse, undefined);
+    assert.notEqual(def.default, true);
+
+    const htmlRepliesIdx = CORE_FEATURES.findIndex((f) => f.id === "chat.html_replies");
+    const inlineHtmlIdx = CORE_FEATURES.findIndex((f) => f.id === "chat.inline_html");
+    assert.equal(inlineHtmlIdx, htmlRepliesIdx + 1);
+
+    const defaultStates = resolveFeatureStates(CORE_FEATURES, new Map(), new Map());
+    const defaultFlag = defaultStates.find((f) => f.id === "chat.inline_html");
+    assert.equal(defaultFlag?.default, false);
+    assert.equal(defaultFlag?.enabled, false);
+
+    const envStates = resolveFeatureStates(CORE_FEATURES, new Map(), parseFeatureEnv("chat.inline_html"));
+    assert.equal(envStates.find((f) => f.id === "chat.inline_html")?.enabled, true);
+
+    // SQLite-backed feature state defaults off and responds to admin override
+    const dbState = getFeatureStates().find((f) => f.id === "chat.inline_html");
+    assert.equal(dbState?.stage, "experimental");
+    assert.equal(dbState?.default, false);
+    assert.equal(dbState?.enabled, false);
+    assert.equal(isFeatureEnabled("chat.inline_html"), false);
+
+    assert.equal(setFeatureOverride("chat.inline_html", true, "admin@example.com"), true);
+    assert.equal(isFeatureEnabled("chat.inline_html"), true);
+    assert.equal(setFeatureOverride("chat.inline_html", null, "admin@example.com"), true);
+    assert.equal(isFeatureEnabled("chat.inline_html"), false);
+  });
+
+  it("gates fenced html-inline/html-snippet blocks and workspace .html/.htm embeds when chat.inline_html is off, while keeping inline workspace images enabled", async () => {
+    const fetchCalls: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      fetchCalls.push(String(url));
+      return Response.json({ content: "<div>should not fetch</div>" });
+    }) as typeof fetch;
+
+    const openedPaths: string[] = [];
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const md = [
+      "```html-inline height=320 title=\"Flow\"",
+      "<div class=\"box\">Fenced inline HTML</div>",
+      "```",
+      "",
+      "```html-snippet",
+      "<p>Snippet variant</p>",
+      "```",
+      "",
+      "![Flow Diagram](diagrams/flow.html)",
+      "",
+      "![Summary Card](/srv/acme/work/cards/summary.htm)",
+      "",
+      "![File URL Card](file:///srv/acme/work/diagrams/from-file.html)",
+      "",
+      "![Revenue Chart](charts/rev.png)",
+      "",
+      "![Arch SVG](file:///srv/acme/work/out/arch.svg)",
+    ].join("\n");
+
+    try {
+      setFeatures([]);
+      await act(async () => {
+        root.render(
+          React.createElement(
+            WorkspaceFileLinksContext.Provider,
+            { value: { ...CTX, onOpenFile: (relPath: string) => openedPaths.push(relPath) } },
+            React.createElement(MarkdownContent, { content: md }),
+          ),
+        );
+      });
+
+      // No inline HTML snippets, no iframes, no loading placeholders, and ZERO ?read=1 fetches
+      assert.equal(container.querySelectorAll("[data-inline-html-snippet]").length, 0);
+      assert.equal(container.querySelectorAll("[data-inline-html-loading]").length, 0);
+      assert.equal(container.querySelectorAll("iframe").length, 0);
+      assert.deepEqual(fetchCalls, []);
+
+      // Both fenced blocks fell back to standard fenced code blocks
+      const codeBlocks = [...container.querySelectorAll("pre > code")].map((el) => el.textContent ?? "");
+      assert.equal(codeBlocks.length, 2);
+      assert.ok(codeBlocks[0].includes("<div class=\"box\">Fenced inline HTML</div>"));
+      assert.ok(codeBlocks[1].includes("<p>Snippet variant</p>"));
+
+      // Relative and absolute workspace .html/.htm embeds fell back to clickable WorkspaceFileInlineLink inside <p>
+      const openFlow = container.querySelector('[data-workspace-file-open="diagrams/flow.html"]') as HTMLElement | null;
+      assert.ok(openFlow, "expected clickable workspace file link for diagrams/flow.html");
+      assert.equal(openFlow.textContent, "Flow Diagram");
+      assert.ok(openFlow.closest("p"), "expected inline html fallback link to stay inside <p>");
+      assert.ok(container.querySelector('[data-workspace-file-download="diagrams/flow.html"]'));
+
+      const openHtm = container.querySelector('[data-workspace-file-open="cards/summary.htm"]') as HTMLElement | null;
+      assert.ok(openHtm, "expected clickable workspace file link for cards/summary.htm");
+      assert.equal(openHtm.textContent, "Summary Card");
+      assert.ok(openHtm.closest("p"));
+
+      // Clicking the fallback link invokes onOpenFile
+      openFlow.click();
+      assert.deepEqual(openedPaths, ["diagrams/flow.html"]);
+
+      // file:// .html embed failed closed in workspaceMarkdownUrlTransform to non-iframe fallback inside <p>
+      const blocked = container.querySelector('[data-inline-image-blocked="1"]') as HTMLElement | null;
+      assert.ok(blocked, "expected graceful blocked fallback for file:// .html embed when flag is off");
+      assert.ok(blocked.textContent?.includes("File URL Card"));
+      assert.ok(blocked.closest("p"));
+
+      // Workspace images STILL render inline with InlineChatImage regardless of chat.inline_html
+      const imgs = [...container.querySelectorAll("img")];
+      assert.equal(imgs.length, 2);
+      assert.equal(imgs[0].getAttribute("src"), workspaceFileRawUrl(CTX.workspaceId, "charts/rev.png"));
+      assert.equal(imgs[1].getAttribute("src"), workspaceFileRawUrl(CTX.workspaceId, "out/arch.svg"));
+      assert.equal(imgs[0].closest("p"), null, "block image figure must not be nested inside <p>");
+      assert.equal(imgs[1].closest("p"), null, "block image figure must not be nested inside <p>");
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+      setFeatures([]);
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("restores fenced html-inline/html-snippet blocks and workspace .html/.htm embeds when chat.inline_html is enabled", async () => {
+    const fetchCalls: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const s = String(url);
+      fetchCalls.push(s);
+      return Response.json({ content: "<section><p>Loaded snippet</p><script>alert(1)</script></section>" });
+    }) as typeof fetch;
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const oversized = "<div>" + "x".repeat(INLINE_HTML_MAX_BYTES + 16) + "</div>";
+    const md = [
+      "```html-inline height=320 title=\"Flow\"",
+      "<div class=\"box\">Fenced inline HTML</div>",
+      "```",
+      "",
+      "```html-snippet",
+      "<p>Snippet variant</p>",
+      "```",
+      "",
+      "```html-inline",
+      oversized,
+      "```",
+      "",
+      "![Flow Diagram](diagrams/flow.html)",
+      "",
+      "![File Card](file:///srv/acme/work/cards/summary.htm)",
+      "",
+      "![Revenue Chart](charts/rev.png)",
+    ].join("\n");
+
+    try {
+      setFeatures([
+        {
+          id: "chat.inline_html",
+          label: "Inline HTML snippets",
+          stage: "experimental",
+          default: false,
+          enabled: true,
+          override: true,
+        },
+      ]);
+
+      await act(async () => {
+        root.render(
+          React.createElement(
+            WorkspaceFileLinksContext.Provider,
+            { value: { ...CTX, onOpenFile: () => {} } },
+            React.createElement(MarkdownContent, { content: md }),
+          ),
+        );
+      });
+      // Flush resolved ?read=1 fetches
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Both workspace .html/.htm embeds fetched via ?read=1
+      assert.deepEqual(fetchCalls, [
+        workspaceFileReadUrl(CTX.workspaceId, "diagrams/flow.html"),
+        workspaceFileReadUrl(CTX.workspaceId, "cards/summary.htm"),
+      ]);
+
+      // 2 fenced snippets + 2 workspace file snippets = 4 sandboxed no-JS iframes
+      const snippets = [...container.querySelectorAll('[data-inline-html-snippet="1"]')];
+      assert.equal(snippets.length, 4);
+      // Header UI omits "no JS" text and pill badges; untitled fenced snippet falls back to plain "HTML"
+      for (const snippet of snippets) {
+        assert.doesNotMatch(snippet.textContent ?? "", /no JS/i);
+      }
+      assert.equal(snippets[0].querySelector("span")?.textContent, "Flow");
+      assert.equal(snippets[1].querySelector("span")?.textContent, "HTML");
+      const iframes = [...container.querySelectorAll("iframe")];
+      assert.equal(iframes.length, 4);
+      for (const iframe of iframes) {
+        assert.equal(iframe.getAttribute("sandbox"), "");
+        assert.equal(iframe.getAttribute("referrerpolicy"), "no-referrer");
+        assert.doesNotMatch(iframe.getAttribute("srcdoc") ?? "", /<script|alert\(1\)/i);
+        assert.equal(iframe.closest("p"), null, "block HTML snippet must not be nested inside <p>");
+      }
+
+      // Workspace HTML embeds carry their workspace file attribute
+      assert.ok(container.querySelector('[data-workspace-html-file="diagrams/flow.html"]'));
+      assert.ok(container.querySelector('[data-workspace-html-file="cards/summary.htm"]'));
+
+      // Oversized fenced html-inline (> 128 KB) still falls back to a plain code block
+      const codeBlocks = [...container.querySelectorAll("pre > code")];
+      assert.equal(codeBlocks.length, 1);
+
+      // Inline workspace image still renders
+      const imgs = [...container.querySelectorAll("img")];
+      assert.equal(imgs.length, 1);
+      assert.equal(imgs[0].getAttribute("src"), workspaceFileRawUrl(CTX.workspaceId, "charts/rev.png"));
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+      setFeatures([]);
+      globalThis.fetch = origFetch;
+    }
   });
 });

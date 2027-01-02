@@ -28,7 +28,7 @@ export type FeatureDef = FeatureMeta & {
   inUse?: () => boolean;
 };
 
-const CORE_FEATURES: FeatureDef[] = [
+export const CORE_FEATURES: FeatureDef[] = [
   {
     id: "workspace.project_focus",
     parent: "workspace.views",
@@ -129,6 +129,12 @@ const CORE_FEATURES: FeatureDef[] = [
     description: "Lets users pick HTML or auto message formats, so agents can answer with rendered HTML instead of markdown.",
     stage: "beta",
     inUse: () => !!getDb().prepare("SELECT 1 FROM users WHERE message_format IS NOT NULL AND message_format != 'markdown' LIMIT 1").get(),
+  },
+  {
+    id: "chat.inline_html",
+    label: "Inline HTML snippets",
+    description: "Renders fenced html-inline / html-snippet blocks and workspace .html embeds inline in chat inside a sandboxed no-JS iframe (sandbox=\"\" + default-src 'none' CSP). Off falls back to plain code blocks and clickable workspace file links; inline workspace images stay enabled.",
+    stage: "experimental",
   },
   {
     // No inUse grandfathering on purpose: existing installs start with it hidden too.
