@@ -2162,6 +2162,7 @@ export async function handleTurn({ deployment, context, text, userText = text, i
     let passConversation = null;
     const assistantName = deployment.identity?.assistant_name || deployment.deployment?.name || "Assistant";
     const timeoutReply = buildTurnTimeoutReply(acl?.loop?.turn_timeout_reply);
+    const appendices = [];
 
     for (const pass of configuredPasses) {
       const gateCheck = shouldRunReviewPass({
@@ -2251,10 +2252,16 @@ export async function handleTurn({ deployment, context, text, userText = text, i
           }
         }
       }
+      if (verdict.append) {
+        appendices.push(verdict.append);
+        record.appended = true;
+      }
       console.log(`[turn-handler] review_pass id=${pass.id} revised=${record.revised} issues=${record.issues.length}${record.note ? ` note=${JSON.stringify(record.note)}` : ""}${record.error ? ` error=${JSON.stringify(record.error)}` : ""}`);
       reviewPasses.push(record);
       try { await onToolEvent?.({ name: pass.eventName, status: "done" }); } catch {}
     }
+    // After the last pass, so no pass reviews or rewrites another one's text.
+    if (appendices.length) responseText = [responseText.trimEnd(), ...appendices].join("\n\n");
   }
 
   // Relevance gate — when human messages arrive while the model was composing,

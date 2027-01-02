@@ -19,6 +19,7 @@ import { loadPromptSources } from "./prompt-loader.js";
 
 const VERDICT_MAX_OUTPUT_TOKENS = 800;
 const MEMORY_SNIPPET_LIMIT = 4000;
+const APPEND_LIMIT = 1000;
 
 function withTimeout(promise, timeoutMs, message) {
   let timeoutId;
@@ -381,6 +382,8 @@ export async function runReviewPass({
         needs_regen: Boolean(verdict.needs_regen ?? issues.some((i) => i.severity === "block")),
         note: String(verdict.note || "").slice(0, 160),
         ...(verdict.feedback ? { feedback: String(verdict.feedback) } : {}),
+        // Fixed text for the end of the reply: no model call, unlike a regen.
+        ...(typeof verdict.append === "string" && verdict.append.trim() ? { append: verdict.append.trim().slice(0, APPEND_LIMIT) } : {}),
       };
     } catch (error) {
       return emptyVerdict(String(error?.message || error).slice(0, 200));
