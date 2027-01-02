@@ -318,9 +318,9 @@ export function sanitizeInlineCss(rawCss: string): string {
   // Neutralize image-set(...) referencing remote URLs if any bare strings remain.
   css = css.replace(/\bimage-set\s*\([^)]*(?:https?:|\/\/|javascript:|vbscript:|data:text\/html|data:image\/svg)[^)]*\)/gi, "none");
   // After all removals (preventing recomposed `</style` or foreign-content tags inside <svg>/<math>),
-  // strip embedded HTML/XML tags and `</style` fragments, then escape any remaining `<`.
-  css = css.replace(/<\s*\/\s*style\b[^>]*>?/gi, " ");
-  css = css.replace(/<\/?[A-Za-z!?](?:"[^"]*"|'[^']*'|[^>"'])*(?:>|$)/g, " ");
+  // strip embedded HTML/XML tags and `</style` fragments in linear time, then escape any remaining `<`.
+  css = css.replace(/<\s*\/\s*style\b[^<>]*>?/gi, " ");
+  css = css.replace(/<\/?[A-Za-z!?][^<>]*>?/g, " ");
   css = css.replace(/</g, "\\3c ");
   return css.trim();
 }

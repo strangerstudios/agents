@@ -26,6 +26,7 @@ export function InlineChatImage({
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const skipFocusRestoreRef = useRef(false);
 
   const failed = failedSrc === src;
   const caption = alt?.trim() || "";
@@ -33,6 +34,7 @@ export function InlineChatImage({
 
   useEffect(() => {
     if (!lightboxOpen) return;
+    skipFocusRestoreRef.current = false;
     previousFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const prevOverflow = document.body.style.overflow;
@@ -50,9 +52,11 @@ export function InlineChatImage({
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
       document.body.style.overflow = prevOverflow;
+      const skipRestore = skipFocusRestoreRef.current;
+      skipFocusRestoreRef.current = false;
       const prev = previousFocusRef.current;
       previousFocusRef.current = null;
-      if (prev && prev.isConnected) {
+      if (!skipRestore && prev && prev.isConnected) {
         prev.focus();
       }
     };
@@ -238,6 +242,7 @@ export function InlineChatImage({
                   <button
                     className="rounded border px-2 py-1 text-[11px] font-medium transition hover:opacity-80"
                     onClick={() => {
+                      skipFocusRestoreRef.current = true;
                       setLightboxOpen(false);
                       onOpenFile(workspaceFile.relPath);
                     }}

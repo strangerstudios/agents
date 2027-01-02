@@ -388,6 +388,22 @@ describe("sanitizeInlineHtmlSnippet & sanitizeInlineCss (zero-JS security matrix
     assert.equal(sanitizeInlineHtmlSnippet(legitOut), legitOut);
   });
 
+  it("sanitizes adversarial 64 KB `<a` repeat <style> payload in linear time without ReDoS (M2)", () => {
+    const adversarial = `<style>${"<a".repeat(32000)}"</style>`;
+    const start = performance.now();
+    const cleaned = sanitizeInlineHtmlSnippet(adversarial);
+    const doc = buildSandboxedInlineHtmlDoc(cleaned, { dark: true });
+    const elapsedMs = performance.now() - start;
+
+    assert.ok(elapsedMs < 250, `Expected linear-time sanitization (< 250ms), took ${elapsedMs.toFixed(2)}ms`);
+    const body = doc.slice(doc.indexOf("<body>"), doc.indexOf("</body>"));
+    const styleBlocks = body.match(/<style>([\s\S]*?)<\/style>/gi) || [];
+    for (const block of styleBlocks) {
+      const inner = block.replace(/^<style>/i, "").replace(/<\/style>$/i, "");
+      assert.doesNotMatch(inner, /</);
+    }
+  });
+
   it("preserves clean HTML layout, tables, vector SVG diagrams, unwraps full HTML documents, and is idempotent", () => {
     const doc = `<!DOCTYPE html>
 <html lang="en">
@@ -484,9 +500,11 @@ describe("buildSandboxedInlineHtmlDoc, fence parsing, and iframe sandbox contrac
 
   it("enforces lightbox focus management, Esc stopPropagation, body scroll lock, linked-image plain <img>, and referrerPolicy on all images (m3/m4/m6)", () => {
     const imgSrc = readFileSync(new URL("../components/inline-chat-image.tsx", import.meta.url), "utf-8");
-    // m3: focus close button on open, restore previous activeElement, Esc stopPropagation, body scroll lock
+    // m3 + m8: focus close button on open, restore previous activeElement (skipped on Open in Files), Esc stopPropagation, body scroll lock
     assert.match(imgSrc, /closeButtonRef\.current\?\.focus\(\)/);
     assert.match(imgSrc, /document\.activeElement/);
+    assert.match(imgSrc, /skipFocusRestoreRef\.current\s*=\s*true/);
+    assert.match(imgSrc, /!skipRestore\s*&&\s*prev\s*&&\s*prev\.isConnected/);
     assert.match(imgSrc, /ev\.stopPropagation\(\)/);
     assert.match(imgSrc, /document\.body\.style\.overflow\s*=\s*"hidden"/);
     assert.match(imgSrc, /document\.body\.style\.overflow\s*=\s*prevOverflow/);
